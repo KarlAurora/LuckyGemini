@@ -56,6 +56,12 @@ export interface AgyDriverConfig {
   settingsJson?: Record<string, unknown>
   /** Maximum concurrent agy CLI executions */
   maxConcurrency: number
+  /** Enable native `search_web` / `read_url_content` capability */
+  enableWebSearch?: boolean
+  /** Enable native multimodal media inspection via `--add-dir` + `view_file` */
+  enableMultimodal?: boolean
+  /** Deny destructive host tools (`command`, `write_file`) during chat turns */
+  denyDangerousTools?: boolean
 }
 
 export interface AgyUsage {
@@ -75,6 +81,14 @@ export interface AgyRunRequest {
   timeoutMs?: number
   signal?: AbortSignal
   extraArgs?: string[]
+  /** Extra directories mounted via `--add-dir` (e.g. staged multimodal media) */
+  addDirs?: string[]
+  /** Per-request web search toggle (overrides driver default) */
+  enableWebSearch?: boolean
+  /** Optional per-request mode (`auto`, `accept-edits`, `plan`) */
+  mode?: 'auto' | 'accept-edits' | 'plan'
+  /** Optional transient `--settings` override merged with security/tool rules */
+  settingsJson?: Record<string, unknown>
 }
 
 export interface AgyRunResult {

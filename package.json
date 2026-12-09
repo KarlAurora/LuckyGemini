@@ -1,6 +1,6 @@
 {
   "name": "luckylillia-plugin-lucky-gemini",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Use native agy-cli as a LuckyLilliaBot AI service provider & group chat bot with customizable persona, language style, SillyTavern lorebooks, and dynamic forgetting group memory",
   "type": "module",
   "main": "lib/index.js",
@@ -17,6 +17,7 @@
   },
   "files": [
     "lib",
+    "webui",
     "examples",
     "README.md",
     "LICENSE"
@@ -70,11 +71,13 @@
         "bots",
         "commands",
         "timer",
+        "http",
         "webuiServer"
       ],
       "labels": {
         "ai": "AI 服务 (AGY CLI)"
       }
-    }
+    },
+    "webui": "webui/index.js"
   }
 }

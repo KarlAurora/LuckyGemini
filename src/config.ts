@@ -31,6 +31,11 @@ export interface Config {
     inputTransport: 'stdin' | 'arg'
     maxConcurrency: number
     extraArgs: string[]
+    enableWebSearch: boolean
+    enableMultimodal: boolean
+    maxMediaPerTurn: number
+    maxMediaSizeMb: number
+    denyDangerousTools: boolean
   }
   chat: {
     enabled: boolean
@@ -45,6 +50,17 @@ export interface Config {
     cooldownMs: number
     quoteReply: boolean
     multiBubbleDelayMs: number
+    readForwardMessages: boolean
+    maxForwardDepth: number
+    maxForwardMessages: number
+    respondToPoke: boolean
+    pokeCooldownMs: number
+    respondToReaction: boolean
+    reactionReplyProbability: number
+    allowModelReactions: boolean
+    allowModelStickers: boolean
+    autoCollectStickers: boolean
+    maxCollectedStickers: number
   }
   persona: {
     preset: string
@@ -162,6 +178,11 @@ export const Config: Schema<Config> = Schema.object({
     ]).default('arg').description('提示词传输方式'),
     maxConcurrency: Schema.natural().min(1).max(16).default(3).description('最大并发 agy-cli 进程数'),
     extraArgs: Schema.array(Schema.string()).default([]).description('传递给 agy-cli 的额外参数'),
+    enableWebSearch: Schema.boolean().default(true).description('启用原生联网搜索能力（允许模型按需调用 agy-cli 内置 search_web / read_url_content）'),
+    enableMultimodal: Schema.boolean().default(true).description('启用原生多模态能力（自动暂存图片/表情包/音视频并挂载给 agy-cli 直接识图理解）'),
+    maxMediaPerTurn: Schema.natural().min(1).max(8).default(4).description('单次对话最多挂载给模型的多模态附件数量'),
+    maxMediaSizeMb: Schema.natural().min(1).max(50).default(10).description('单个附件大小上限（MB）'),
+    denyDangerousTools: Schema.boolean().default(true).description('安全锁：群聊对话时禁止模型执行主机命令与写入文件（强烈建议开启）'),
   }).description('原生 AGY CLI 服务源配置'),
 
   chat: Schema.object({
@@ -177,7 +198,18 @@ export const Config: Schema<Config> = Schema.object({
     cooldownMs: Schema.natural().role('ms').default(3000).description('同一群聊两次自动回复的最小间隔（毫秒）'),
     quoteReply: Schema.boolean().default(false).description('回复时引用原消息'),
     multiBubbleDelayMs: Schema.natural().role('ms').default(900).description('多气泡分条发送间隔（毫秒）'),
-  }).description('群聊触发与发送控制'),
+    readForwardMessages: Schema.boolean().default(true).description('自动递归展开并读取合并转发聊天记录（含转发内附图与表情包）'),
+    maxForwardDepth: Schema.natural().min(1).max(5).default(3).description('合并转发最大嵌套展开层数'),
+    maxForwardMessages: Schema.natural().min(5).max(100).default(30).description('单次合并转发最多读取的消息条数'),
+    respondToPoke: Schema.boolean().default(true).description('对戳一戳做出符合人设的自然回应（支持反戳）'),
+    pokeCooldownMs: Schema.natural().role('ms').default(8000).description('同一群聊响应戳一戳的冷却时间（毫秒）'),
+    respondToReaction: Schema.boolean().default(true).description('感知并适时回应群友对消息的贴表情互动'),
+    reactionReplyProbability: Schema.number().min(0).max(1).step(0.05).default(0.35).description('回应贴表情事件的概率（针对机器人自身消息时自动提升）'),
+    allowModelReactions: Schema.boolean().default(true).description('允许模型在合适的时候给群友消息主动贴表情'),
+    allowModelStickers: Schema.boolean().default(true).description('允许模型在合适的时候从表情包库发表情包回复'),
+    autoCollectStickers: Schema.boolean().default(false).description('自动收录群友发送的表情包到表情包库（按哈希自动去重）'),
+    maxCollectedStickers: Schema.natural().min(10).max(500).default(80).description('自动收录表情包上限（不影响手动上传）'),
+  }).description('群聊触发与互动控制'),
 
   persona: Schema.object({
     preset: Schema.string().default('custom').description('预设模板 ID（`custom` 使用下方自定义，或填 `default`/`tsukkomi`/`librarian` 或预设文件名）'),

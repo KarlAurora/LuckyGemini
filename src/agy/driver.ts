@@ -90,6 +90,9 @@ export const DEFAULT_AGY_CONFIG: AgyDriverConfig = {
   disableSlashCommands: true,
   inputTransport: 'arg',
   maxConcurrency: 3,
+  enableWebSearch: true,
+  enableMultimodal: true,
+  denyDangerousTools: true,
 }
 
 export class AgyDriver implements AgyExecutor {
@@ -133,6 +136,50 @@ export class AgyDriver implements AgyExecutor {
     return { arg: serialized }
   }
 
+  private buildEffectiveSettings(request: AgyRunRequest): Record<string, unknown> | undefined {
+    const webSearch = request.enableWebSearch ?? this.config.enableWebSearch ?? false
+    const hasMountedMedia = Boolean(request.addDirs?.length)
+    const denyDangerous = this.config.denyDangerousTools !== false
+
+    const allow: string[] = []
+    const deny: string[] = []
+
+    if (hasMountedMedia) {
+      for (const dir of request.addDirs ?? []) {
+        const normalized = dir.replace(/\\/g, '/')
+        allow.push(`read_file(${normalized}/*)`, `view_file(${normalized}/*)`)
+      }
+      allow.push('read_file(*)', 'view_file(*)')
+    }
+
+    if (webSearch) {
+      allow.push('search_web(*)', 'web_search(*)', 'read_url_content(*)')
+    } else {
+      deny.push('search_web(*)', 'web_search(*)', 'read_url_content(*)')
+    }
+
+    if (denyDangerous) {
+      deny.push('command(*)', 'write_file(*)')
+    }
+
+    const base: Record<string, unknown> = {}
+    if (allow.length > 0 || deny.length > 0) {
+      base.agentMode = request.mode ?? 'auto'
+      base.permissions = {
+        ...(allow.length > 0 ? { allow: [...new Set(allow)] } : {}),
+        ...(deny.length > 0 ? { deny: [...new Set(deny)] } : {}),
+      }
+    }
+
+    const merged: Record<string, unknown> = {
+      ...base,
+      ...(this.config.settingsJson ?? {}),
+      ...(request.settingsJson ?? {}),
+    }
+
+    return Object.keys(merged).length > 0 ? merged : undefined
+  }
+
   private buildRunArgs(
     request: AgyRunRequest,
     outputFormat: 'json' | 'stream-json',
@@ -152,6 +199,10 @@ export class AgyDriver implements AgyExecutor {
       args.push('--effort', effort)
     }
 
+    if (request.mode) {
+      args.push('--mode', request.mode)
+    }
+
     if (request.conversationId?.trim()) {
       args.push('--conversation', request.conversationId.trim())
     }
@@ -164,6 +215,12 @@ export class AgyDriver implements AgyExecutor {
       args.push('--sandbox')
     }
 
+    if (request.addDirs?.length) {
+      for (const dir of request.addDirs) {
+        if (dir.trim()) args.push('--add-dir', dir.trim())
+      }
+    }
+
     const timeoutMs = request.timeoutMs ?? this.config.timeoutMs
     if (timeoutMs > 0) {
       args.push('--print-timeout', formatGoDuration(timeoutMs))
@@ -173,8 +230,9 @@ export class AgyDriver implements AgyExecutor {
       args.push('--json-schema', schemaArg)
     }
 
-    if (this.config.settingsJson && Object.keys(this.config.settingsJson).length > 0) {
-      args.push('--settings', JSON.stringify(this.config.settingsJson))
+    const effectiveSettings = this.buildEffectiveSettings(request)
+    if (effectiveSettings) {
+      args.push('--settings', JSON.stringify(effectiveSettings))
     }
 
     if (this.config.extraArgs?.length) {

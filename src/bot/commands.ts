@@ -5,6 +5,7 @@ import type { GroupMemoryManager } from '../memory/manager.js'
 import { BUILTIN_PERSONA_PRESETS, BUILTIN_STYLE_PRESETS } from '../persona/presets.js'
 import type { AgyAiProviderService } from '../provider/service.js'
 import { resolveEffectivePersonaAndStyle, type ChatRuntimeState } from './chat-handler.js'
+import type { StickerManager } from './stickers.js'
 
 function scopeIdOf(session: Session): string {
   if (!session.isDirect && session.guildId) return `group:${session.guildId}`
@@ -19,9 +20,10 @@ export function registerLuckyGeminiCommands(deps: {
   provider: AgyAiProviderService
   lorebook: LorebookEngine
   memory: GroupMemoryManager
+  stickers?: StickerManager
   reloadAssets: () => Promise<{ presets: number; lorebooks: number }>
 }) {
-  const { ctx, runtime, driver, provider, lorebook, memory, reloadAssets } = deps
+  const { ctx, runtime, driver, provider, lorebook, memory, stickers, reloadAssets } = deps
 
   ctx.command('lg [subcommand:string] [arg:text]', 'LuckyGemini 状态与管理指令').action(async ({ session }, sub, arg) => {
     const scopeId = scopeIdOf(session)
@@ -36,6 +38,7 @@ export function registerLuckyGeminiCommands(deps: {
         '- lg style [风格名|reset]：查看或切换当前群语言风格',
         '- lg lore <list|reload|mount|unmount|test> [参数]：管理类 SillyTavern 世界书',
         '- lg memory <stats|list|search|remember|pin|forget|consolidate|sweep|profile> [参数]：管理动态群聊记忆',
+        '- lg sticker <list|del <id>>：查看或管理表情包库',
         '- lg reset：清空当前群短期工作缓冲（保留长期记忆）',
       ].join('\n')
     }
@@ -281,6 +284,25 @@ export function registerLuckyGeminiCommands(deps: {
       }
 
       return '用法：lg memory <stats|list|search <词>|remember <内容>|pin <id>|forget <id>|consolidate|sweep|profile [uid]>'
+    }
+
+    if (action === 'sticker' || action === 'stickers') {
+      if (!stickers) return '表情包库尚未初始化。'
+      const parts = (arg ?? '').trim().split(/\s+/)
+      const op = (parts[0] || 'list').toLowerCase()
+      const target = parts.slice(1).join(' ').trim()
+      if (op === 'list') {
+        const list = await stickers.list()
+        if (list.length === 0) return '当前表情包库为空。可在 WebUI「LuckyGemini 工作台 -> 互动与表情包」中上传，或开启自动收集。'
+        return [
+          `表情包库共 ${list.length} 张（前 15 张）：`,
+          ...list.slice(0, 15).map((s) => `- [${s.id}] ${s.name} (${s.emotion}) 标签:${s.tags.join('/') || '无'} 使用:${s.usageCount}次`),
+        ].join('\n')
+      }
+      if ((op === 'del' || op === 'delete' || op === 'rm') && target) {
+        return (await stickers.remove(target)) ? `已删除表情包 ${target}。` : `未找到表情包 ${target}。`
+      }
+      return '用法：lg sticker <list|del <id>>'
     }
 
     if (action === 'reset') {

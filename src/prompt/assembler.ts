@@ -1,4 +1,5 @@
 import type { LoreScanOutput } from '../lorebook/types.js'
+import type { StagedMediaFile } from '../media/staging.js'
 import type { MemoryRecallResult, WorkingMessage } from '../memory/types.js'
 import {
   compileExampleDialogues,
@@ -8,6 +9,15 @@ import {
   type MacroContext,
 } from '../persona/compiler.js'
 import type { LanguageStyleConfig, PersonaConfig } from '../persona/types.js'
+
+export interface PromptCapabilities {
+  webSearch?: boolean
+  allowReactions?: boolean
+  reactionCatalogHint?: string
+  allowStickers?: boolean
+  stickerCatalog?: string
+  allowPoke?: boolean
+}
 
 export interface PromptAssemblyInput {
   persona: PersonaConfig
@@ -22,6 +32,12 @@ export interface PromptAssemblyInput {
     timestamp?: number
     replyToUser?: string
   }
+  /** Locally staged images / stickers / audio / video for native agy-cli `view_file` inspection */
+  stagedMedia?: StagedMediaFile[]
+  /** Unpacked merged forward chat transcript, if the trigger message included one */
+  forwardTranscript?: string
+  /** Enabled native tools & QQ interactive action hints */
+  capabilities?: PromptCapabilities
   groupName?: string
   isDirect?: boolean
   nowMs?: number
@@ -194,18 +210,66 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
     sections.push(`${contextHeader}\n${historyLines.join('\n')}`)
   }
 
-  // 8. Current Trigger Message
+  // 7.5 Native Capabilities (Web Search, Reactions, Stickers, Poke)
+  if (input.capabilities) {
+    const capLines: string[] = []
+    if (input.capabilities.webSearch) {
+      capLines.push(
+        '- **联网搜索**：当群友询问实时新闻、天气、价格、最新资讯或你不确定但需要核实的事实时，可直接调用 `search_web` 联网查询并自然地用角色口吻回答，不要向群友暴露工具调用细节。',
+      )
+    }
+    if (input.capabilities.allowReactions) {
+      capLines.push(
+        `- **给消息贴表情**：若你觉得当前消息很适合顺手贴个表情（例如点赞、笑哭、狗头、爱心），可在回复末尾附加 \`[[react:表情名或ID]]\`（如 \`[[react:狗头]]\` 或 \`[[react:76]]\`）。如果只贴表情不说话最自然，也可以只输出 \`[[react:...]]\`。不要每条都贴。${input.capabilities.reactionCatalogHint ? `\n  ${input.capabilities.reactionCatalogHint}` : ''}`,
+      )
+    }
+    if (input.capabilities.allowStickers && input.capabilities.stickerCatalog) {
+      capLines.push(
+        `- **表情包回复**：如果你觉得发一张表情包能让聊天更生动，可在回复末尾附带 \`[[sticker:表情包ID或标签]]\`（最多 1 个，切忌滥用）。可用表情包库：\n${input.capabilities.stickerCatalog}`,
+      )
+    }
+    capLines.push(
+      '- **行内 QQ 小黄脸**：需要时可在正文中穿插 `[[face:狗头]]`、`[[face:笑哭]]` 等标签，会自动渲染为原生 QQ 表情。',
+    )
+    if (input.capabilities.allowPoke) {
+      capLines.push('- **反戳一戳**：如果角色反应是反戳对方一下，可在回复中附带 `[[poke]]`。')
+    }
+    if (capLines.length > 0) {
+      sections.push(`# 可用互动与能力（按需自然使用）\n${capLines.join('\n')}`)
+    }
+  }
+
+  // 8. Current Trigger Message (with unpacked merged forward & staged multimodal media)
   const replyNote = input.triggerMessage.replyToUser
     ? `（回复 ${input.triggerMessage.replyToUser}）`
     : ''
-  sections.push(
-    [
-      '# 当前需要你回复的消息',
-      `${input.triggerMessage.userName}${replyNote}：${input.triggerMessage.content}`,
+  const triggerLines: string[] = [
+    '# 当前需要你回复的消息',
+    `${input.triggerMessage.userName}${replyNote}：${input.triggerMessage.content}`,
+  ]
+
+  if (input.forwardTranscript) {
+    triggerLines.push('', '## 附带的合并转发聊天记录', input.forwardTranscript)
+  }
+
+  if (input.stagedMedia && input.stagedMedia.length > 0) {
+    triggerLines.push(
       '',
-      `请直接以「${input.persona.name}」的身份回复上述发言，只输出要发送到聊天窗口的正文内容。`,
-    ].join('\n'),
+      '## 附带的多模态媒体文件（请先调用 `view_file` 查看对应本地文件路径后再自然回应，切勿凭空脑补画面）',
+      ...input.stagedMedia.map((f, idx) => {
+        const src = f.source ? ` [来自:${f.source}]` : ''
+        const lbl = f.label ? ` (${f.label})` : ''
+        return `${idx + 1}. [${f.kind}]${src}${lbl} -> \`${f.localPath}\``
+      }),
+    )
+  }
+
+  triggerLines.push(
+    '',
+    `请直接以「${input.persona.name}」的身份回复上述发言，只输出要发送到聊天窗口的正文内容（可按需附带上述 [[react:...]] / [[sticker:...]] / [[face:...]] 指令）。`,
   )
+
+  sections.push(triggerLines.join('\n'))
 
   return {
     prompt: sections.join('\n\n---\n\n'),

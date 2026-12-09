@@ -9,6 +9,7 @@ import type {
   ChatResult,
 } from '@luckylillia/plugin-aiprovider'
 import { AgyDriverError, type AgyExecutor } from '../agy/types.js'
+import type { IncomingMediaRef, MediaStager } from '../media/staging.js'
 import { formatChatMessagesForAgy } from '../prompt/assembler.js'
 
 export interface AgyProviderStats {
@@ -45,23 +46,45 @@ export class LuckyAiError extends Error implements AiErrorShape {
 export interface AgyProviderPluginConfig {
   driver: AgyExecutor
   state: AgyProviderState
+  mediaStager?: MediaStager
 }
 
 /**
  * Native LuckyLilliaBot `ctx.ai` Service implementation backed directly by `agy-cli`.
  * Drop-in compatible with `@luckylillia/plugin-aiprovider` so any LLBot plugin
- * declaring `inject = ['ai']` automatically uses native `agy-cli`.
+ * declaring `inject = ['ai']` automatically uses native `agy-cli`, including
+ * native multimodal image staging via `--add-dir` + `view_file`.
  */
 export class AgyAiProviderService extends Service implements AiProvider {
   readonly stats = new Map<string, AgyProviderStats>()
   private discoveredModels: string[] = []
   private readonly driver: AgyExecutor
   private readonly state: AgyProviderState
+  private readonly mediaStager?: MediaStager
 
   constructor(ctx: Context, config: AgyProviderPluginConfig) {
     super(ctx, 'ai')
     this.driver = config.driver
     this.state = config.state
+    this.mediaStager = config.mediaStager
+  }
+
+  private extractMediaFromInput(input: string | ChatMessage[]): IncomingMediaRef[] {
+    if (typeof input === 'string') return []
+    const refs: IncomingMediaRef[] = []
+    for (const msg of input) {
+      if (typeof msg.content === 'string') continue
+      for (const part of msg.content) {
+        if (part.type === 'image') {
+          if ('url' in part) {
+            refs.push({ kind: 'image', url: part.url, label: '图片附件' })
+          } else {
+            refs.push({ kind: 'image', data: part.data, mime: part.mime, label: '图片附件' })
+          }
+        }
+      }
+    }
+    return refs
   }
 
   private effectiveModels(): string[] {
@@ -108,14 +131,27 @@ export class AgyAiProviderService extends Service implements AiProvider {
     const stats = this.statsOf(serviceName)
     stats.calls++
     const started = Date.now()
+    const mediaRefs = this.extractMediaFromInput(input)
+    const staged =
+      mediaRefs.length > 0 && this.mediaStager
+        ? await this.mediaStager.stage(mediaRefs)
+        : undefined
+
     try {
-      const prompt = formatChatMessagesForAgy(input)
+      let prompt = formatChatMessagesForAgy(input)
+      if (staged && staged.files.length > 0) {
+        const attachmentHint = staged.files
+          .map((f, idx) => `${idx + 1}. [${f.kind}] \`${f.localPath}\``)
+          .join('\n')
+        prompt = `${prompt}\n\n[本地暂存的图片附件，请调用 view_file 查看后作答]\n${attachmentHint}`
+      }
       const model = options.model?.trim() || this.state.defaultModel.trim() || this.effectiveModels()[0] || undefined
       const result = await this.driver.run({
         prompt,
         model,
         timeoutMs: options.timeout,
         signal: options.signal,
+        ...(staged?.dir ? { addDirs: [staged.dir] } : {}),
       })
       stats.latency = Date.now() - started
       return {
@@ -130,6 +166,8 @@ export class AgyAiProviderService extends Service implements AiProvider {
     } catch (error) {
       this.recordFailure(serviceName, error, options.signal)
       throw this.toAiError(error, serviceName)
+    } finally {
+      await staged?.cleanup()
     }
   }
 
@@ -139,14 +177,26 @@ export class AgyAiProviderService extends Service implements AiProvider {
     stats.calls++
     const started = Date.now()
     let recordedLatency = false
+    const mediaRefs = this.extractMediaFromInput(input)
+    const staged =
+      mediaRefs.length > 0 && this.mediaStager
+        ? await this.mediaStager.stage(mediaRefs)
+        : undefined
     try {
-      const prompt = formatChatMessagesForAgy(input)
+      let prompt = formatChatMessagesForAgy(input)
+      if (staged && staged.files.length > 0) {
+        const attachmentHint = staged.files
+          .map((f, idx) => `${idx + 1}. [${f.kind}] \`${f.localPath}\``)
+          .join('\n')
+        prompt = `${prompt}\n\n[本地暂存的图片附件，请调用 view_file 查看后作答]\n${attachmentHint}`
+      }
       const model = options.model?.trim() || this.state.defaultModel.trim() || this.effectiveModels()[0] || undefined
       for await (const chunk of this.driver.stream({
         prompt,
         model,
         timeoutMs: options.timeout,
         signal: options.signal,
+        ...(staged?.dir ? { addDirs: [staged.dir] } : {}),
       })) {
         if (!recordedLatency) {
           stats.latency = Date.now() - started
@@ -157,6 +207,8 @@ export class AgyAiProviderService extends Service implements AiProvider {
     } catch (error) {
       this.recordFailure(serviceName, error, options.signal)
       throw this.toAiError(error, serviceName)
+    } finally {
+      await staged?.cleanup()
     }
   }
 

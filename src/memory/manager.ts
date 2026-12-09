@@ -606,6 +606,15 @@ export class GroupMemoryManager {
     return state.profiles[userId]
   }
 
+  async listMemberProfiles(groupId: string): Promise<MemberProfile[]> {
+    const state = await this.store.load(groupId)
+    return Object.values(state.profiles).sort((a, b) => b.familiarity - a.familiarity || b.lastSeenAt - a.lastSeenAt)
+  }
+
+  async listGroupIds(): Promise<string[]> {
+    return this.store.listStoredGroupIds()
+  }
+
   async getStats(groupId: string, nowMs = Date.now()): Promise<{
     workingMessages: number
     unconsolidated: number

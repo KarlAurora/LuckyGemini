@@ -2,7 +2,9 @@
 
 将原生 **[Antigravity CLI (`agy`)](https://antigravity.google/docs/cli/reference)** 直接接入 **[LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot)** 作为 AI 服务源的官方 SDK 插件，并内置：
 
-- **原生 `agy-cli` 服务源 (`ctx.ai`)**：基于 `@luckylillia/plugin-sdk`（Cordis 架构）直接实现 `ai` 服务，兼容 `@luckylillia/plugin-aiprovider` 的 `ctx.ai` 接口（`list / get / chat / stream / request`）与 WebUI `.role('ai-model')` 下拉模型选择，同时可选开启本地 OpenAI 兼容 HTTP 桥接。
+- **原生 `agy-cli` 服务源 (`ctx.ai`)**：基于 `@luckylillia/plugin-sdk`（Cordis 架构）直接实现 `ai` 服务，兼容 `@luckylillia/plugin-aiprovider` 的 `ctx.ai` 接口（`list / get / chat / stream / request`）与 WebUI `.role('ai-model')` 下拉模型选择，并支持原生多模态（图片/表情包/音视频）与原生联网搜索（`search_web`），同时可选开启本地 OpenAI 兼容 HTTP 桥接。
+- **可视化 LuckyGemini WebUI 工作台 (`webui/index.js`)**：提供独立侧边栏工作台、仪表盘状态卡片与分标签配置弹窗，支持一键测活、一键拉取 `agy models`、快捷能力开关、SillyTavern 角色卡/世界书拖拽导入、世界书实时触发模拟器、群聊动态记忆与群友档案可视化管理，以及表情包库在线预览/上传/打标。
+- **富媒体与拟人互动能力**：支持自动递归展开并读取合并转发聊天记录（含转发内附图与表情包）、接收理解群友图片与表情包、对戳一戳（含反戳）与贴表情做出自然反馈，以及让模型在合适时机主动使用表情包回复、行内 QQ 表情或给消息贴表情。
 - **可热配置模型人设与语言风格**：支持 WebUI 表单、JSON 预设文件（兼容 SillyTavern Character Card V2）、按群聊独立覆写、少样本对话示例、去 AI 腔规则、宏展开（`{{char}}` / `{{user}}` / `{{group}}` / `{{time}}`）以及自然多气泡分条发送。
 - **类 SillyTavern 世界知识（World Info / Lorebook）挂载**：兼容 SillyTavern V2/V3 导出 JSON，支持常驻词条、主/次关键词与 `AND_ANY / AND_ALL / NOT_ANY / NOT_ALL` 选择性逻辑、`/regex/i` 正则、递归扫描、Sticky 持续、Cooldown 冷却、Delay 延迟、互斥组（Inclusion Groups）、插入位置（`before_char` / `after_char` / `before_an` / `after_an` / `at_depth`）及 Token 预算裁剪。
 - **拟真动态遗忘的群聊记忆系统**：无需原生编译依赖，结合艾宾浩斯遗忘曲线、情绪显著性（情感强度/效价调制）、间隔重复强化（Spacing Effect）、记忆清晰度渐变（`vivid` 清晰 → `hazy` 模糊印象 → `dormant` 沉睡线索唤醒 → `forgotten` 自然遗忘归档）、冲突覆盖（Superseding）、联想扩散激活与群友印象档案。
@@ -24,7 +26,7 @@ npm run build
 npm test
 ```
 
-将本仓库构建后的目录（包含 `package.json` 与 `lib/`）放入 LuckyLilliaBot 的插件目录：
+将本仓库构建后的目录（包含 `package.json`、`lib/` 与 `webui/`）放入 LuckyLilliaBot 的插件目录：
 
 ```text
 <LuckyLilliaBot>/data/plugins/LuckyGemini/

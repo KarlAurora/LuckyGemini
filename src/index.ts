@@ -5,10 +5,13 @@ import { AgyDriver } from './agy/driver.js'
 import type { AgyExecutor } from './agy/types.js'
 import { GroupChatHandler, resolveEffectivePersonaAndStyle, type ChatRuntimeState } from './bot/chat-handler.js'
 import { registerLuckyGeminiCommands } from './bot/commands.js'
+import { BotEventHandler } from './bot/events.js'
+import { StickerManager } from './bot/stickers.js'
 import { OpenAIBridgeServer } from './bridge/openai-server.js'
 import { Config } from './config.js'
 import { LorebookEngine } from './lorebook/engine.js'
 import { loadLorebooksFromDir, normalizeLoreEntry } from './lorebook/loader.js'
+import { MediaStager } from './media/staging.js'
 import { GroupMemoryManager } from './memory/manager.js'
 import { compilePersonaBlock, compileStyleBlock } from './persona/compiler.js'
 import { loadPersonaPresetsFromDir } from './persona/presets.js'
@@ -37,6 +40,12 @@ export type { GroupMemoryState, MemberProfile, MemoryNode, MemoryRecallResult } 
 export { assembleChatPrompt, formatChatMessagesForAgy } from './prompt/assembler.js'
 export { AgyAiProviderService, LuckyAiError } from './provider/service.js'
 export { OpenAIBridgeServer } from './bridge/openai-server.js'
+export { MediaStager } from './media/staging.js'
+export { StickerManager } from './bot/stickers.js'
+export { extractRichMessageContent } from './bot/forward.js'
+export { parseModelActions, renderTextWithFaces, executeBotReaction, executeBotPoke } from './bot/actions.js'
+export { BotEventHandler, detectPokeEvent, detectReactionEvent } from './bot/events.js'
+export { resolveEmojiSpec, describeEmojiId, QQ_EMOJI_CATALOG } from './bot/emoji-catalog.js'
 
 export interface LuckyGeminiApplyOptions {
   /** Optional custom AgyExecutor override (primarily for tests) */
@@ -56,6 +65,9 @@ function buildDriverConfig(config: Config) {
     inputTransport: config.agy.inputTransport,
     maxConcurrency: config.agy.maxConcurrency,
     extraArgs: config.agy.extraArgs,
+    enableWebSearch: config.agy.enableWebSearch,
+    enableMultimodal: config.agy.enableMultimodal,
+    denyDangerousTools: config.agy.denyDangerousTools,
   }
 }
 
@@ -104,6 +116,13 @@ export function apply(
     config: config.memory,
     executor,
   })
+
+  const mediaStager = new MediaStager(getDataDir)
+  ctx.inject(['http'], (httpCtx) => {
+    mediaStager.setHttp(httpCtx.http)
+    httpCtx.effect(() => () => mediaStager.setHttp(undefined))
+  })
+  const stickers = new StickerManager(getDataDir)
 
   const reloadAssets = async () => {
     const dataDir = await getDataDir()
@@ -165,8 +184,8 @@ export function apply(
   // Trigger initial asynchronous loading of file-based lorebooks & persona presets
   void reloadAssets().catch((err) => logger.warn('Initial asset load failed:', err))
 
-  // Register native Cordis `ctx.ai` service powered by `agy-cli`
-  ctx.plugin(AgyAiProviderService, { driver: executor, state: providerState })
+  // Register native Cordis `ctx.ai` service powered by `agy-cli` (with native multimodal staging!)
+  ctx.plugin(AgyAiProviderService, { driver: executor, state: providerState, mediaStager })
 
   // Live config hot-update without restarting dependent plugins
   ctx.on('internal/update' as any, (next: Config) => {
@@ -192,10 +211,11 @@ export function apply(
     void memory.flushAll()
   })
 
-  // Periodic forgetting curve maintenance sweep
+  // Periodic forgetting curve maintenance sweep & media cache pruning
   const sweepIntervalMs = Math.max(5, config.memory.sweepIntervalMinutes) * 60_000
   ctx.inject(['timer'], (timerCtx) => {
     timerCtx.interval(() => {
+      void mediaStager.pruneExpired().catch(() => {})
       if (!runtime.config.memory.enabled) return
       void memory
         .runGlobalForgettingSweep()
@@ -209,20 +229,30 @@ export function apply(
     }, sweepIntervalMs)
   })
 
-  // Register WebUI HTTP routes for `.role('ai-model')` & LuckyGemini diagnostics
+  // Register WebUI HTTP routes for `.role('ai-model')` & LuckyGemini interactive workbench
   ctx.inject(['webuiServer', 'ai'], (webCtx) => {
     const aiProvider = webCtx.ai as AgyAiProviderService
     webCtx.webuiServer.route('/api/aiprovider', createAiProviderWebUiHandler(aiProvider))
     webCtx.webuiServer.route(
       '/api/luckygemini',
-      createLuckyGeminiWebUiHandler({ provider: aiProvider, lorebook, memory }),
+      createLuckyGeminiWebUiHandler({
+        provider: aiProvider,
+        lorebook,
+        memory,
+        stickers,
+        runtime,
+        getDataDir,
+        reloadAssets,
+      }),
     )
   })
 
-  // Register native LuckyLilliaBot chat observer & responder
+  // Register native LuckyLilliaBot chat observer, responder & interactive poke/reaction handler
   ctx.inject(['bots'], (botCtx) => {
-    const handler = new GroupChatHandler(botCtx, runtime, executor, lorebook, memory)
+    const handler = new GroupChatHandler(botCtx, runtime, executor, lorebook, memory, mediaStager, stickers)
     handler.register()
+    const eventHandler = new BotEventHandler(botCtx, runtime, executor, lorebook, memory, stickers)
+    eventHandler.register()
   })
 
   // Register `/lg` command suite
@@ -234,6 +264,7 @@ export function apply(
       provider: cmdCtx.ai as AgyAiProviderService,
       lorebook,
       memory,
+      stickers,
       reloadAssets,
     })
   })
