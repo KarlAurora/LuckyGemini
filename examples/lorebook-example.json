@@ -1,0 +1,65 @@
+{
+  "name": "星光咖啡馆世界书 (SillyTavern V2/V3 兼容示例)",
+  "description": "演示常量词条、关键词+次级条件、正则触发、递归触发、Sticky 持续、互斥组与深度注入",
+  "scan_depth": 6,
+  "token_budget": 1000,
+  "recursive_scanning": true,
+  "entries": {
+    "0": {
+      "uid": 0,
+      "comment": "常驻背景：星光咖啡馆",
+      "key": [],
+      "keysecondary": [],
+      "content": "星光咖啡馆位于老城巷尾的二楼，营业时间为晚八点至凌晨四点，招牌饮品是「月影冷萃」与「海盐热可可」。",
+      "constant": true,
+      "selective": false,
+      "order": 200,
+      "position": 0,
+      "disable": false,
+      "probability": 100
+    },
+    "1": {
+      "uid": 1,
+      "comment": "招牌饮品：月影冷萃（可触发递归词条“星尘豆”）",
+      "key": ["月影冷萃", "招牌", "点单"],
+      "keysecondary": [],
+      "content": "月影冷萃使用「星尘豆」慢萃 16 小时，入口有淡淡柑橘与雪松尾韵，喝完不会心悸。",
+      "constant": false,
+      "selective": false,
+      "order": 150,
+      "position": 1,
+      "disable": false,
+      "sticky": 2,
+      "probability": 100
+    },
+    "2": {
+      "uid": 2,
+      "comment": "递归触发词条：星尘豆",
+      "key": ["星尘豆"],
+      "keysecondary": [],
+      "content": "星尘豆是{{char}}托远行朋友从高海拔雾林带回的限量咖啡豆，每批只烘焙三罐。",
+      "constant": false,
+      "selective": false,
+      "order": 120,
+      "position": 1,
+      "disable": false,
+      "delayUntilRecursion": 1,
+      "probability": 100
+    },
+    "3": {
+      "uid": 3,
+      "comment": "选择性逻辑示例：深夜加班安慰",
+      "key": ["加班", "通宵", "熬夜"],
+      "keysecondary": ["咖啡", "困", "累", "寄了"],
+      "selective": true,
+      "selectiveLogic": 0,
+      "content": "当群友提到深夜加班或熬夜疲惫时，{{char}}会顺手递上一杯假想的热可可或无因花草茶，提醒对方注意休息。",
+      "constant": false,
+      "order": 110,
+      "position": 4,
+      "depth": 2,
+      "disable": false,
+      "probability": 100
+    }
+  }
+}

@@ -1,0 +1,80 @@
+{
+  "name": "luckylillia-plugin-lucky-gemini",
+  "version": "0.1.0",
+  "description": "Use native agy-cli as a LuckyLilliaBot AI service provider & group chat bot with customizable persona, language style, SillyTavern lorebooks, and dynamic forgetting group memory",
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "bin": {
+    "lucky-gemini-bridge": "lib/bridge/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "import": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "examples",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p .",
+    "dev": "tsc -p . --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bridge": "node lib/bridge/cli.js"
+  },
+  "keywords": [
+    "luckylillia-plugin",
+    "luckylillia",
+    "llbot",
+    "antigravity",
+    "agy-cli",
+    "gemini",
+    "sillytavern",
+    "lorebook",
+    "memory"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "@luckylillia/plugin-sdk": "^1.0.1"
+  },
+  "devDependencies": {
+    "@luckylillia/plugin-aiprovider": "^1.0.1",
+    "@luckylillia/plugin-sdk": "^1.0.1",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  },
+  "llbot": {
+    "title": {
+      "zh": "LuckyGemini · 原生 AGY AI 服务与群聊记忆",
+      "en": "LuckyGemini · Native AGY AI & Group Memory"
+    },
+    "category": "service",
+    "description": {
+      "zh": "将原生 agy-cli 直接接入 LuckyLilliaBot 作为 AI 服务源，并支持人设、语言风格、类 SillyTavern 世界书挂载以及拟真动态遗忘的群聊记忆系统",
+      "en": "Native agy-cli AI provider and group chat bot for LuckyLilliaBot with configurable persona, language style, SillyTavern-compatible lorebooks, and realistic forgetting group memory"
+    },
+    "icon": "sparkles",
+    "service": {
+      "implements": [
+        "ai"
+      ],
+      "optional": [
+        "bots",
+        "commands",
+        "timer",
+        "webuiServer"
+      ],
+      "labels": {
+        "ai": "AI 服务 (AGY CLI)"
+      }
+    }
+  }
+}

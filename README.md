@@ -1,0 +1,127 @@
+# LuckyGemini
+
+将原生 **[Antigravity CLI (`agy`)](https://antigravity.google/docs/cli/reference)** 直接接入 **[LuckyLilliaBot (LLBot)](https://github.com/LuckyLilliaDev/LuckyLilliaBot)** 作为 AI 服务源的官方 SDK 插件，并内置：
+
+- **原生 `agy-cli` 服务源 (`ctx.ai`)**：基于 `@luckylillia/plugin-sdk`（Cordis 架构）直接实现 `ai` 服务，兼容 `@luckylillia/plugin-aiprovider` 的 `ctx.ai` 接口（`list / get / chat / stream / request`）与 WebUI `.role('ai-model')` 下拉模型选择，同时可选开启本地 OpenAI 兼容 HTTP 桥接。
+- **可热配置模型人设与语言风格**：支持 WebUI 表单、JSON 预设文件（兼容 SillyTavern Character Card V2）、按群聊独立覆写、少样本对话示例、去 AI 腔规则、宏展开（`{{char}}` / `{{user}}` / `{{group}}` / `{{time}}`）以及自然多气泡分条发送。
+- **类 SillyTavern 世界知识（World Info / Lorebook）挂载**：兼容 SillyTavern V2/V3 导出 JSON，支持常驻词条、主/次关键词与 `AND_ANY / AND_ALL / NOT_ANY / NOT_ALL` 选择性逻辑、`/regex/i` 正则、递归扫描、Sticky 持续、Cooldown 冷却、Delay 延迟、互斥组（Inclusion Groups）、插入位置（`before_char` / `after_char` / `before_an` / `after_an` / `at_depth`）及 Token 预算裁剪。
+- **拟真动态遗忘的群聊记忆系统**：无需原生编译依赖，结合艾宾浩斯遗忘曲线、情绪显著性（情感强度/效价调制）、间隔重复强化（Spacing Effect）、记忆清晰度渐变（`vivid` 清晰 → `hazy` 模糊印象 → `dormant` 沉睡线索唤醒 → `forgotten` 自然遗忘归档）、冲突覆盖（Superseding）、联想扩散激活与群友印象档案。
+
+---
+
+## 前置要求
+
+1. 已安装并完成一次交互式登录认证的原生 **`agy-cli`**（在终端执行 `agy` 完成认证，执行 `agy models` 可列出可用模型）。
+2. Node.js >= 20 与 LuckyLilliaBot 运行环境。
+
+---
+
+## 构建与安装到 LuckyLilliaBot
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+将本仓库构建后的目录（包含 `package.json` 与 `lib/`）放入 LuckyLilliaBot 的插件目录：
+
+```text
+<LuckyLilliaBot>/data/plugins/LuckyGemini/
+```
+
+然后在 LuckyLilliaBot WebUI 的插件页面启用 **LuckyGemini** 即可。
+
+> **两种接入方式自由选择：**
+> 1. **直接作为原生 `ctx.ai` 服务源（推荐）**：LuckyGemini 声明 `llbot.service.implements: ["ai"]`，可直接替代 `@luckylillia/plugin-aiprovider`，让所有依赖 `inject: ['ai']` 的 LLBot 插件直接调用原生 `agy-cli`。
+> 2. **与 `@luckylillia/plugin-aiprovider` 共存（OpenAI 兼容桥接）**：若你已在 LLBot 中使用 `@luckylillia/plugin-aiprovider` 管理多家模型，可单独启动本仓库自带的本地桥接：
+>    ```bash
+>    npm run bridge
+>    # 默认监听 http://127.0.0.1:18790/v1
+>    ```
+>    然后在 `@luckylillia/plugin-aiprovider` 中添加该地址作为 OpenAI 兼容服务源即可。
+
+---
+
+## 核心模块架构
+
+```text
+src/
+├── index.ts                 # LuckyLilliaBot 插件入口（Cordis 生命周期、服务与指令注册）
+├── config.ts                # Schemastery WebUI 配置 Schema
+├── agy/
+│   ├── driver.ts            # 原生 agy-cli 进程驱动（stdin 传输、并发信号量、超时/中断、流式 NDJSON）
+│   ├── parser.ts            # JSON / stream-json / agy models 解析与 <think> 过滤
+│   └── types.ts
+├── provider/
+│   ├── service.ts           # 兼容 @luckylillia/plugin-aiprovider 的原生 ctx.ai 服务实现
+│   └── webui-routes.ts      # /api/aiprovider/* 与 /api/luckygemini/* 路由
+├── persona/
+│   ├── presets.ts           # 内置人设/风格预设 + JSON/SillyTavern V2 角色卡加载器
+│   ├── compiler.ts          # 人设、语言风格、少样本示例与宏编译
+│   └── types.ts
+├── lorebook/
+│   ├── loader.ts            # SillyTavern World Info V2/V3 JSON 解析与目录热加载
+│   ├── engine.ts            # 关键词/正则/选择性逻辑/递归/Sticky/Cooldown/互斥组/Token 预算引擎
+│   └── types.ts
+├── memory/
+│   ├── forgetting.ts        # 艾宾浩斯遗忘曲线、情绪显著性、间隔重复强化、四档清晰度退化
+│   ├── retriever.ts         # 中英混合分词检索 + 参与者加权 + 沉睡线索唤醒 + 一跳联想扩散
+│   ├── extractor.ts         # agy-cli 结构化 JSON Schema 记忆提炼 + 本地零开销启发式降级
+│   ├── store.ts             # 零原生依赖原子化 JSON 持久化（按群隔离）
+│   ├── manager.ts           # 群聊记忆全生命周期管理（观察、召回、提炼、合并、遗忘扫描）
+│   └── types.ts
+├── prompt/
+│   └── assembler.ts         # 类 SillyTavern 分层提示词装配器
+├── bot/
+│   ├── chat-handler.ts      # Satori 群聊/私聊观察器、触发判定与多气泡回复发送
+│   └── commands.ts          # /lg 管理指令集
+└── bridge/
+    ├── openai-server.ts     # 本地 OpenAI 兼容 HTTP/SSE 服务
+    └── cli.ts               # 独立桥接命令行入口
+```
+
+---
+
+## 动态记忆与遗忘机制说明
+
+每条从群聊提炼的记忆节点维护稳定性 $S$（小时），可提取度随时间自然衰减：
+
+$$R(t) = \exp\left(-\frac{\Delta t \cdot \text{rate}}{S}\right)$$
+
+- **初始稳定性分化**：情绪起伏强烈、重要性高、或属于群梗/偏好/关系类的记忆初始稳定性远高于普通流水账；
+- **四档渐进退化**：
+  - `vivid`（$R \ge 0.60$）：清晰记忆，可直接自然提及细节；
+  - `hazy`（$0.25 \le R < 0.60$）：模糊印象，仅向模型提供压缩后的 `gist`，让角色像真人一样说出“我好像隐约记得…”；
+  - `dormant`（$0.08 \le R < 0.25$）：沉睡记忆，平时不再主动浮现，但当群聊出现强相关关键词时会被**线索唤醒**（“经你一说我突然想起来了”）；
+  - `forgotten`（$R < 0.08$）：在定期维护扫描时归档遗忘（已 `pin` 的核心记忆永久豁免）。
+- **间隔重复强化（Spacing Effect）**：短时间连续刷屏提及几乎不增加长期稳定性，但在记忆开始淡忘的黄金间隔被自然提起时，稳定性显著提升，逐步固化为长期记忆。
+- **冲突更新（Superseding）**：当群友改变偏好或新事实推翻旧事实时，旧记忆被标记覆盖并加速衰减，避免“新旧记忆打架”。
+
+---
+
+## 群聊管理指令
+
+| 指令 | 说明 |
+| --- | --- |
+| `lg help` | 查看指令帮助 |
+| `lg status` | 查看 `agy-cli` 状态、当前人设、语言风格、已挂载世界书与记忆统计 |
+| `lg models` | 实时运行 `agy models` 获取可用模型列表 |
+| `lg persona [预设名\|描述\|reset]` | 查看、切换或临时修改当前群人设 |
+| `lg style [风格名\|语气\|reset]` | 切换当前群语言风格（内置 `casual`/`witty`/`gentle`/`scholarly`/`nyan`） |
+| `lg lore <list\|reload\|mount\|unmount\|test>` | 查看、热重载、按群挂载/卸载或测试 SillyTavern 世界书触发 |
+| `lg memory <stats\|list\|search\|remember\|pin\|forget\|consolidate\|sweep\|profile>` | 查看统计、搜索、手动记录/固定/遗忘、立即提炼、执行遗忘维护或查看群友印象档案 |
+| `lg reset` | 清空当前群短期工作记忆缓冲（保留长期记忆与群友档案） |
+
+---
+
+## 示例配置
+
+- 人设与风格预设示例：[`examples/persona-lillia.json`](./examples/persona-lillia.json)
+- SillyTavern V2/V3 世界书示例：[`examples/lorebook-example.json`](./examples/lorebook-example.json)
+
+将自定义的 `.json` 文件放入插件数据目录下的 `personas/` 或 `lorebooks/` 文件夹，执行 `lg lore reload` 即可热加载生效。
+
+## License
+
+MIT

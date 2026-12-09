@@ -1,0 +1,10 @@
+node_modules/
+lib/
+dist/
+coverage/
+.lucky-gemini-data/
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.*
