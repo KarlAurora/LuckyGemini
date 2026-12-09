@@ -88,7 +88,7 @@ export const DEFAULT_AGY_CONFIG: AgyDriverConfig = {
   timeoutMs: 120_000,
   sandbox: true,
   disableSlashCommands: true,
-  inputTransport: 'stdin',
+  inputTransport: 'arg',
   maxConcurrency: 3,
 }
 
@@ -139,13 +139,6 @@ export class AgyDriver implements AgyExecutor {
     schemaArg?: string,
   ): { args: string[]; stdinPayload?: string } {
     const args: string[] = [...(this.config.binaryArgs ?? [])]
-    const useStdin = this.config.inputTransport !== 'arg'
-
-    if (useStdin) {
-      args.push('--print', '--input-format', 'text')
-    } else {
-      args.push('--print', request.prompt)
-    }
 
     args.push('--output-format', outputFormat)
 
@@ -192,9 +185,13 @@ export class AgyDriver implements AgyExecutor {
       args.push(...request.extraArgs)
     }
 
+    // Native `agy` requires `--print=<prompt>` (Go flag parser treats `--print` as a string flag;
+    // attaching via `=` also safely handles prompts that start with `-` or contain newlines).
+    args.push(`--print=${request.prompt}`)
+
     return {
       args,
-      stdinPayload: useStdin ? request.prompt : undefined,
+      stdinPayload: undefined,
     }
   }
 

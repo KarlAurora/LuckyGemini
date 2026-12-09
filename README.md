@@ -50,7 +50,7 @@ src/
 ├── index.ts                 # LuckyLilliaBot 插件入口（Cordis 生命周期、服务与指令注册）
 ├── config.ts                # Schemastery WebUI 配置 Schema
 ├── agy/
-│   ├── driver.ts            # 原生 agy-cli 进程驱动（stdin 传输、并发信号量、超时/中断、流式 NDJSON）
+│   ├── driver.ts            # 原生 agy-cli 进程驱动（--print=<prompt> 安全传参、并发信号量、超时/中断、流式 NDJSON）
 │   ├── parser.ts            # JSON / stream-json / agy models 解析与 <think> 过滤
 │   └── types.ts
 ├── provider/

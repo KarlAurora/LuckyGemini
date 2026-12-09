@@ -241,5 +241,6 @@ describe('GroupMemoryManager lifecycle, retrieval, consolidation & persistence',
     expect(state.memories.find((m) => m.id === oldMemId)?.supersededBy).toBeTruthy()
     expect(state.profiles.u1.interests).toContain('乌龙茶')
     expect(state.groupCulture).toContain('群里流行下午三点互相提醒喝茶')
+    await manager.flushAll()
   })
 })

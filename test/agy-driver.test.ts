@@ -53,18 +53,51 @@ describe('agy-cli parsers', () => {
     expect(visible).toBe('Hello world!')
   })
 
-  it('parses stream-json NDJSON events', () => {
-    expect(parseAgyStreamLine(JSON.stringify({ type: 'init', session_id: 's1', model: 'm1' }))).toEqual({
+  it('parses real agy stream-json NDJSON event envelopes and legacy type envelopes', () => {
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: 'init',
+          conversation_id: 'conv-1',
+          init: { model: 'gemini-4-neon-medium', cwd: '/tmp' },
+        }),
+      ),
+    ).toEqual({
       type: 'init',
-      sessionId: 's1',
-      model: 'm1',
+      sessionId: 'conv-1',
+      model: 'gemini-4-neon-medium',
     })
     expect(
-      parseAgyStreamLine(JSON.stringify({ type: 'message', role: 'assistant', content: 'hi', delta: true })),
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: { step_index: 0, state: 'DONE', step_type: 'user_input' },
+        }),
+      ),
+    ).toBeUndefined()
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: 'step_update',
+          step_update: { step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '你好' },
+        }),
+      ),
     ).toEqual({
       type: 'delta',
-      text: 'hi',
+      text: '你好',
       isCumulative: false,
+    })
+    expect(
+      parseAgyStreamLine(
+        JSON.stringify({
+          event: 'result',
+          result: { conversation_id: 'conv-1', status: 'SUCCESS', response: '你好！' },
+        }),
+      ),
+    ).toMatchObject({
+      type: 'result',
+      text: '你好！',
+      conversationId: 'conv-1',
     })
     expect(parseAgyStreamLine(JSON.stringify({ type: 'error', message: 'rate limit' }))).toEqual({
       type: 'error',
@@ -98,31 +131,34 @@ if (args[0] === 'models') {
   console.log('gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)')
   process.exit(0)
 }
-let stdin = ''
-try {
-  stdin = readFileSync(0, 'utf8')
-} catch {}
+const printArg = args.find((a) => a.startsWith('--print='))
+const promptText = printArg ? printArg.slice('--print='.length) : ''
+if (!printArg) {
+  console.error('Error: --print=<prompt> is required')
+  process.exit(2)
+}
 const fmtIdx = args.indexOf('--output-format')
 const fmt = fmtIdx >= 0 ? args[fmtIdx + 1] : 'text'
 const modelIdx = args.indexOf('--model')
 const model = modelIdx >= 0 ? args[modelIdx + 1] : 'gemini-4-neon-medium'
-if (stdin.includes('TRIGGER_AUTH_ERR')) {
+if (promptText.includes('TRIGGER_AUTH_ERR')) {
   console.error('Error: authentication required, please login')
   process.exit(1)
 }
-if (stdin.includes('TRIGGER_SLOW')) {
+if (promptText.includes('TRIGGER_SLOW')) {
   setTimeout(() => console.log('{}'), 5000)
 } else if (fmt === 'stream-json') {
-  console.log(JSON.stringify({ type: 'init', session_id: 'sess-1', model }))
-  console.log(JSON.stringify({ type: 'message', role: 'assistant', content: '<think>hmm</think>第一段', delta: true }))
-  console.log(JSON.stringify({ type: 'message', role: 'assistant', content: '第二段', delta: true }))
-  console.log(JSON.stringify({ type: 'result', response: '第一段第二段', model }))
+  console.log(JSON.stringify({ event: 'init', conversation_id: 'sess-1', init: { model } }))
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 0, state: 'DONE', step_type: 'user_input' } }))
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'ACTIVE', step_type: 'agent_response', text_delta: '<think>hmm</think>第一段' } }))
+  console.log(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'agent_response', text_delta: '第二段' } }))
+  console.log(JSON.stringify({ event: 'result', result: { conversation_id: 'sess-1', status: 'SUCCESS', response: '第一段第二段', model } }))
 } else {
   console.log(JSON.stringify({
     status: 'SUCCESS',
     model,
     conversation_id: 'conv-mock-1',
-    response: 'ECHO:' + stdin.trim(),
+    response: 'ECHO:' + promptText.trim(),
     usage: { input_tokens: 10, output_tokens: 5 }
   }))
 }

@@ -229,22 +229,39 @@ export function parseAgyStreamLine(line: string): AgyStreamEvent | undefined {
   const obj = tryParseJsonObject(trimmed)
   if (!obj) return undefined
 
-  const type = typeof obj.type === 'string' ? obj.type.toLowerCase() : ''
+  // Native `agy --output-format stream-json` uses `"event"` envelopes:
+  //   {"event":"init","conversation_id":"...","init":{...}}
+  //   {"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"..."}}
+  //   {"event":"result","result":{"status":"SUCCESS","response":"...","usage":{...}}}
+  const kind =
+    typeof obj.event === 'string'
+      ? obj.event.toLowerCase()
+      : typeof obj.type === 'string'
+        ? obj.type.toLowerCase()
+        : ''
 
-  if (type === 'init' || type === 'session_start') {
+  if (kind === 'init' || kind === 'session_start') {
+    const inner = obj.init && typeof obj.init === 'object' ? (obj.init as Record<string, unknown>) : obj
     return {
       type: 'init',
       sessionId:
-        typeof obj.session_id === 'string'
-          ? obj.session_id
-          : typeof obj.conversation_id === 'string'
-            ? obj.conversation_id
+        typeof obj.conversation_id === 'string'
+          ? obj.conversation_id
+          : typeof obj.session_id === 'string'
+            ? obj.session_id
+            : typeof inner.conversation_id === 'string'
+              ? inner.conversation_id
+              : undefined,
+      model:
+        typeof inner.model === 'string'
+          ? inner.model
+          : typeof obj.model === 'string'
+            ? obj.model
             : undefined,
-      model: typeof obj.model === 'string' ? obj.model : undefined,
     }
   }
 
-  if (type === 'error') {
+  if (kind === 'error') {
     const message =
       typeof obj.message === 'string'
         ? obj.message
@@ -258,16 +275,42 @@ export function parseAgyStreamLine(line: string): AgyStreamEvent | undefined {
     }
   }
 
-  if (type === 'thinking' || type === 'reasoning') {
+  if (kind === 'thinking' || kind === 'reasoning') {
     const text = extractTextFromField(obj.content ?? obj.text ?? obj.delta) ?? ''
     if (!text) return undefined
     return { type: 'reasoning', text }
   }
 
-  if (type === 'message' || type === 'step_update' || type === 'assistant' || type === 'delta' || type === 'content_block_delta') {
+  if (kind === 'step_update') {
+    const update =
+      obj.step_update && typeof obj.step_update === 'object'
+        ? (obj.step_update as Record<string, unknown>)
+        : obj
+    const stepType = typeof update.step_type === 'string' ? update.step_type.toLowerCase() : ''
+    if (stepType === 'user_input' || stepType === 'tool_call' || stepType === 'tool_result') {
+      return undefined
+    }
+    if (stepType === 'thinking' || stepType === 'reasoning') {
+      const text =
+        extractTextFromField(update.text_delta) ??
+        extractTextFromField(update.content) ??
+        extractTextFromField(update.text)
+      return text ? { type: 'reasoning', text } : undefined
+    }
+    const text =
+      extractTextFromField(update.text_delta) ??
+      extractTextFromField(update.content) ??
+      extractTextFromField(update.text) ??
+      extractTextFromField(update.response)
+    if (!text) return undefined
+    return { type: 'delta', text, isCumulative: false }
+  }
+
+  if (kind === 'message' || kind === 'assistant' || kind === 'delta' || kind === 'content_block_delta') {
     const role = typeof obj.role === 'string' ? obj.role.toLowerCase() : 'assistant'
     if (role !== 'assistant' && role !== 'model' && role !== '') return undefined
     const text =
+      extractTextFromField(obj.text_delta) ??
       extractTextFromField(obj.content) ??
       extractTextFromField(obj.text) ??
       extractTextFromField(obj.response) ??
@@ -277,25 +320,35 @@ export function parseAgyStreamLine(line: string): AgyStreamEvent | undefined {
     return { type: 'delta', text, isCumulative }
   }
 
-  if (type === 'result' || type === 'done' || type === 'complete') {
+  if (kind === 'result' || kind === 'done' || kind === 'complete') {
+    const inner =
+      obj.result && typeof obj.result === 'object' ? (obj.result as Record<string, unknown>) : obj
+    const status = typeof inner.status === 'string' ? inner.status.toUpperCase() : ''
+    const errMsg = typeof inner.error === 'string' && inner.error.trim() ? inner.error.trim() : undefined
+    if (status === 'ERROR' || errMsg) {
+      return {
+        type: 'error',
+        message: errMsg ?? 'agy-cli returned ERROR result',
+      }
+    }
     const text =
-      extractTextFromField(obj.response) ??
-      extractTextFromField(obj.result) ??
-      extractTextFromField(obj.text) ??
-      extractTextFromField(obj.content)
+      extractTextFromField(inner.response) ??
+      extractTextFromField(inner.result) ??
+      extractTextFromField(inner.text) ??
+      extractTextFromField(inner.content)
     return {
       type: 'result',
       text,
-      model: typeof obj.model === 'string' ? obj.model : undefined,
+      model: typeof inner.model === 'string' ? inner.model : undefined,
       conversationId:
-        typeof obj.conversation_id === 'string'
-          ? obj.conversation_id
-          : typeof obj.session_id === 'string'
-            ? obj.session_id
+        typeof inner.conversation_id === 'string'
+          ? inner.conversation_id
+          : typeof inner.session_id === 'string'
+            ? inner.session_id
             : undefined,
-      usage: extractUsage(obj.usage ?? obj.stats),
-      structuredOutput: obj.structured_output,
-      raw: obj,
+      usage: extractUsage(inner.usage ?? inner.stats),
+      structuredOutput: inner.structured_output,
+      raw: inner,
     }
   }
 
