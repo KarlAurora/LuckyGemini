@@ -1,12 +1,16 @@
-import { h, internalOf, type Bot } from '@luckylillia/plugin-sdk'
+import { h, internalOf, type Bot, type NeutralResource } from '@luckylillia/plugin-sdk'
 import type { IncomingMediaRef } from '../media/staging.js'
 import { describeEmojiId } from './emoji-catalog.js'
 
 export interface ExtractedMessageContent {
   /** Human-readable text summary of the message */
   text: string
-  /** Multimodal attachments (images, stickers, audio, video, files) */
+  /** Multimodal attachments (images, stickers, audio, video, files) including quoted & forwarded ones */
   media: IncomingMediaRef[]
+  /** Unpacked quoted message text, if the user replied to a previous message */
+  quoteText?: string
+  /** Author name of the quoted message, if known */
+  quoteAuthor?: string
   /** Unpacked merged forward chat transcript, if any */
   forwardTranscript?: string
   /** Number of messages unpacked from merged forwards */
@@ -29,10 +33,11 @@ function isLikelyStickerAttrs(attrs: Record<string, any> | undefined): boolean {
 function extractInlineElementTextAndMedia(
   elements: h[],
   options: { selfId?: string; source?: string },
-): { text: string; media: IncomingMediaRef[]; forwardNodes: h[]; hasSticker: boolean } {
+): { text: string; media: IncomingMediaRef[]; forwardNodes: h[]; quoteNodes: h[]; hasSticker: boolean } {
   const parts: string[] = []
   const media: IncomingMediaRef[] = []
   const forwardNodes: h[] = []
+  const quoteNodes: h[] = []
   let hasSticker = false
 
   const visit = (nodes: h[]) => {
@@ -49,8 +54,8 @@ function extractInlineElementTextAndMedia(
         const isSticker = node.type === 'mface' || node.type === 'marketface' || isLikelyStickerAttrs(attrs)
         if (isSticker) hasSticker = true
         const summary = String(attrs.summary ?? attrs.alt ?? attrs.title ?? '').trim()
-        const url = String(attrs.src ?? attrs.url ?? '').trim() || undefined
-        const fileId = String(attrs.file ?? attrs.id ?? '').trim() || undefined
+        const url = String(attrs.src ?? attrs.url ?? attrs.path ?? '').trim() || undefined
+        const fileId = String(attrs.file ?? attrs.file_id ?? attrs.id ?? '').trim() || undefined
         const label = summary || (isSticker ? '表情包' : '图片')
         parts.push(isSticker ? `[表情包:${label}]` : `[图片${summary ? `:${summary}` : ''}]`)
         if (url || fileId) {
@@ -68,23 +73,26 @@ function extractInlineElementTextAndMedia(
         const name = node.attrs?.name ? String(node.attrs.name) : id ? describeEmojiId(id) : '表情'
         parts.push(`[QQ表情:${name}]`)
       } else if (node.type === 'audio' || node.type === 'voice' || node.type === 'record') {
-        const url = String(node.attrs?.src ?? node.attrs?.url ?? '').trim() || undefined
+        const url = String(node.attrs?.src ?? node.attrs?.url ?? node.attrs?.path ?? '').trim() || undefined
+        const fileId = String(node.attrs?.file ?? node.attrs?.id ?? '').trim() || undefined
         parts.push('[语音]')
-        if (url) {
-          media.push({ kind: 'audio', url, label: '语音消息', source: options.source })
+        if (url || fileId) {
+          media.push({ kind: 'audio', url, fileId, label: '语音消息', source: options.source })
         }
       } else if (node.type === 'video') {
-        const url = String(node.attrs?.src ?? node.attrs?.url ?? '').trim() || undefined
+        const url = String(node.attrs?.src ?? node.attrs?.url ?? node.attrs?.path ?? '').trim() || undefined
+        const fileId = String(node.attrs?.file ?? node.attrs?.id ?? '').trim() || undefined
         parts.push('[视频]')
-        if (url) {
-          media.push({ kind: 'video', url, label: '视频消息', source: options.source })
+        if (url || fileId) {
+          media.push({ kind: 'video', url, fileId, label: '视频消息', source: options.source })
         }
       } else if (node.type === 'file') {
         const name = String(node.attrs?.title ?? node.attrs?.name ?? '文件').trim()
-        const url = String(node.attrs?.src ?? node.attrs?.url ?? '').trim() || undefined
+        const url = String(node.attrs?.src ?? node.attrs?.url ?? node.attrs?.path ?? '').trim() || undefined
+        const fileId = String(node.attrs?.file ?? node.attrs?.file_id ?? node.attrs?.id ?? '').trim() || undefined
         parts.push(`[文件:${name}]`)
-        if (url) {
-          media.push({ kind: 'file', url, label: name, source: options.source })
+        if (url || fileId) {
+          media.push({ kind: 'file', url, fileId, label: name, source: options.source })
         }
       } else if (
         node.type === 'forward' ||
@@ -93,7 +101,7 @@ function extractInlineElementTextAndMedia(
         forwardNodes.push(node)
         parts.push('[合并转发聊天记录]')
       } else if (node.type === 'quote') {
-        // Handled separately as quote metadata
+        quoteNodes.push(node)
       } else if (node.children?.length) {
         visit(node.children)
       }
@@ -105,6 +113,7 @@ function extractInlineElementTextAndMedia(
     text: parts.join('').replace(/\s+/g, ' ').trim(),
     media,
     forwardNodes,
+    quoteNodes,
     hasSticker,
   }
 }
@@ -116,9 +125,8 @@ interface UnpackedForwardLine {
   depth: number
 }
 
-function parseOneBotSegmentsToElements(rawContent: unknown): h[] {
+export function parseOneBotSegmentsToElements(rawContent: unknown): h[] {
   if (typeof rawContent === 'string') {
-    // Convert OneBot CQ codes if present, otherwise parse Satori markup
     const converted = rawContent
       .replace(/\[CQ:image,([^\]]+)\]/g, (_, kv: string) => {
         const url = kv.match(/url=([^,\]]+)/)?.[1] ?? ''
@@ -180,7 +188,6 @@ async function unpackForwardNode(params: {
 }): Promise<void> {
   if (params.depth > params.maxDepth || params.lines.length >= params.maxMessages) return
 
-  // Case 1: Pre-expanded Satori `<message forward><message><author name="..."/>...</message></message>`
   const childMessages = (params.node.children ?? []).filter((c) => c.type === 'message')
   if (childMessages.length > 0) {
     for (const msgNode of childMessages) {
@@ -203,7 +210,6 @@ async function unpackForwardNode(params: {
     return
   }
 
-  // Case 2: Lazy forward ID -> fetch via LuckyLillia OneBot internal `getForwardMsg`
   const forwardId = String(
     params.node.attrs?.id ?? params.node.attrs?.resid ?? params.node.attrs?.messageId ?? '',
   ).trim()
@@ -268,24 +274,106 @@ async function unpackForwardNode(params: {
 
 /**
  * Extracts readable text, multimodal attachments (images/stickers/audio/video),
- * and recursively unpacks merged forward chat logs from a Satori message.
+ * quoted message content/media, and recursively unpacked merged forward chat logs.
  */
 export async function extractRichMessageContent(params: {
   elements: h[]
   bot: Bot
   selfId?: string
+  channelId?: string
+  quote?: NeutralResource
   readForwardMessages?: boolean
   maxForwardDepth?: number
   maxForwardMessages?: number
 }): Promise<ExtractedMessageContent> {
   const base = extractInlineElementTextAndMedia(params.elements, { selfId: params.selfId })
   const media: IncomingMediaRef[] = [...base.media]
-  const forwardLines: UnpackedForwardLine[] = []
+  const allForwardNodes: h[] = [...base.forwardNodes]
+  let hasSticker = base.hasSticker
 
-  if (params.readForwardMessages !== false && base.forwardNodes.length > 0) {
+  // Unpack quoted / replied-to message (handles `<quote>` elements, `event.message.quote`, and `getMessage`/`getMsg` lookup!)
+  let quoteText: string | undefined
+  let quoteAuthor: string | undefined =
+    typeof params.quote?.user?.nick === 'string' && params.quote.user.nick.trim()
+      ? params.quote.user.nick.trim()
+      : typeof params.quote?.user?.name === 'string' && params.quote.user.name.trim()
+        ? params.quote.user.name.trim()
+        : typeof params.quote?.member?.nick === 'string' && params.quote.member.nick.trim()
+          ? params.quote.member.nick.trim()
+          : undefined
+
+  let quoteElements: h[] = []
+  let quoteId: string | undefined =
+    typeof params.quote?.id === 'string' && params.quote.id.trim() ? params.quote.id.trim() : undefined
+
+  for (const qNode of base.quoteNodes) {
+    if (!quoteId && qNode.attrs?.id) quoteId = String(qNode.attrs.id).trim()
+    if (!quoteAuthor) {
+      const authorEl = qNode.children?.find((c) => c.type === 'author')
+      const candidate = authorEl?.attrs?.name ?? authorEl?.attrs?.nickname ?? qNode.attrs?.name
+      if (candidate) quoteAuthor = String(candidate).trim()
+    }
+    const contentChildren = (qNode.children ?? []).filter((c) => c.type !== 'author')
+    if (contentChildren.length > 0) {
+      quoteElements.push(...contentChildren)
+    }
+  }
+
+  if (quoteElements.length === 0 && params.quote?.content) {
+    quoteElements = parseOneBotSegmentsToElements(params.quote.content)
+  }
+
+  // If quote only carried an ID without inline content/media, fetch the original message from the bot
+  if (quoteElements.length === 0 && quoteId) {
+    try {
+      if (params.bot.getMessage && params.channelId) {
+        const fetched = await params.bot.getMessage(params.channelId, quoteId)
+        if (fetched?.content) {
+          quoteElements = parseOneBotSegmentsToElements(fetched.content)
+        }
+        if (!quoteAuthor && (fetched?.user?.nick || fetched?.user?.name)) {
+          quoteAuthor = String(fetched.user.nick ?? fetched.user.name)
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    if (quoteElements.length === 0) {
+      const internal = internalOf(params.bot, 'luckylillia')
+      if (internal?.getMsg) {
+        try {
+          const fetched = await internal.getMsg({ message_id: quoteId })
+          const rawContent = fetched?.message ?? fetched?.raw_message
+          if (rawContent) {
+            quoteElements = parseOneBotSegmentsToElements(rawContent)
+          }
+          if (!quoteAuthor && (fetched?.sender?.card || fetched?.sender?.nickname)) {
+            quoteAuthor = String(fetched.sender.card || fetched.sender.nickname)
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  if (quoteElements.length > 0) {
+    const qExtracted = extractInlineElementTextAndMedia(quoteElements, {
+      selfId: params.selfId,
+      source: quoteAuthor ? `引用消息·${quoteAuthor}` : '引用消息',
+    })
+    if (qExtracted.text) quoteText = qExtracted.text
+    if (qExtracted.hasSticker) hasSticker = true
+    media.push(...qExtracted.media)
+    allForwardNodes.push(...qExtracted.forwardNodes)
+  }
+
+  const forwardLines: UnpackedForwardLine[] = []
+  if (params.readForwardMessages !== false && allForwardNodes.length > 0) {
     const maxDepth = Math.max(1, params.maxForwardDepth ?? 3)
     const maxMessages = Math.max(5, params.maxForwardMessages ?? 30)
-    for (const node of base.forwardNodes) {
+    for (const node of allForwardNodes) {
       await unpackForwardNode({
         node,
         bot: params.bot,
@@ -312,8 +400,10 @@ export async function extractRichMessageContent(params: {
   return {
     text: base.text,
     media,
+    quoteText,
+    quoteAuthor,
     forwardTranscript,
     forwardMessageCount: forwardLines.length,
-    hasSticker: base.hasSticker || media.some((m) => m.kind === 'sticker'),
+    hasSticker: hasSticker || media.some((m) => m.kind === 'sticker'),
   }
 }

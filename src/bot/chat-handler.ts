@@ -130,12 +130,25 @@ function cleanModelReply(rawText: string, charName: string): string {
   let text = rawText.trim()
   const escaped = charName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   text = text.replace(new RegExp(`^${escaped}(?:\\(你\\))?\\s*[:：]\\s*`), '')
+  // Strip accidental local file markdown links like `[image_1.png](file:///C:/...)`
+  text = text.replace(/\[([^\]]+)\]\(file:\/\/\/[^)]+\)/gi, '$1')
   return text.trim()
 }
+
+interface RecentGroupMedia {
+  messageId?: string
+  userId: string
+  userName: string
+  timestamp: number
+  media: IncomingMediaRef[]
+}
+
+const IMAGE_REF_PATTERN = /图|截图|照片|表情包|画|看.{0,4}(?:这|那|上|刚)|评价|什么意思|怎么看/
 
 export class GroupChatHandler {
   private readonly lastReplyAt = new Map<string, number>()
   private readonly busyScopes = new Set<string>()
+  private readonly recentMediaCache = new Map<string, RecentGroupMedia[]>()
 
   constructor(
     private readonly ctx: Context,
@@ -163,21 +176,61 @@ export class GroupChatHandler {
         elements: session.elements,
         bot: session.bot,
         selfId: session.selfId,
+        channelId: session.channelId ?? session.guildId,
+        quote: session.event.message?.quote,
         readForwardMessages: this.runtime.config.chat.readForwardMessages,
         maxForwardDepth: this.runtime.config.chat.maxForwardDepth,
         maxForwardMessages: this.runtime.config.chat.maxForwardMessages,
       })
 
       const rawText = rich.text
-      if (!rawText && rich.media.length === 0 && !rich.forwardTranscript) return next()
+      if (!rawText && rich.media.length === 0 && !rich.forwardTranscript && !rich.quoteText) return next()
 
       const scopeId = getScopeId(session)
       const speakerName = getSpeakerName(session)
       const groupName = session.event.guild?.name ?? (groupId ? `群 ${groupId}` : undefined)
-      const quoteAuthor =
-        typeof session.event.message?.quote?.user?.name === 'string'
-          ? session.event.message.quote.user.name
-          : undefined
+      const quoteAuthor = rich.quoteAuthor
+
+      // Cache incoming media references per group so follow-up replies ("评价上面那张图") can also see them!
+      const msgTimestamp = session.timestamp || Date.now()
+      if (rich.media.length > 0) {
+        const list = this.recentMediaCache.get(scopeId) ?? []
+        list.push({
+          messageId: session.messageId,
+          userId,
+          userName: speakerName,
+          timestamp: msgTimestamp,
+          media: rich.media.map((m) => ({
+            ...m,
+            source: m.source ?? `近期群聊·${speakerName}`,
+          })),
+        })
+        this.recentMediaCache.set(scopeId, list.slice(-8))
+      }
+
+      // If user quoted a message whose ID is in our recentMediaCache and quote didn't include inline URLs, recover its media!
+      const quoteId =
+        typeof session.event.message?.quote?.id === 'string'
+          ? session.event.message.quote.id
+          : session.elements.find((e) => e.type === 'quote')?.attrs?.id
+            ? String(session.elements.find((e) => e.type === 'quote')!.attrs!.id)
+            : undefined
+
+      const effectiveMedia: IncomingMediaRef[] = [...rich.media]
+      if (effectiveMedia.length === 0) {
+        const cached = this.recentMediaCache.get(scopeId) ?? []
+        const now = Date.now()
+        const matchedQuoted = quoteId ? cached.find((c) => c.messageId === quoteId) : undefined
+        if (matchedQuoted) {
+          effectiveMedia.push(...matchedQuoted.media)
+        } else if (IMAGE_REF_PATTERN.test(rawText)) {
+          // Recover the most recent image posted in the last 3 minutes when the user refers to it
+          const recent = [...cached].reverse().find((c) => now - c.timestamp <= 3 * 60_000)
+          if (recent) {
+            effectiveMedia.push(...recent.media.slice(0, 2))
+          }
+        }
+      }
 
       const observedContent = rich.forwardTranscript
         ? `${rawText}\n[合并转发摘要(${rich.forwardMessageCount}条)]\n${rich.forwardTranscript.slice(0, 400)}`
@@ -240,9 +293,10 @@ export class GroupChatHandler {
           speakerName,
           cleanInput: trigger.cleanInput || rawText || '[发送了媒体/表情包]',
           replyToUser: quoteAuthor,
+          quoteText: rich.quoteText,
           persona,
           style,
-          media: rich.media,
+          media: effectiveMedia,
           forwardTranscript: rich.forwardTranscript,
         })
         this.lastReplyAt.set(scopeId, Date.now())
@@ -362,6 +416,7 @@ export class GroupChatHandler {
     speakerName: string
     cleanInput: string
     replyToUser?: string
+    quoteText?: string
     persona: PersonaConfig
     style: LanguageStyleConfig
     media: IncomingMediaRef[]
@@ -421,6 +476,15 @@ export class GroupChatHandler {
           })
         : undefined
 
+    if (params.media.length > 0) {
+      this.ctx
+        .logger('lucky-gemini')
+        .info(
+          `Multimodal media detected: ${params.media.length}, staged for agy-cli: ${staged?.files.length ?? 0}`,
+        )
+    }
+
+    const supportsNativeFace = Boolean(params.session.bot.features?.includes('message.face'))
     const stickerCatalog =
       this.runtime.config.chat.allowModelStickers && this.stickers
         ? await this.stickers.buildCatalogPrompt(20)
@@ -440,6 +504,7 @@ export class GroupChatHandler {
           content: params.cleanInput,
           timestamp: nowMs,
           replyToUser: params.replyToUser,
+          quoteText: params.quoteText,
         },
         stagedMedia: staged?.files,
         forwardTranscript: params.forwardTranscript,
@@ -449,6 +514,7 @@ export class GroupChatHandler {
           reactionCatalogHint: formatReactionCatalogHint(),
           allowStickers: this.runtime.config.chat.allowModelStickers,
           stickerCatalog,
+          supportsNativeFace,
         },
         groupName: params.groupName,
         isDirect: params.session.isDirect,
@@ -492,7 +558,7 @@ export class GroupChatHandler {
             : [replyText]
 
         if (bubbles.length === 1) {
-          const fragment = renderTextWithFaces(bubbles[0])
+          const fragment = renderTextWithFaces(bubbles[0], supportsNativeFace)
           const sent = this.runtime.config.chat.quoteReply
             ? await params.session.reply(fragment)
             : await params.session.send(fragment)
@@ -500,7 +566,7 @@ export class GroupChatHandler {
         } else {
           const delay = this.runtime.config.chat.multiBubbleDelayMs
           for (let i = 0; i < bubbles.length; i++) {
-            const fragment = renderTextWithFaces(bubbles[i])
+            const fragment = renderTextWithFaces(bubbles[i], supportsNativeFace)
             const sent =
               i === 0 && this.runtime.config.chat.quoteReply
                 ? await params.session.reply(fragment)

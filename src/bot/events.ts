@@ -215,6 +215,7 @@ export class BotEventHandler {
           allowPoke: true,
           allowStickers: this.runtime.config.chat.allowModelStickers,
           stickerCatalog,
+          supportsNativeFace: Boolean(session.bot.features?.includes('message.face')),
         },
         isDirect: poke.isDirect,
         nowMs: now,
@@ -237,7 +238,8 @@ export class BotEventHandler {
       }
 
       if (actions.cleanText && poke.channelId) {
-        await session.bot.sendMessage(poke.channelId, renderTextWithFaces(actions.cleanText))
+        const supportsFace = Boolean(session.bot.features?.includes('message.face'))
+        await session.bot.sendMessage(poke.channelId, renderTextWithFaces(actions.cleanText, supportsFace))
         await this.memory.observeMessage(
           scopeId,
           { userId: session.selfId, userName: persona.name, content: actions.cleanText, timestamp: Date.now(), isBot: true },
@@ -344,6 +346,7 @@ export class BotEventHandler {
           reactionCatalogHint: formatReactionCatalogHint(),
           allowStickers: this.runtime.config.chat.allowModelStickers,
           stickerCatalog,
+          supportsNativeFace: Boolean(session.bot.features?.includes('message.face')),
         },
         isDirect: reaction.isDirect,
         nowMs: now,
@@ -368,7 +371,8 @@ export class BotEventHandler {
       }
 
       if (actions.cleanText && reaction.channelId) {
-        await session.bot.sendMessage(reaction.channelId, renderTextWithFaces(actions.cleanText))
+        const supportsFace = Boolean(session.bot.features?.includes('message.face'))
+        await session.bot.sendMessage(reaction.channelId, renderTextWithFaces(actions.cleanText, supportsFace))
         await this.memory.observeMessage(
           scopeId,
           { userId: session.selfId, userName: persona.name, content: actions.cleanText, timestamp: Date.now(), isBot: true },

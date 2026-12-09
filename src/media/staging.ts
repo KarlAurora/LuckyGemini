@@ -216,10 +216,19 @@ export class MediaStager {
 
     if (url && /^https?:\/\//i.test(url)) {
       if (this.http) {
-        const downloaded = await this.http.file(url, { timeout: 15_000 })
-        return { bytes: new Uint8Array(downloaded.data), mime: downloaded.type }
+        try {
+          const downloaded = await this.http.file(url, { timeout: 15_000 })
+          if (downloaded.data.byteLength > 0) {
+            return { bytes: new Uint8Array(downloaded.data), mime: downloaded.type }
+          }
+        } catch {
+          // Fallback to direct fetch below
+        }
       }
-      const res = await fetch(url, { signal: AbortSignal.timeout(15_000) })
+      const res = await fetch(url, {
+        headers: { 'user-agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(15_000),
+      })
       if (!res.ok) return undefined
       const buf = new Uint8Array(await res.arrayBuffer())
       return { bytes: buf, mime: res.headers.get('content-type') ?? undefined }

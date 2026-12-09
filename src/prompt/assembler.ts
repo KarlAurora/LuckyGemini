@@ -17,6 +17,8 @@ export interface PromptCapabilities {
   allowStickers?: boolean
   stickerCatalog?: string
   allowPoke?: boolean
+  /** Whether current bot platform supports native QQ `<face>` tags (`bot.features.includes('message.face')`) */
+  supportsNativeFace?: boolean
 }
 
 export interface PromptAssemblyInput {
@@ -31,6 +33,7 @@ export interface PromptAssemblyInput {
     content: string
     timestamp?: number
     replyToUser?: string
+    quoteText?: string
   }
   /** Locally staged images / stickers / audio / video for native agy-cli `view_file` inspection */
   stagedMedia?: StagedMediaFile[]
@@ -228,9 +231,15 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
         `- **表情包回复**：如果你觉得发一张表情包能让聊天更生动，可在回复末尾附带 \`[[sticker:表情包ID或标签]]\`（最多 1 个，切忌滥用）。可用表情包库：\n${input.capabilities.stickerCatalog}`,
       )
     }
-    capLines.push(
-      '- **行内 QQ 小黄脸**：需要时可在正文中穿插 `[[face:狗头]]`、`[[face:笑哭]]` 等标签，会自动渲染为原生 QQ 表情。',
-    )
+    if (input.capabilities.supportsNativeFace) {
+      capLines.push(
+        '- **行内 QQ 小黄脸**：需要时可在正文中穿插 `[[face:狗头]]`、`[[face:笑哭]]` 等标签，会自动渲染为原生 QQ 表情（切勿直接手写 `[狗头]` 纯文本）。',
+      )
+    } else {
+      capLines.push(
+        '- **行内表情**：当前聊天通道不支持 QQ 专用小黄脸标签，请直接使用标准 Unicode Emoji（如 🐶、😂、👍、😅），**绝对不要**手写 `[狗头]`、`[滑稽]` 这类方括号纯文本。',
+      )
+    }
     if (input.capabilities.allowPoke) {
       capLines.push('- **反戳一戳**：如果角色反应是反戳对方一下，可在回复中附带 `[[poke]]`。')
     }
@@ -248,6 +257,11 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
     `${input.triggerMessage.userName}${replyNote}：${input.triggerMessage.content}`,
   ]
 
+  if (input.triggerMessage.quoteText) {
+    const qWho = input.triggerMessage.replyToUser ? `${input.triggerMessage.replyToUser}：` : ''
+    triggerLines.push('', `## 被引用的原消息内容`, `${qWho}${input.triggerMessage.quoteText}`)
+  }
+
   if (input.forwardTranscript) {
     triggerLines.push('', '## 附带的合并转发聊天记录', input.forwardTranscript)
   }
@@ -255,7 +269,7 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
   if (input.stagedMedia && input.stagedMedia.length > 0) {
     triggerLines.push(
       '',
-      '## 附带的多模态媒体文件（请先调用 `view_file` 查看对应本地文件路径后再自然回应，切勿凭空脑补画面）',
+      '## 附带的多模态媒体文件（必须先调用 `view_file` 查看下列本地文件路径后再自然回应；回复群友时绝不要泄露本地路径或 `file://` 链接）',
       ...input.stagedMedia.map((f, idx) => {
         const src = f.source ? ` [来自:${f.source}]` : ''
         const lbl = f.label ? ` (${f.label})` : ''

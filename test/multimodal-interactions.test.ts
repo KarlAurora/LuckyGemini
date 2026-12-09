@@ -57,10 +57,86 @@ describe('MediaStager & inline model action parsing', () => {
     expect(parsed.stickers).toEqual(['猫猫'])
     expect(parsed.pokeBack).toBe(true)
 
-    const nodes = renderTextWithFaces(parsed.cleanText)
+    const nodes = renderTextWithFaces(parsed.cleanText, true)
     expect(nodes.some((n) => n.type === 'face' && n.attrs.id === '277')).toBe(true)
+
+    // On platforms without `message.face` (e.g. QQ Official Bot), downgrade cleanly to Unicode emoji (never literal `[狗头]`)
+    const unicodeNodes = renderTextWithFaces('太强了 [[face:狗头]] [笑哭] [图片]', false)
+    const renderedPlain = unicodeNodes.map((n) => String(n.attrs?.content ?? '')).join('')
+    expect(renderedPlain).toBe('太强了 🐶 😂 [图片]')
+
     expect(resolveEmojiSpec('👍')?.id).toBe('76')
     expect(describeEmojiId('182')).toContain('笑哭')
+  })
+
+  it('extracts quoted image media from <quote> and event.message.quote, plus recent unquoted group images', async () => {
+    const app = await createTestApp()
+    const capturedRequests: AgyRunRequest[] = []
+
+    const mockExecutor: AgyExecutor = {
+      async run(req) {
+        capturedRequests.push(req)
+        return {
+          text: '看到图啦 [狗头]',
+          model: 'gemini-4-neon-medium',
+          durationMs: 10,
+          raw: {},
+        }
+      },
+      async *stream() {},
+      async listModels() {
+        return []
+      },
+    }
+
+    const config = LuckyGemini.Config({
+      agy: { enableMultimodal: true, enableWebSearch: true },
+      chat: { passiveReplyProbability: 0, cooldownMs: 0 },
+      memory: { enabled: true, extractionMode: 'heuristic', consolidateThreshold: 50 },
+    } as any)
+
+    app.ctx.plugin((ctx) => LuckyGemini.apply(ctx, config, { executor: mockExecutor }))
+    await new Promise((r) => setTimeout(r, 60))
+
+    // Simulate QQ Official Bot (no `message.face` feature!)
+    const qqOfficialBot = app.bot({
+      platform: 'qq',
+      selfId: 'bot-qq',
+      features: [],
+    })
+
+    // Step 1: User posts a standalone image (bot silently observes & caches media ref)
+    await qqOfficialBot.receive(`<img src="${TINY_PNG_DATA_URL}" summary="群聊截图"/>`, {
+      guildId: 'g-quote',
+      userId: 'u-yue',
+      name: '叶月歌',
+      event: { message: { id: 'msg-img-1' } },
+    })
+
+    // Step 2: User quotes that image message with `@bot 如何评价`
+    const quoteReplies = await qqOfficialBot.receive(
+      `<quote id="msg-img-1"><img src="${TINY_PNG_DATA_URL}"/></quote><at id="bot-qq"/> 如何评价`,
+      { guildId: 'g-quote', userId: 'u-yue', name: '叶月歌' },
+    )
+
+    expect(capturedRequests.length).toBe(1)
+    expect(capturedRequests[0].addDirs?.length).toBe(1)
+    expect(capturedRequests[0].prompt).toContain('view_file')
+    // On QQ official bot without `message.face`, `[狗头]` renders as 🐶 instead of ugly literal `[狗头]`
+    expect(quoteReplies[0]).toContain('🐶')
+    expect(quoteReplies[0]).not.toContain('[狗头]')
+
+    // Step 3: Even WITHOUT quoting, asking `@bot 评价一下上面那张图` recovers the recent cached image!
+    await qqOfficialBot.receive('<at id="bot-qq"/> 评价一下上面那张图', {
+      guildId: 'g-quote',
+      userId: 'u-yue',
+      name: '叶月歌',
+    })
+    expect(capturedRequests.length).toBe(2)
+    expect(capturedRequests[1].addDirs?.length).toBe(1)
+    expect(capturedRequests[1].prompt).toContain('view_file')
+
+    await app.dispose()
   })
 })
 

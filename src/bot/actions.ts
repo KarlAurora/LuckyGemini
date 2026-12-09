@@ -1,5 +1,5 @@
 import { h, internalOf, type Bot } from '@luckylillia/plugin-sdk'
-import { resolveEmojiSpec } from './emoji-catalog.js'
+import { QQ_EMOJI_CATALOG, resolveEmojiSpec } from './emoji-catalog.js'
 
 export interface ParsedModelActions {
   /** Text with [[react:...]], [[sticker:...]], [[poke]] stripped (keeps [[face:...]] for inline Satori rendering) */
@@ -52,22 +52,37 @@ export function parseModelActions(rawText: string): ParsedModelActions {
   }
 }
 
+const EXACT_BRACKET_FACE_NAMES = new Map(
+  QQ_EMOJI_CATALOG.map((spec) => [spec.name, spec] as const),
+)
+
 /**
- * Converts text containing inline `[[face:狗头]]` or `[[face:277]]` into Satori `h[]` elements.
+ * Converts text containing inline `[[face:狗头]]`, `[[face:277]]`, or accidental `[狗头]`
+ * (for exact QQ catalog face names) into Satori `h[]` elements.
+ * When `supportsFace` is false (e.g. QQ Official Bot, which lacks `message.face` and would
+ * otherwise downgrade `<face>` into literal `[狗头]` text), renders crisp Unicode emojis instead.
  */
-export function renderTextWithFaces(text: string): h[] {
+export function renderTextWithFaces(text: string, supportsFace = true): h[] {
   const elements: h[] = []
-  const regex = /\[\[\s*face\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+  const regex = /\[\[\s*face\s*[:：]\s*([^\]]+?)\s*\]\]|\[([\u4e00-\u9fff]{1,4})\]/gi
   let lastIdx = 0
   let match: RegExpExecArray | null
 
   while ((match = regex.exec(text)) !== null) {
+    const isExplicitTag = match[1] !== undefined
+    const spec = isExplicitTag
+      ? resolveEmojiSpec(match[1])
+      : EXACT_BRACKET_FACE_NAMES.get(match[2])
+
+    if (!spec) continue
+
     if (match.index > lastIdx) {
       elements.push(h.text(text.slice(lastIdx, match.index)))
     }
-    const spec = resolveEmojiSpec(match[1])
-    if (spec) {
+    if (supportsFace) {
       elements.push(h('face', { id: spec.id, name: spec.name }))
+    } else {
+      elements.push(h.text(spec.unicode))
     }
     lastIdx = match.index + match[0].length
   }
