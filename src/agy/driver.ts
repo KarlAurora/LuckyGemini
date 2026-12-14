@@ -28,7 +28,11 @@ const MS_PER_SECOND = 1000
 const DEFAULT_BINARY_PATH = 'agy'
 const DEFAULT_MODEL_ID = 'agy-default'
 const SCHEMA_TEMP_PREFIX = 'lucky-gemini-schema-'
+const SETTINGS_TEMP_PREFIX = 'lucky-gemini-settings-'
 const WINDOWS_SHELL_SCRIPT_PATTERN = /\.(cmd|bat)$/i
+const WINDOWS_MAX_ARG_PROMPT_CHARS = 24_000
+const POSIX_MAX_ARG_PROMPT_CHARS = 64_000
+const CMD_UNSAFE_CHARS_PATTERN = /[\r\n\0%!]/
 
 const DEFAULT_AGY_CONFIG: AgyDriverConfig = {
   binaryPath: DEFAULT_BINARY_PATH,
@@ -97,8 +101,118 @@ interface StreamLineProcessor {
   getStreamError(): string | undefined
 }
 
-function shouldUseShell(binaryPath: string): boolean {
+function isWindowsShellScript(binaryPath: string): boolean {
   return process.platform === 'win32' && WINDOWS_SHELL_SCRIPT_PATTERN.test(binaryPath.trim())
+}
+
+function quoteWindowsCmdArg(arg: string): string {
+  if (CMD_UNSAFE_CHARS_PATTERN.test(arg)) {
+    throw new AgyDriverError(
+      'Refusing to pass unsafe control/expansion characters to a Windows .cmd/.bat wrapper. Point binaryPath to the native agy.exe executable or use stdin transport.',
+      'config',
+    )
+  }
+  const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')
+  return `"${escaped}"`
+}
+
+function buildWindowsCmdCommandLine(binary: string, args: string[]): string {
+  const parts = [quoteWindowsCmdArg(binary), ...args.map(quoteWindowsCmdArg)]
+  return `"${parts.join(' ')}"`
+}
+
+function buildStreamJsonStdinPayload(prompt: string): string {
+  return `${JSON.stringify({
+    type: 'user',
+    message: {
+      role: 'user',
+      content: prompt,
+    },
+  })}\n`
+}
+
+function parseStreamJsonOutputAsRunResult(
+  stdout: string,
+  fallbackModel: string,
+): ReturnType<typeof parseAgyJsonOutput> {
+  const filter = new StreamThinkingFilter()
+  let emittedLength = 0
+  let accumulatedVisible = ''
+  let finalResultText: string | undefined
+  let finalModel = fallbackModel
+  let conversationId: string | undefined
+  let usage: ReturnType<typeof parseAgyJsonOutput>['usage']
+  let streamError: string | undefined
+  let lastRaw: Record<string, unknown> = {}
+
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const event = parseAgyStreamLine(line)
+    if (!event) continue
+
+    if (event.type === 'init') {
+      if (event.model) finalModel = event.model
+      if (event.sessionId) conversationId = event.sessionId
+    } else if (event.type === 'delta') {
+      let piece = event.text
+      if (event.isCumulative && piece.length >= emittedLength) {
+        piece = piece.slice(emittedLength)
+        emittedLength = event.text.length
+      } else {
+        emittedLength += piece.length
+      }
+      const visible = filter.push(piece)
+      if (visible) accumulatedVisible += visible
+    } else if (event.type === 'result') {
+      if (event.text) finalResultText = event.text
+      if (event.model) finalModel = event.model
+      if (event.conversationId) conversationId = event.conversationId
+      if (event.usage) usage = event.usage
+      if (event.raw) lastRaw = event.raw
+    } else if (event.type === 'error') {
+      streamError = event.message
+    }
+  }
+
+  const remaining = filter.flush()
+  if (remaining) accumulatedVisible += remaining
+
+  if (finalResultText !== undefined) {
+    const parsedFinal = parseAgyJsonOutput(
+      JSON.stringify({
+        status: streamError ? 'ERROR' : 'SUCCESS',
+        error: streamError,
+        model: finalModel,
+        conversation_id: conversationId,
+        response: finalResultText,
+        usage: usage
+          ? {
+              input_tokens: usage.input,
+              output_tokens: usage.output,
+              thinking_tokens: usage.thinking,
+              cache_read_tokens: usage.cacheRead,
+              total_tokens: usage.total,
+            }
+          : undefined,
+      }),
+      fallbackModel,
+    )
+    return {
+      ...parsedFinal,
+      raw: Object.keys(lastRaw).length > 0 ? lastRaw : parsedFinal.raw,
+    }
+  }
+
+  return {
+    text: accumulatedVisible.trim(),
+    model: finalModel,
+    conversationId,
+    usage,
+    status: streamError ? 'ERROR' : 'SUCCESS',
+    error: streamError,
+    raw: lastRaw,
+  }
 }
 
 function formatGoDuration(ms: number): string {
@@ -226,15 +340,17 @@ export class AgyDriver implements AgyExecutor {
     this.cachedModels = undefined
   }
 
-  private async prepareSchemaArg(
-    jsonSchema?: Record<string, unknown>,
+  private async prepareJsonFileArg(
+    payload: Record<string, unknown> | undefined,
+    fileName: string,
+    tempPrefix: string,
   ): Promise<{ arg?: string; cleanup?: () => Promise<void> }> {
-    if (!jsonSchema) return {}
-    const serialized = JSON.stringify(jsonSchema)
-    // Use a temporary schema file on Windows or for large schemas to stay under CLI argument limits
+    if (!payload) return {}
+    const serialized = JSON.stringify(payload)
+    // Use a temporary file on Windows or for large payloads to stay under CLI argument limits
     if (serialized.length > INLINE_SCHEMA_MAX_CHARS || process.platform === 'win32') {
-      const dir = await mkdtemp(join(tmpdir(), SCHEMA_TEMP_PREFIX))
-      const file = join(dir, 'schema.json')
+      const dir = await mkdtemp(join(tmpdir(), tempPrefix))
+      const file = join(dir, fileName)
       await writeFile(file, serialized, 'utf8')
       return {
         arg: file,
@@ -242,6 +358,14 @@ export class AgyDriver implements AgyExecutor {
       }
     }
     return { arg: serialized }
+  }
+
+  private shouldUseStdinTransport(prompt: string, binaryPath: string): boolean {
+    if (this.config.inputTransport === 'stdin') return true
+    if (isWindowsShellScript(binaryPath)) return true
+    const maxArgChars =
+      process.platform === 'win32' ? WINDOWS_MAX_ARG_PROMPT_CHARS : POSIX_MAX_ARG_PROMPT_CHARS
+    return prompt.length > maxArgChars
   }
 
   private buildEffectiveSettings(request: AgyRunRequest): Record<string, unknown> | undefined {
@@ -257,7 +381,6 @@ export class AgyDriver implements AgyExecutor {
         const normalized = dir.replace(/\\/g, '/')
         allow.push(`read_file(${normalized}/*)`, `view_file(${normalized}/*)`)
       }
-      allow.push('read_file(*)', 'view_file(*)')
     }
 
     if (isWebSearchEnabled) {
@@ -291,11 +414,19 @@ export class AgyDriver implements AgyExecutor {
   private buildRunArgs(
     request: AgyRunRequest,
     outputFormat: 'json' | 'stream-json',
-    schemaArg?: string,
+    options: {
+      schemaArg?: string
+      settingsArg?: string
+      useStdin?: boolean
+    } = {},
   ): string[] {
     const args: string[] = [...(this.config.binaryArgs ?? [])]
 
-    args.push('--output-format', outputFormat)
+    const effectiveOutputFormat = options.useStdin ? 'stream-json' : outputFormat
+    args.push('--output-format', effectiveOutputFormat)
+    if (options.useStdin) {
+      args.push('--input-format', 'stream-json')
+    }
 
     const model = request.model?.trim() || this.config.defaultModel.trim()
     if (model) args.push('--model', model)
@@ -323,32 +454,49 @@ export class AgyDriver implements AgyExecutor {
       args.push('--print-timeout', formatGoDuration(timeoutMs))
     }
 
-    if (schemaArg) args.push('--json-schema', schemaArg)
-
-    const effectiveSettings = this.buildEffectiveSettings(request)
-    if (effectiveSettings) {
-      args.push('--settings', JSON.stringify(effectiveSettings))
-    }
+    if (options.schemaArg) args.push('--json-schema', options.schemaArg)
+    if (options.settingsArg) args.push('--settings', options.settingsArg)
 
     if (this.config.extraArgs?.length) args.push(...this.config.extraArgs)
     if (request.extraArgs?.length) args.push(...request.extraArgs)
 
-    // Native `agy` requires `--print=<prompt>` (Go flag parser treats `--print` as a string flag;
-    // attaching via `=` also safely handles prompts that start with `-` or contain newlines).
-    args.push(`--print=${request.prompt}`)
+    if (!options.useStdin) {
+      // Native `agy` requires `--print=<prompt>` (Go flag parser treats `--print` as a string flag;
+      // attaching via `=` also safely handles prompts that start with `-` or contain newlines).
+      args.push(`--print=${request.prompt}`)
+    }
     return args
   }
 
-  private spawnAgyChild(args: string[]): ChildProcess {
+  private spawnAgyChild(args: string[], stdinText?: string): ChildProcess {
     const binary = this.config.binaryPath.trim() || DEFAULT_BINARY_PATH
-    const child = spawn(binary, args, {
-      cwd: this.config.cwd || process.cwd(),
-      shell: shouldUseShell(binary),
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    })
+    const cwd = this.config.cwd || process.cwd()
+
+    const child = isWindowsShellScript(binary)
+      ? spawn(
+          process.env.ComSpec || 'cmd.exe',
+          ['/d', '/s', '/c', buildWindowsCmdCommandLine(binary, args)],
+          {
+            cwd,
+            shell: false,
+            windowsVerbatimArguments: true,
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          },
+        )
+      : spawn(binary, args, {
+          cwd,
+          shell: false,
+          windowsHide: true,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+
     child.stdin?.on('error', () => {})
-    child.stdin?.end()
+    if (stdinText !== undefined) {
+      child.stdin?.end(stdinText, 'utf8')
+    } else {
+      child.stdin?.end()
+    }
     return child
   }
 
@@ -356,17 +504,36 @@ export class AgyDriver implements AgyExecutor {
   async run(request: AgyRunRequest): Promise<AgyRunResult> {
     const release = await this.semaphore.acquire(request.signal)
     const startedAtMs = Date.now()
-    let cleanupSchema: (() => Promise<void>) | undefined
+    const cleanups: Array<() => Promise<void>> = []
 
     try {
-      const { arg: schemaArg, cleanup } = await this.prepareSchemaArg(request.jsonSchema)
-      cleanupSchema = cleanup
+      const { arg: schemaArg, cleanup: cleanupSchema } = await this.prepareJsonFileArg(
+        request.jsonSchema,
+        'schema.json',
+        SCHEMA_TEMP_PREFIX,
+      )
+      if (cleanupSchema) cleanups.push(cleanupSchema)
 
-      const args = this.buildRunArgs(request, 'json', schemaArg)
+      const effectiveSettings = this.buildEffectiveSettings(request)
+      const { arg: settingsArg, cleanup: cleanupSettings } = await this.prepareJsonFileArg(
+        effectiveSettings,
+        'settings.json',
+        SETTINGS_TEMP_PREFIX,
+      )
+      if (cleanupSettings) cleanups.push(cleanupSettings)
+
+      const binary = this.config.binaryPath.trim() || DEFAULT_BINARY_PATH
+      const useStdin = this.shouldUseStdinTransport(request.prompt, binary)
+      const args = this.buildRunArgs(request, 'json', {
+        schemaArg,
+        settingsArg,
+        useStdin,
+      })
       const timeoutMs = request.timeoutMs ?? this.config.timeoutMs
       const { stdout, stderr, exitCode, hasTimedOut, spawnErrorCode } = await this.execProcess(args, {
         timeoutMs,
         signal: request.signal,
+        stdinText: useStdin ? buildStreamJsonStdinPayload(request.prompt) : undefined,
       })
 
       if (request.signal?.aborted) {
@@ -374,7 +541,9 @@ export class AgyDriver implements AgyExecutor {
       }
 
       const fallbackModel = request.model?.trim() || this.config.defaultModel.trim() || DEFAULT_MODEL_ID
-      const parsed = parseAgyJsonOutput(stdout, fallbackModel)
+      const parsed = useStdin
+        ? parseStreamJsonOutputAsRunResult(stdout, fallbackModel)
+        : parseAgyJsonOutput(stdout, fallbackModel)
 
       if (spawnErrorCode || hasTimedOut || exitCode !== 0) {
         throwClassifiedError({
@@ -408,24 +577,47 @@ export class AgyDriver implements AgyExecutor {
       }
     } finally {
       release()
-      if (cleanupSchema) await cleanupSchema()
+      for (const cleanup of cleanups) {
+        await cleanup()
+      }
     }
   }
 
   /** Executes a streaming `agy-cli` prompt and yields visible answer text chunks. */
   async *stream(request: AgyRunRequest): AsyncIterable<string> {
     const release = await this.semaphore.acquire(request.signal)
-    let cleanupSchema: (() => Promise<void>) | undefined
+    const cleanups: Array<() => Promise<void>> = []
     let child: ChildProcess | undefined
     let timeoutTimer: ReturnType<typeof setTimeout> | undefined
 
     try {
-      const { arg: schemaArg, cleanup } = await this.prepareSchemaArg(request.jsonSchema)
-      cleanupSchema = cleanup
+      const { arg: schemaArg, cleanup: cleanupSchema } = await this.prepareJsonFileArg(
+        request.jsonSchema,
+        'schema.json',
+        SCHEMA_TEMP_PREFIX,
+      )
+      if (cleanupSchema) cleanups.push(cleanupSchema)
 
-      const args = this.buildRunArgs(request, 'stream-json', schemaArg)
+      const effectiveSettings = this.buildEffectiveSettings(request)
+      const { arg: settingsArg, cleanup: cleanupSettings } = await this.prepareJsonFileArg(
+        effectiveSettings,
+        'settings.json',
+        SETTINGS_TEMP_PREFIX,
+      )
+      if (cleanupSettings) cleanups.push(cleanupSettings)
+
+      const binary = this.config.binaryPath.trim() || DEFAULT_BINARY_PATH
+      const useStdin = this.shouldUseStdinTransport(request.prompt, binary)
+      const args = this.buildRunArgs(request, 'stream-json', {
+        schemaArg,
+        settingsArg,
+        useStdin,
+      })
       const timeoutMs = request.timeoutMs ?? this.config.timeoutMs
-      child = this.spawnAgyChild(args)
+      child = this.spawnAgyChild(
+        args,
+        useStdin ? buildStreamJsonStdinPayload(request.prompt) : undefined,
+      )
 
       let hasTimedOut = false
       let spawnErrorCode: string | undefined
@@ -518,7 +710,9 @@ export class AgyDriver implements AgyExecutor {
       if (timeoutTimer) clearTimeout(timeoutTimer)
       if (child) killProcessTree(child)
       release()
-      if (cleanupSchema) await cleanupSchema()
+      for (const cleanup of cleanups) {
+        await cleanup()
+      }
     }
   }
 
@@ -571,7 +765,7 @@ export class AgyDriver implements AgyExecutor {
 
   private execProcess(
     args: string[],
-    options: { timeoutMs: number; signal?: AbortSignal },
+    options: { timeoutMs: number; signal?: AbortSignal; stdinText?: string },
   ): Promise<{
     stdout: string
     stderr: string
@@ -580,7 +774,19 @@ export class AgyDriver implements AgyExecutor {
     spawnErrorCode?: string
   }> {
     return new Promise((resolve) => {
-      const child = this.spawnAgyChild(args)
+      let child: ChildProcess
+      try {
+        child = this.spawnAgyChild(args, options.stdinText)
+      } catch (error) {
+        resolve({
+          stdout: '',
+          stderr: error instanceof Error ? error.message : String(error),
+          exitCode: null,
+          hasTimedOut: false,
+          spawnErrorCode: error instanceof AgyDriverError ? 'CONFIG_ERROR' : 'SPAWN_ERROR',
+        })
+        return
+      }
 
       let stdout = ''
       let stderr = ''

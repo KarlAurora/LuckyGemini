@@ -49,6 +49,8 @@ export interface AgyDriverConfig {
   sandbox: boolean
   /** Pass `--disable-slash-commands` to prevent prompt injection */
   disableSlashCommands: boolean
+  /** Prompt transport mode (`arg` for `--print=<prompt>`, `stdin` for `--input-format stream-json`) */
+  inputTransport?: 'arg' | 'stdin'
   /** Working directory for spawned agy processes */
   cwd?: string
   /** Optional extra CLI flags */

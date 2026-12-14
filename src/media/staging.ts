@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
-import { extname, join } from 'node:path'
+import { lookup } from 'node:dns/promises'
+import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { isIP } from 'node:net'
+import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Http } from '@luckylillia/plugin-sdk'
 
@@ -9,7 +11,9 @@ const DEFAULT_MAX_STAGED_FILES = 6
 const MIN_MAX_BYTES_PER_FILE = 256 * 1024
 const DEFAULT_MAX_BYTES_PER_FILE = 10 * 1024 * 1024
 const HTTP_DOWNLOAD_TIMEOUT_MS = 15_000
+const MAX_HTTP_REDIRECTS = 3
 const DEFAULT_PRUNE_MAX_AGE_MS = 30 * 60_000
+const UNC_PATH_REGEX = /^(?:\\\\|\/\/)/
 const ERROR_SNIFF_HEAD_BYTES = 64
 const TURN_ID_RANDOM_CHARS = 6
 const HTTP_USER_AGENT = 'Mozilla/5.0'
@@ -190,18 +194,151 @@ function sanitizeMediaUrl(rawUrl?: string): string | undefined {
   return trimmed || undefined
 }
 
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((part) => Number(part))
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true
+  }
+  const [a, b] = parts
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 192 && b === 0 && parts[2] === 0) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a >= 224) return true
+  return false
+}
+
+/** Returns `true` when an IPv4/IPv6 address belongs to loopback, link-local, or private ranges. */
+export function isPrivateOrLoopbackIp(rawIp: string): boolean {
+  const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '')
+  const family = isIP(ip)
+  if (family === 4) return isPrivateIpv4(ip)
+  if (family !== 6) return true
+
+  if (ip === '::' || ip === '::1') return true
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice('::ffff:'.length)
+    if (isIP(mapped) === 4) return isPrivateIpv4(mapped)
+    const hexParts = mapped.split(':')
+    if (hexParts.length === 2) {
+      const hi = Number.parseInt(hexParts[0], 16)
+      const lo = Number.parseInt(hexParts[1], 16)
+      if (Number.isFinite(hi) && Number.isFinite(lo)) {
+        return isPrivateIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`)
+      }
+    }
+    return true
+  }
+  if (ip.startsWith('fc') || ip.startsWith('fd')) return true
+  if (/^fe[89ab]/.test(ip)) return true
+  if (ip.startsWith('ff')) return true
+  return false
+}
+
+/** Validates that a remote media URL uses HTTP(S) and resolves strictly to public IP addresses. */
+export async function assertSafeRemoteUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl)
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported remote protocol: ${parsed.protocol}`)
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Credentials in remote media URL are not allowed')
+  }
+  const hostname = parsed.hostname.trim().toLowerCase()
+  if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost')) {
+    throw new Error(`Blocked loopback hostname: ${hostname}`)
+  }
+
+  const strippedHost = hostname.replace(/^\[|\]$/g, '')
+  if (isIP(strippedHost)) {
+    if (isPrivateOrLoopbackIp(strippedHost)) {
+      throw new Error(`Blocked private or loopback IP: ${strippedHost}`)
+    }
+    return parsed
+  }
+
+  const addresses = await lookup(strippedHost, { all: true })
+  if (!addresses.length) {
+    throw new Error(`Unable to resolve hostname: ${strippedHost}`)
+  }
+  for (const record of addresses) {
+    if (isPrivateOrLoopbackIp(record.address)) {
+      throw new Error(`Blocked private or loopback resolution for ${strippedHost}: ${record.address}`)
+    }
+  }
+  return parsed
+}
+
+function isPathInsideAnyRoot(targetPath: string, allowedRoots: string[]): boolean {
+  const resolvedTarget = resolve(targetPath)
+  return allowedRoots.some((root) => {
+    const resolvedRoot = resolve(root)
+    const rel = relative(resolvedRoot, resolvedTarget)
+    return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+  })
+}
+
 async function readLocalFileBytes(
   filePath: string,
   maxBytes: number,
+  kind: MediaKind,
   hintMime?: string,
+  allowedLocalRoots?: string[],
 ): Promise<FetchedMediaBytes | undefined> {
+  if (!filePath || UNC_PATH_REGEX.test(filePath)) return undefined
   try {
-    const fileStats = await stat(filePath)
-    if (fileStats.size <= 0 || fileStats.size > maxBytes) return undefined
-    return { bytes: new Uint8Array(await readFile(filePath)), mime: hintMime }
+    const real = await realpath(filePath)
+    if (UNC_PATH_REGEX.test(real)) return undefined
+    if (allowedLocalRoots && allowedLocalRoots.length > 0 && !isPathInsideAnyRoot(real, allowedLocalRoots)) {
+      return undefined
+    }
+    const fileStats = await stat(real)
+    if (!fileStats.isFile() || fileStats.size <= 0 || fileStats.size > maxBytes) return undefined
+    const bytes = new Uint8Array(await readFile(real))
+    if (isErrorTextPayload(bytes, hintMime, kind)) return undefined
+    return { bytes, mime: hintMime }
   } catch {
     return undefined
   }
+}
+
+async function readResponseBytesBounded(
+  response: Response,
+  maxBytes: number,
+): Promise<Uint8Array | undefined> {
+  if (!response.body) {
+    const bytes = new Uint8Array(await response.arrayBuffer())
+    return bytes.byteLength > 0 && bytes.byteLength <= maxBytes ? bytes : undefined
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        return undefined
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (total === 0) return undefined
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged
 }
 
 /**
@@ -210,10 +347,16 @@ async function readLocalFileBytes(
  */
 export class MediaStager {
   private readonly cacheDirResolver: () => Promise<string>
+  private readonly allowedLocalRoots?: string[]
   private http?: Http
 
-  constructor(baseDir: string | (() => Promise<string>), http?: Http) {
+  constructor(
+    baseDir: string | (() => Promise<string>),
+    http?: Http,
+    options: { allowedLocalRoots?: string[] } = {},
+  ) {
     this.http = http
+    this.allowedLocalRoots = options.allowedLocalRoots
     this.cacheDirResolver =
       typeof baseDir === 'function'
         ? async () => join(await baseDir(), MEDIA_CACHE_SUBDIR)
@@ -305,8 +448,50 @@ export class MediaStager {
     maxBytes: number,
     kind: MediaKind,
   ): Promise<FetchedMediaBytes | undefined> {
+    try {
+      let currentUrl = url
+      for (let hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
+        await assertSafeRemoteUrl(currentUrl)
+        const response = await fetch(currentUrl, {
+          headers: { 'user-agent': HTTP_USER_AGENT },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(HTTP_DOWNLOAD_TIMEOUT_MS),
+        })
+
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location')
+          await response.body?.cancel().catch(() => {})
+          if (!location || hop === MAX_HTTP_REDIRECTS) return undefined
+          currentUrl = new URL(location, currentUrl).toString()
+          continue
+        }
+
+        if (!response.ok) return undefined
+
+        const contentLengthHeader = response.headers.get('content-length')
+        if (contentLengthHeader) {
+          const declaredLength = Number(contentLengthHeader)
+          if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+            await response.body?.cancel().catch(() => {})
+            return undefined
+          }
+        }
+
+        const bytes = await readResponseBytesBounded(response, maxBytes)
+        const mime = response.headers.get('content-type') ?? undefined
+        if (bytes && bytes.byteLength > 0 && !isErrorTextPayload(bytes, mime, kind)) {
+          return { bytes, mime }
+        }
+        return undefined
+      }
+    } catch {
+      // Fall through so caller can try resolveFileId fallback
+    }
+
+    // Only attempt injected `ctx.http` fallback when the URL itself passes SSRF validation.
     if (this.http) {
       try {
+        await assertSafeRemoteUrl(url)
         const downloaded = await this.http.file(url, { timeout: HTTP_DOWNLOAD_TIMEOUT_MS })
         const bytes = new Uint8Array(downloaded.data)
         if (
@@ -317,37 +502,10 @@ export class MediaStager {
           return { bytes, mime: downloaded.type }
         }
       } catch {
-        // Fallback to native fetch below
+        // Ignore fallback download errors
       }
     }
 
-    try {
-      const response = await fetch(url, {
-        headers: { 'user-agent': HTTP_USER_AGENT },
-        signal: AbortSignal.timeout(HTTP_DOWNLOAD_TIMEOUT_MS),
-      })
-      if (!response.ok) return undefined
-
-      const contentLengthHeader = response.headers.get('content-length')
-      if (contentLengthHeader) {
-        const declaredLength = Number(contentLengthHeader)
-        if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-          return undefined
-        }
-      }
-
-      const bytes = new Uint8Array(await response.arrayBuffer())
-      const mime = response.headers.get('content-type') ?? undefined
-      if (
-        bytes.byteLength > 0 &&
-        bytes.byteLength <= maxBytes &&
-        !isErrorTextPayload(bytes, mime, kind)
-      ) {
-        return { bytes, mime }
-      }
-    } catch {
-      // Fall through so caller can try resolveFileId fallback
-    }
     return undefined
   }
 
@@ -356,6 +514,7 @@ export class MediaStager {
     maxBytes: number,
     kind: MediaKind,
     hintMime?: string,
+    options: { allowLocalPath?: boolean } = {},
   ): Promise<FetchedMediaBytes | undefined> {
     const cleanLocation = sanitizeMediaUrl(location)
     if (!cleanLocation) return undefined
@@ -368,22 +527,32 @@ export class MediaStager {
       return decodeBase64Payload(cleanLocation, hintMime)
     }
 
+    if (HTTP_URL_REGEX.test(cleanLocation)) {
+      return this.fetchHttpBytes(cleanLocation, maxBytes, kind)
+    }
+
+    if (!options.allowLocalPath) {
+      return undefined
+    }
+
     if (cleanLocation.startsWith('file://')) {
       try {
         const localFilePath = fileURLToPath(cleanLocation)
-        return await readLocalFileBytes(localFilePath, maxBytes, hintMime)
+        return await readLocalFileBytes(
+          localFilePath,
+          maxBytes,
+          kind,
+          hintMime,
+          this.allowedLocalRoots,
+        )
       } catch {
         return undefined
       }
     }
 
-    if (HTTP_URL_REGEX.test(cleanLocation)) {
-      return this.fetchHttpBytes(cleanLocation, maxBytes, kind)
-    }
-
-    // Direct local filesystem path (e.g. NTQQ cached file path)
+    // Trusted local filesystem path returned by `bot.internal.getImage` / `getFile`
     if (!cleanLocation.includes('://')) {
-      return readLocalFileBytes(cleanLocation, maxBytes, hintMime)
+      return readLocalFileBytes(cleanLocation, maxBytes, kind, hintMime, this.allowedLocalRoots)
     }
 
     return undefined
@@ -400,22 +569,27 @@ export class MediaStager {
     }
 
     if (mediaRef.url) {
-      const directResult = await this.tryFetchFromLocation(mediaRef.url, maxBytes, mediaRef.kind, mediaRef.mime)
+      const directResult = await this.tryFetchFromLocation(
+        mediaRef.url,
+        maxBytes,
+        mediaRef.kind,
+        mediaRef.mime,
+        { allowLocalPath: false },
+      )
       if (directResult) return directResult
     }
 
-    // Some adapters pass a local file path or base64 URI directly inside fileId.
+    // Allow inline `base64://` or `data:` payloads passed in `fileId`, but never raw local paths.
     if (
       mediaRef.fileId &&
-      (mediaRef.fileId.startsWith(BASE64_URI_PREFIX) ||
-        mediaRef.fileId.includes('/') ||
-        mediaRef.fileId.includes('\\'))
+      (mediaRef.fileId.startsWith(BASE64_URI_PREFIX) || mediaRef.fileId.startsWith('data:'))
     ) {
       const directFileResult = await this.tryFetchFromLocation(
         mediaRef.fileId,
         maxBytes,
         mediaRef.kind,
         mediaRef.mime,
+        { allowLocalPath: false },
       )
       if (directFileResult) return directFileResult
     }
@@ -429,15 +603,26 @@ export class MediaStager {
           const decoded = decodeBase64Payload(resolved.base64, mediaRef.mime)
           if (decoded) return decoded
         }
-        const candidateLocations = [resolved.path, resolved.file, resolved.url].filter(
+        const localCandidates = [resolved.path, resolved.file].filter(
           (location): location is string => typeof location === 'string' && location.trim().length > 0,
         )
-        for (const candidateLocation of candidateLocations) {
+        for (const candidateLocation of localCandidates) {
           const fetched = await this.tryFetchFromLocation(
             candidateLocation,
             maxBytes,
             mediaRef.kind,
             mediaRef.mime,
+            { allowLocalPath: true },
+          )
+          if (fetched) return fetched
+        }
+        if (typeof resolved.url === 'string' && resolved.url.trim().length > 0) {
+          const fetched = await this.tryFetchFromLocation(
+            resolved.url,
+            maxBytes,
+            mediaRef.kind,
+            mediaRef.mime,
+            { allowLocalPath: false },
           )
           if (fetched) return fetched
         }

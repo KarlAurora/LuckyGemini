@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { formatChatMessagesForAgy, type AgyChatMessage } from '../agy/message-format.js'
 import type { AgyExecutor } from '../agy/types.js'
@@ -7,6 +8,56 @@ const MS_PER_SECOND = 1000
 const DEFAULT_PROVIDER_OWNER = 'antigravity-cli'
 const DEFAULT_MODEL_ID = 'agy-default'
 const BEARER_PREFIX_PATTERN = /^Bearer\s+/i
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost'])
+
+function isLoopbackHost(host: string): boolean {
+  const normalized = host.trim().toLowerCase()
+  if (LOOPBACK_HOSTS.has(normalized)) return true
+  if (normalized.startsWith('127.')) return true
+  return false
+}
+
+function safeCompareSecrets(actual: string, expected: string): boolean {
+  const actualHash = createHash('sha256').update(actual, 'utf8').digest()
+  const expectedHash = createHash('sha256').update(expected, 'utf8').digest()
+  return timingSafeEqual(actualHash, expectedHash)
+}
+
+function extractHostnameFromHostHeader(hostHeader: string): string {
+  const trimmed = hostHeader.trim().toLowerCase()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('[')) {
+    const endBracket = trimmed.indexOf(']')
+    return endBracket > 0 ? trimmed.slice(0, endBracket + 1) : trimmed
+  }
+  const colonIdx = trimmed.lastIndexOf(':')
+  return colonIdx > 0 ? trimmed.slice(0, colonIdx) : trimmed
+}
+
+function isAllowedHostHeader(hostHeader: string, configuredHost: string): boolean {
+  const hostname = extractHostnameFromHostHeader(hostHeader)
+  if (!hostname) return false
+  const normalizedConfigured = configuredHost.trim().toLowerCase()
+  if (
+    hostname === normalizedConfigured ||
+    hostname === `[${normalizedConfigured}]`
+  ) {
+    return true
+  }
+  if (isLoopbackHost(normalizedConfigured) || normalizedConfigured === '0.0.0.0' || normalizedConfigured === '::') {
+    return isLoopbackHost(hostname)
+  }
+  return false
+}
+
+function isAllowedOriginHeader(originHeader: string, configuredHost: string): boolean {
+  try {
+    const parsed = new URL(originHeader)
+    return isAllowedHostHeader(parsed.host, configuredHost)
+  } catch {
+    return false
+  }
+}
 
 export const DEFAULT_BRIDGE_HOST = '127.0.0.1'
 export const DEFAULT_BRIDGE_PORT = 18790
@@ -83,6 +134,12 @@ export class OpenAIBridgeServer {
       }
     }
 
+    if (!isLoopbackHost(this.config.host) && !this.config.apiKey?.trim()) {
+      throw new Error(
+        `Refusing to start OpenAI bridge on non-loopback host "${this.config.host}" without an apiKey`,
+      )
+    }
+
     const server = createServer((req, res) => {
       void this.handleNodeRequest(req, res).catch((error) => {
         if (!res.headersSent) {
@@ -133,7 +190,8 @@ export class OpenAIBridgeServer {
     if (!expected) return true
     const authHeader = headers.get('authorization') ?? ''
     const token = authHeader.replace(BEARER_PREFIX_PATTERN, '').trim()
-    return token === expected
+    if (!token) return false
+    return safeCompareSecrets(token, expected)
   }
 
   /**
@@ -141,6 +199,16 @@ export class OpenAIBridgeServer {
    * usable directly by Node HTTP bridge, WebUI routes, or unit tests.
    */
   async fetch(request: Request): Promise<Response> {
+    const hostHeader = request.headers.get('host')
+    if (hostHeader && !isAllowedHostHeader(hostHeader, this.config.host)) {
+      return jsonOpenAiError('Forbidden Host header', 'forbidden_error', 403)
+    }
+
+    const originHeader = request.headers.get('origin')
+    if (originHeader && !isAllowedOriginHeader(originHeader, this.config.host)) {
+      return jsonOpenAiError('Forbidden Origin header', 'forbidden_error', 403)
+    }
+
     const url = new URL(request.url)
     const path = url.pathname
 
@@ -160,6 +228,14 @@ export class OpenAIBridgeServer {
       (path === '/v1/chat/completions' || path === '/chat/completions') &&
       request.method === 'POST'
     ) {
+      const contentType = (request.headers.get('content-type') ?? '').toLowerCase()
+      if (!contentType.startsWith('application/json')) {
+        return jsonOpenAiError(
+          'Content-Type must be application/json',
+          'invalid_request_error',
+          415,
+        )
+      }
       return this.handleChatCompletions(request)
     }
 
@@ -327,8 +403,14 @@ export class OpenAIBridgeServer {
       if (!res.writableEnded) controller.abort()
     })
 
-    const hostHeader = req.headers.host ?? `${this.config.host}:${this.boundPort ?? this.config.port}`
-    const url = `http://${hostHeader}${req.url ?? '/'}`
+    const rawHostHeader = req.headers.host
+    if (rawHostHeader && !isAllowedHostHeader(rawHostHeader, this.config.host)) {
+      res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(JSON.stringify({ error: { message: 'Forbidden Host header', type: 'forbidden_error' } }))
+      return
+    }
+    const safeHost = rawHostHeader ?? `${this.config.host}:${this.boundPort ?? this.config.port}`
+    const url = `http://${safeHost}${req.url ?? '/'}`
     const headers = new Headers()
     for (const [key, headerVal] of Object.entries(req.headers)) {
       if (Array.isArray(headerVal)) {

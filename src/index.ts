@@ -178,6 +178,7 @@ function buildDriverConfig(config: Config): AgyDriverConfig {
     timeoutMs: config.agy.timeoutMs,
     sandbox: config.agy.sandbox,
     disableSlashCommands: config.agy.disableSlashCommands,
+    inputTransport: config.agy.inputTransport,
     maxConcurrency: config.agy.maxConcurrency,
     extraArgs: config.agy.extraArgs,
     enableWebSearch: config.agy.enableWebSearch,

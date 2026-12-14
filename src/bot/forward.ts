@@ -20,11 +20,6 @@ const STICKER_SUMMARY_REGEX = /表情|动画|贴纸|sticker|meme/
 const PLACEHOLDER_MEDIA_REGEX = /\[(?:图片|动画表情|表情|聊天记录|合并转发|视频|语音)\]/
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g
 
-const CQ_IMAGE_REGEX = /\[CQ:image,([^\]]+)\]/g
-const CQ_MFACE_REGEX = /\[CQ:mface,([^\]]+)\]/g
-const CQ_FACE_REGEX = /\[CQ:face,id=(\d+)[^\]]*\]/g
-const CQ_FORWARD_REGEX = /\[CQ:forward,([^\]]+)\]/g
-
 /**
  * Single unpacked message line extracted from a QQ merged forward chat record.
  */
@@ -90,14 +85,6 @@ function decodeHtmlEntities(input: string): string {
     .replace(/&#44;/g, ',')
     .replace(/&#91;/g, '[')
     .replace(/&#93;/g, ']')
-}
-
-function escapeXmlAttr(input: string): string {
-  return input
-    .replace(/&/g, '&amp;')
-    .replace(/"/g, '&quot;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
 }
 
 function isLikelyStickerAttrs(attrs: Record<string, any> | undefined): boolean {
@@ -275,21 +262,58 @@ function parseCqParams(paramString: string): Record<string, string> {
 
 function parseOneBotSegmentsToElements(rawContent: unknown): h[] {
   if (typeof rawContent === 'string') {
-    const converted = rawContent
-      .replace(CQ_IMAGE_REGEX, (_, kv: string) => {
-        const params = parseCqParams(kv)
-        return `<img src="${escapeXmlAttr(params.url ?? params.src ?? params.path ?? '')}" file="${escapeXmlAttr(params.file ?? params.file_id ?? '')}" summary="${escapeXmlAttr(params.summary ?? '')}" subType="${escapeXmlAttr(params.subType ?? params.sub_type ?? '')}"/>`
-      })
-      .replace(CQ_MFACE_REGEX, (_, kv: string) => {
-        const params = parseCqParams(kv)
-        return `<mface src="${escapeXmlAttr(params.url ?? '')}" summary="${escapeXmlAttr(params.summary ?? '商城表情')}" emojiId="${escapeXmlAttr(params.emoji_id ?? '')}"/>`
-      })
-      .replace(CQ_FACE_REGEX, '<face id="$1"/>')
-      .replace(CQ_FORWARD_REGEX, (_, kv: string) => {
-        const params = parseCqParams(kv)
-        return `<forward id="${escapeXmlAttr(params.id ?? params.resid ?? '')}"/>`
-      })
-    return h.parse(converted)
+    // Parse supported CQ codes directly into Satori elements without running raw user text through
+    // `h.parse`, preventing crafted `<forward id="..."/>` or `<img src="..."/>` XML tag injection.
+    const cqTokenRegex = /\[CQ:(image|mface|face|forward),([^\]]+)\]/gi
+    const elements: h[] = []
+    let cursor = 0
+
+    for (const match of rawContent.matchAll(cqTokenRegex)) {
+      const index = match.index ?? 0
+      if (index > cursor) {
+        elements.push(h.text(rawContent.slice(cursor, index)))
+      }
+      const cqType = match[1].toLowerCase()
+      const params = parseCqParams(match[2] ?? '')
+
+      if (cqType === 'image') {
+        elements.push(
+          h('img', {
+            src: params.url ?? params.src ?? params.path ?? '',
+            file: params.file ?? params.file_id ?? '',
+            summary: params.summary ?? '',
+            subType: params.subType ?? params.sub_type ?? '',
+          }),
+        )
+      } else if (cqType === 'mface') {
+        elements.push(
+          h('mface', {
+            src: params.url ?? '',
+            summary: params.summary ?? '商城表情',
+            emojiId: params.emoji_id ?? '',
+          }),
+        )
+      } else if (cqType === 'face') {
+        if (params.id && /^\d+$/.test(params.id)) {
+          elements.push(h('face', { id: params.id }))
+        } else {
+          elements.push(h.text(match[0]))
+        }
+      } else if (cqType === 'forward') {
+        elements.push(
+          h('forward', {
+            id: params.id ?? params.resid ?? '',
+          }),
+        )
+      }
+
+      cursor = index + match[0].length
+    }
+
+    if (cursor < rawContent.length) {
+      elements.push(h.text(rawContent.slice(cursor)))
+    }
+    return elements
   }
 
   if (!Array.isArray(rawContent)) return []

@@ -27,11 +27,15 @@ export interface MacroContext {
  */
 export function expandMacros(text: string, macroContext: MacroContext): string {
   if (!text) return ''
+  const charName = macroContext.charName
+  const userName = macroContext.userName ?? DEFAULT_USER_LABEL
+  const groupName = macroContext.groupName ?? DEFAULT_GROUP_LABEL
+  const currentTime = macroContext.currentTime ?? new Date().toLocaleString('zh-CN')
   return text
-    .replace(MACRO_CHAR_RE, macroContext.charName)
-    .replace(MACRO_USER_RE, macroContext.userName ?? DEFAULT_USER_LABEL)
-    .replace(MACRO_GROUP_RE, macroContext.groupName ?? DEFAULT_GROUP_LABEL)
-    .replace(MACRO_TIME_RE, macroContext.currentTime ?? new Date().toLocaleString('zh-CN'))
+    .replace(MACRO_CHAR_RE, () => charName)
+    .replace(MACRO_USER_RE, () => userName)
+    .replace(MACRO_GROUP_RE, () => groupName)
+    .replace(MACRO_TIME_RE, () => currentTime)
 }
 
 /**

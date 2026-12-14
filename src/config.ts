@@ -278,8 +278,8 @@ export const Config: Schema<Config> = Schema.object({
     sandbox: Schema.boolean().default(true).description('为 agy-cli 启用 `--sandbox` 安全沙箱'),
     disableSlashCommands: Schema.boolean().default(true).description('禁用斜杠命令解析以防止群聊提示词注入'),
     inputTransport: Schema.union([
-      Schema.const('arg' as const).description('原生 --print=<prompt> 参数传递（推荐，兼容原生 agy-cli）'),
-      Schema.const('stdin' as const).description('保留兼容项（同样自动转为安全 --print=<prompt>）'),
+      Schema.const('arg' as const).description('默认短提示词走 --print=<prompt>，超长或 .cmd/.bat 自动切换 stdin'),
+      Schema.const('stdin' as const).description('强制走 --input-format stream-json 经 stdin 投递提示词'),
     ]).default('arg').description('提示词传输方式'),
     maxConcurrency: Schema.natural().min(1).max(16).default(3).description('最大并发 agy-cli 进程数'),
     extraArgs: Schema.array(Schema.string()).default([]).description('传递给 agy-cli 的额外参数'),

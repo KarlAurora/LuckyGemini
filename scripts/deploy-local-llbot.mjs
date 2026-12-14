@@ -58,6 +58,29 @@ function runNpmStandalone(args, cwd) {
   if (res.status !== 0) throw new Error(`npm ${args.join(' ')} failed with exit code ${res.status}`)
 }
 
+const NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i
+
+function assertPathWithinRoot(rootDir, targetPath, label) {
+  const resolvedRoot = path.resolve(rootDir)
+  const resolvedTarget = path.resolve(targetPath)
+  const rel = path.relative(resolvedRoot, resolvedTarget)
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Unsafe ${label} path outside root: ${targetPath}`)
+  }
+  return resolvedTarget
+}
+
+function validatePackageName(pkgName) {
+  if (typeof pkgName !== 'string' || !NPM_PACKAGE_NAME_RE.test(pkgName)) {
+    throw new Error(`Unsafe package.json name: ${String(pkgName)}`)
+  }
+  const segments = pkgName.split('/')
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..' || seg.includes('\\'))) {
+    throw new Error(`Unsafe package.json name segments: ${pkgName}`)
+  }
+  return segments
+}
+
 async function deployStandalone({ llbotRoot: explicitRoot, skipBuild }) {
   const rawRoot = explicitRoot || process.env.LLBOT_ROOT || 'D:\\LuckyLillia\\bin\\llbot'
   let llbotRoot = path.resolve(rawRoot)
@@ -72,34 +95,50 @@ async function deployStandalone({ llbotRoot: explicitRoot, skipBuild }) {
   }
 
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
+  const pkgSegments = validatePackageName(pkg.name)
   if (!skipBuild) {
     console.log(`[deploy:${pkg.name}] Building plugin...`)
     runNpmStandalone(['run', 'build'], repoRoot)
   }
 
-  const pluginDest = path.join(dataDir, 'plugins', ...pkg.name.split('/'))
+  const pluginsRoot = path.join(dataDir, 'plugins')
+  const pluginDest = assertPathWithinRoot(
+    pluginsRoot,
+    path.join(pluginsRoot, ...pkgSegments),
+    'plugin destination',
+  )
   console.log(`[deploy:${pkg.name}] Deploying to ${pluginDest}`)
   mkdirSync(pluginDest, { recursive: true })
 
   for (const item of readdirSync(pluginDest)) {
     if (item === 'node_modules') continue
-    rmSync(path.join(pluginDest, item), { recursive: true, force: true })
+    rmSync(assertPathWithinRoot(pluginDest, path.join(pluginDest, item), 'cleanup target'), {
+      recursive: true,
+      force: true,
+    })
   }
 
   const entries = new Set(['package.json'])
   for (const entry of pkg.files || ['lib', 'webui']) {
-    const clean = String(entry).replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
+    const raw = String(entry).trim()
+    if (!raw || path.isAbsolute(raw) || /^[a-zA-Z]:/.test(raw)) continue
+    const clean = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
     if (!clean || clean.startsWith('!') || clean.includes('*')) continue
-    if (existsSync(path.join(repoRoot, clean))) entries.add(clean)
+    if (clean.split('/').some((seg) => seg === '..' || seg === '.')) {
+      throw new Error(`Unsafe package.json files entry: ${raw}`)
+    }
+    const sourcePath = assertPathWithinRoot(repoRoot, path.join(repoRoot, clean), 'source file')
+    if (existsSync(sourcePath)) entries.add(clean)
   }
   for (const extra of ['README.md', 'LICENSE']) {
     if (existsSync(path.join(repoRoot, extra))) entries.add(extra)
   }
 
   for (const rel of entries) {
-    const dest = path.join(pluginDest, rel)
+    const src = assertPathWithinRoot(repoRoot, path.join(repoRoot, rel), 'source entry')
+    const dest = assertPathWithinRoot(pluginDest, path.join(pluginDest, rel), 'destination entry')
     mkdirSync(path.dirname(dest), { recursive: true })
-    cpSync(path.join(repoRoot, rel), dest, { recursive: true })
+    cpSync(src, dest, { recursive: true })
   }
 
   const runtimeDeps = pkg.dependencies && Object.keys(pkg.dependencies)
