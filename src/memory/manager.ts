@@ -74,6 +74,35 @@ const DEFAULT_GLOBAL_IMPORTANCE = 9
 const DEFAULT_RESTORED_IMPORTANCE = 7
 const DEFAULT_MANUAL_VALENCE = 0.1
 const DEFAULT_MANUAL_AROUSAL = 0.4
+const MAX_MEMORY_SUMMARY_CHARS = 600
+const MAX_MEMORY_GIST_CHARS = 240
+const CONSOLIDATE_REINFORCE_COOLDOWN_MS = 6 * 3_600_000
+
+function clampMemoryText(text: string, maxChars: number): string {
+  const trimmed = text.trim()
+  if (trimmed.length <= maxChars) return trimmed
+  return `${trimmed.slice(0, maxChars - 3)}...`
+}
+
+function selectUnconsolidatedMessages(state: GroupMemoryState): WorkingMessage[] {
+  const buffer = state.workingBuffer
+  if (buffer.length === 0) return []
+
+  const lastId = state.lastConsolidatedMessageId
+  if (lastId) {
+    const idx = buffer.findIndex((msg) => msg.id === lastId)
+    if (idx >= 0) {
+      return buffer.slice(idx + 1)
+    }
+  }
+
+  const lastTs = state.lastConsolidatedMessageTs
+  if (typeof lastTs === 'number' && lastTs > 0) {
+    return buffer.filter((msg) => msg.timestamp > lastTs)
+  }
+
+  return buffer
+}
 
 /** Default configuration for `GroupMemoryManager`. */
 export const DEFAULT_MEMORY_CONFIG: MemorySystemConfig = {
@@ -533,20 +562,35 @@ export class GroupMemoryManager {
     const aiPromoteCandidateIds: string[] = []
 
     for (const draft of drafts) {
-      const existingMatch = state.memories.find(
-        (memory) =>
-          !memory.supersededBy &&
-          computeTokenOverlapSimilarity(memory.summary, draft.summary) >= CONSOLIDATE_DUPLICATE_SIMILARITY,
-      )
+      const boundedSummary = clampMemoryText(draft.summary, MAX_MEMORY_SUMMARY_CHARS)
+      const boundedGist = draft.gist ? clampMemoryText(draft.gist, MAX_MEMORY_GIST_CHARS) : undefined
+
+      // Check explicit contradiction superseding BEFORE fuzzy deduplication so high-similarity
+      // updates (e.g. "switched from coffee to oolong tea") properly supersede the old memory.
+      const supersededTarget = draft.supersedesMemoryId
+        ? state.memories.find((memory) => memory.id === draft.supersedesMemoryId && !memory.supersededBy)
+        : undefined
+
+      const existingMatch = supersededTarget
+        ? undefined
+        : state.memories.find(
+            (memory) =>
+              !memory.supersededBy &&
+              computeTokenOverlapSimilarity(memory.summary, boundedSummary) >= CONSOLIDATE_DUPLICATE_SIMILARITY,
+          )
 
       if (existingMatch) {
-        const reinforced = reinforceMemoryOnRecall(existingMatch, nowMs, cfg.forgettingRateMultiplier)
-        existingMatch.stabilityHours = Math.max(
-          reinforced.stabilityHours,
-          existingMatch.stabilityHours * CONSOLIDATE_MERGE_STABILITY_BOOST,
-        )
-        existingMatch.lastRecalledAt = nowMs
-        existingMatch.recallCount = reinforced.recallCount
+        // Avoid runaway stability inflation when consolidation encounters overlapping context
+        // within a short window; only reinforce after a meaningful cooldown interval.
+        if (nowMs - existingMatch.lastRecalledAt >= CONSOLIDATE_REINFORCE_COOLDOWN_MS) {
+          const reinforced = reinforceMemoryOnRecall(existingMatch, nowMs, cfg.forgettingRateMultiplier)
+          existingMatch.stabilityHours = Math.max(
+            reinforced.stabilityHours,
+            existingMatch.stabilityHours * CONSOLIDATE_MERGE_STABILITY_BOOST,
+          )
+          existingMatch.lastRecalledAt = nowMs
+          existingMatch.recallCount = reinforced.recallCount
+        }
         existingMatch.importance = Math.max(existingMatch.importance, draft.importance)
         mergeMemoryMetadata(existingMatch, {
           entities: draft.entities,
@@ -558,12 +602,9 @@ export class GroupMemoryManager {
       }
 
       const id = `mem_${randomUUID().slice(0, 8)}`
-      if (draft.supersedesMemoryId) {
-        const oldMemory = state.memories.find((memory) => memory.id === draft.supersedesMemoryId)
-        if (oldMemory && !oldMemory.supersededBy) {
-          oldMemory.supersededBy = id
-          superseded++
-        }
+      if (supersededTarget) {
+        supersededTarget.supersededBy = id
+        superseded++
       }
 
       const relatedIds = findRelatedMemoryIds(state.memories, draft.entities, id)
@@ -571,9 +612,10 @@ export class GroupMemoryManager {
         id,
         groupId,
         scope: groupId === GLOBAL_MEMORY_SCOPE ? 'global' : 'group',
+        ...(draft.promoteToGlobal !== undefined ? { allowGlobalPromotion: draft.promoteToGlobal } : {}),
         type: draft.type,
-        summary: draft.summary,
-        gist: draft.gist ?? createHazyGist(draft.summary, draft.entities, draft.participantNames),
+        summary: boundedSummary,
+        gist: boundedGist ?? createHazyGist(boundedSummary, draft.entities, draft.participantNames),
         participants: draft.participantIds,
         participantNames: draft.participantNames,
         entities: draft.entities,
@@ -715,7 +757,8 @@ export class GroupMemoryManager {
 
     try {
       const state = await this.store.load(groupId)
-      if (state.workingBuffer.length === 0) {
+      const freshMessages = selectUnconsolidatedMessages(state)
+      if (freshMessages.length === 0) {
         return { added: 0, merged: 0, superseded: 0, profilesUpdated: 0, promotedToGlobal: 0 }
       }
 
@@ -723,7 +766,7 @@ export class GroupMemoryManager {
         mode: options.forceMode ?? cfg.extractionMode,
         executor: this.executor,
         model: cfg.extractionModel,
-        messages: state.workingBuffer,
+        messages: freshMessages,
         existingMemories: state.memories.filter((memory) => !memory.supersededBy),
         profiles: state.profiles,
       })
@@ -745,6 +788,14 @@ export class GroupMemoryManager {
         )
       }
 
+      const newestProcessed = freshMessages[freshMessages.length - 1]
+      state.lastConsolidatedMessageTs = Math.max(
+        state.lastConsolidatedMessageTs ?? 0,
+        newestProcessed.timestamp,
+      )
+      if (newestProcessed.id) {
+        state.lastConsolidatedMessageId = newestProcessed.id
+      }
       state.unconsolidatedCount = 0
       state.lastConsolidatedAt = nowMs
 
@@ -762,7 +813,11 @@ export class GroupMemoryManager {
     }
   }
 
-  private enforceCapacity(state: GroupMemoryState, nowMs: number): void {
+  private enforceCapacity(
+    state: GroupMemoryState,
+    nowMs: number,
+    protectedIds?: ReadonlySet<string>,
+  ): void {
     const cfg = this.getConfig(state.groupId)
     const cap =
       state.groupId === GLOBAL_MEMORY_SCOPE
@@ -772,11 +827,12 @@ export class GroupMemoryManager {
 
     const scored = state.memories.map((memory) => ({
       memory,
-      keepScore: memory.isPinned
-        ? Infinity
-        : computeRetrievability(memory, nowMs, cfg.forgettingRateMultiplier) *
-            CAPACITY_RETRIEVABILITY_WEIGHT +
-          (memory.importance / IMPORTANCE_SCALE) * CAPACITY_IMPORTANCE_WEIGHT,
+      keepScore:
+        memory.isPinned || protectedIds?.has(memory.id)
+          ? Infinity
+          : computeRetrievability(memory, nowMs, cfg.forgettingRateMultiplier) *
+              CAPACITY_RETRIEVABILITY_WEIGHT +
+            (memory.importance / IMPORTANCE_SCALE) * CAPACITY_IMPORTANCE_WEIGHT,
     }))
     scored.sort((a, b) => b.keepScore - a.keepScore)
 
@@ -1000,7 +1056,7 @@ export class GroupMemoryManager {
     entities?: string[]
     nowMs?: number
   }): Promise<MemoryNode> {
-    const summary = params.summary.trim()
+    const summary = clampMemoryText(params.summary, MAX_MEMORY_SUMMARY_CHARS)
     if (!summary) {
       throw new Error('summary is required')
     }
@@ -1014,7 +1070,7 @@ export class GroupMemoryManager {
       params.participantNames ?? [],
       MEMORY_LIMITS.maxMemoryParticipants,
     )
-    const customGist = params.gist?.trim()
+    const customGist = params.gist?.trim() ? clampMemoryText(params.gist, MAX_MEMORY_GIST_CHARS) : ''
     const node: MemoryNode = {
       id: `mem_${randomUUID().slice(0, 8)}`,
       groupId: params.groupId,
@@ -1041,7 +1097,7 @@ export class GroupMemoryManager {
       relatedIds: [],
     }
     state.memories.push(node)
-    this.enforceCapacity(state, nowMs)
+    this.enforceCapacity(state, nowMs, new Set([node.id]))
     this.store.markDirty(params.groupId)
     return node
   }
@@ -1072,7 +1128,7 @@ export class GroupMemoryManager {
       memory.type = patch.type
     }
     if (patch.summary !== undefined) {
-      const trimmed = patch.summary.trim()
+      const trimmed = clampMemoryText(patch.summary, MAX_MEMORY_SUMMARY_CHARS)
       if (trimmed) memory.summary = trimmed
     }
     if (patch.entities !== undefined) {
@@ -1089,6 +1145,8 @@ export class GroupMemoryManager {
     }
     if (patch.gist !== undefined) {
       const trimmedGist = patch.gist.trim()
+        ? clampMemoryText(patch.gist, MAX_MEMORY_GIST_CHARS)
+        : ''
       memory.gist = trimmedGist || createHazyGist(memory.summary, memory.entities, memory.participantNames)
     }
     if (typeof patch.importance === 'number' && Number.isFinite(patch.importance)) {
@@ -1167,7 +1225,7 @@ export class GroupMemoryManager {
       relatedIds: [],
     }
     state.memories.push(node)
-    this.enforceCapacity(state, nowMs)
+    this.enforceCapacity(state, nowMs, new Set([node.id]))
     this.store.markDirty(groupId)
     return node
   }

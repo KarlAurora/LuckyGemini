@@ -614,9 +614,13 @@ export function apply(
 
   // Flush memories, workspace overrides & affect state cleanly on plugin disposal
   ctx.effect(() => () => {
-    void memory.flushAll()
-    void affect.flush()
-    void workspaces.flush()
+    void Promise.allSettled([memory.flushAll(), affect.flush(), workspaces.flush()]).then((results) => {
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          logger.warn('Failed flushing persisted state on disposal:', result.reason)
+        }
+      }
+    })
   })
 
   // Register WebUI HTTP routes for `.role('ai-model')` & LuckyGemini interactive workbench

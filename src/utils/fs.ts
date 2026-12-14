@@ -1,30 +1,62 @@
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, open, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { basename, dirname, extname, join } from 'node:path'
 
 const WINDOWS_RENAME_FALLBACK_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const RENAME_RETRY_DELAYS_MS = [20, 60, 150]
 
 let atomicWriteSeq = 0
 
+async function writeAndSyncFile(filePath: string, content: string): Promise<void> {
+  const handle = await open(filePath, 'w')
+  try {
+    await handle.writeFile(content, 'utf8')
+    await handle.sync()
+  } finally {
+    await handle.close()
+  }
+}
+
+async function sleepMs(ms: number): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, ms))
+}
+
 /**
- * Atomically writes UTF-8 text content to `filePath` using a unique temp file
- * plus rename, with a Windows EPERM/EBUSY/EACCES direct-overwrite fallback.
+ * Atomically writes UTF-8 text content to `filePath` using a synced unique temp file
+ * plus rename, retrying transient Windows file locks before falling back safely.
  */
 export async function atomicWriteFile(filePath: string, content: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`
-  await writeFile(tmpPath, content, 'utf8')
-  try {
-    await rename(tmpPath, filePath)
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code
-    if (code && WINDOWS_RENAME_FALLBACK_CODES.has(code)) {
-      await writeFile(filePath, content, 'utf8')
-      await rm(tmpPath, { force: true }).catch(() => {})
+  await writeAndSyncFile(tmpPath, content)
+
+  let lastErr: unknown
+  for (let attempt = 0; attempt <= RENAME_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      await rename(tmpPath, filePath)
       return
+    } catch (err) {
+      lastErr = err
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (!code || !WINDOWS_RENAME_FALLBACK_CODES.has(code)) {
+        await rm(tmpPath, { force: true }).catch(() => {})
+        throw err
+      }
+      if (attempt < RENAME_RETRY_DELAYS_MS.length) {
+        await sleepMs(RENAME_RETRY_DELAYS_MS[attempt])
+      }
     }
-    await rm(tmpPath, { force: true }).catch(() => {})
-    throw err
   }
+
+  // Fallback after retries exhausted on Windows lock errors: preserve a `.bak` copy first.
+  const bakPath = `${filePath}.bak`
+  await copyFile(filePath, bakPath).catch(() => {})
+  try {
+    await writeAndSyncFile(filePath, content)
+  } catch {
+    await rm(tmpPath, { force: true }).catch(() => {})
+    throw lastErr
+  }
+  await rm(tmpPath, { force: true }).catch(() => {})
 }
 
 /**

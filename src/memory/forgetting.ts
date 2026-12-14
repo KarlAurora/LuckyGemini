@@ -79,17 +79,25 @@ export function computeRetrievability(
   rateMultiplier = 1.0,
 ): number {
   if (memory.isPinned) return 1.0
-  const elapsedMs = Math.max(0, nowMs - memory.lastRecalledAt)
+  const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now()
+  const safeLastRecalled = Number.isFinite(memory.lastRecalledAt) ? memory.lastRecalledAt : safeNow
+  const elapsedMs = Math.max(0, safeNow - safeLastRecalled)
   const elapsedHours = elapsedMs / MS_PER_HOUR
+
+  const rawStability =
+    Number.isFinite(memory.stabilityHours) && memory.stabilityHours > 0
+      ? memory.stabilityHours
+      : MIN_STABILITY_HOURS
 
   // Superseded memories decay much faster so contradictions naturally fade away
   const effectiveStability = Math.max(
     1,
-    memory.supersededBy ? memory.stabilityHours * SUPERSEDED_STABILITY_FACTOR : memory.stabilityHours,
+    memory.supersededBy ? rawStability * SUPERSEDED_STABILITY_FACTOR : rawStability,
   )
-  const effectiveRate = Math.max(MIN_EFFECTIVE_RATE, rateMultiplier)
+  const safeRateMultiplier = Number.isFinite(rateMultiplier) ? rateMultiplier : 1.0
+  const effectiveRate = Math.max(MIN_EFFECTIVE_RATE, safeRateMultiplier)
   const retrievability = Math.exp((-elapsedHours * effectiveRate) / effectiveStability)
-  return clamp(retrievability, 0, 1)
+  return Number.isFinite(retrievability) ? clamp(retrievability, 0, 1) : 0
 }
 
 /**

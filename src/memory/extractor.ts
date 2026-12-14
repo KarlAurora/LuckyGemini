@@ -404,7 +404,9 @@ function sanitizeMemoryDrafts(
       ...(typeof rawMemory.supersedesMemoryId === 'string' && rawMemory.supersedesMemoryId.trim()
         ? { supersedesMemoryId: rawMemory.supersedesMemoryId.trim() }
         : {}),
-      ...(rawMemory.promoteToGlobal === true ? { promoteToGlobal: true } : {}),
+      ...(typeof rawMemory.promoteToGlobal === 'boolean'
+        ? { promoteToGlobal: rawMemory.promoteToGlobal }
+        : {}),
     })
   }
 

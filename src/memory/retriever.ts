@@ -302,18 +302,37 @@ function selectWithinBudget(
 
   for (const recalledItem of scored) {
     if (totalSelected >= maxItems) break
-    const text = recalledItem.clarity === 'hazy' ? recalledItem.memory.gist : recalledItem.memory.summary
-    if (usedChars + text.length > charBudget && totalSelected > 0) continue
+    const rawText = recalledItem.clarity === 'hazy' ? recalledItem.memory.gist : recalledItem.memory.summary
+    const remainingBudget = charBudget - usedChars
+    if (remainingBudget <= 0) break
 
-    usedChars += text.length
+    let itemToSelect = recalledItem
+    let effectiveLen = rawText.length
+
+    if (effectiveLen > remainingBudget) {
+      if (totalSelected > 0) continue
+      // Enforce budget even on the first selected memory by truncating a shallow copy
+      const truncatedText =
+        remainingBudget > 3 ? `${rawText.slice(0, remainingBudget - 3)}...` : rawText.slice(0, remainingBudget)
+      itemToSelect = {
+        ...recalledItem,
+        memory:
+          recalledItem.clarity === 'hazy'
+            ? { ...recalledItem.memory, gist: truncatedText }
+            : { ...recalledItem.memory, summary: truncatedText },
+      }
+      effectiveLen = truncatedText.length
+    }
+
+    usedChars += effectiveLen
     totalSelected++
 
-    if (recalledItem.isCueReactivated) {
-      reactivated.push(recalledItem)
-    } else if (recalledItem.clarity === 'vivid') {
-      vivid.push(recalledItem)
+    if (itemToSelect.isCueReactivated) {
+      reactivated.push(itemToSelect)
+    } else if (itemToSelect.clarity === 'vivid') {
+      vivid.push(itemToSelect)
     } else {
-      hazy.push(recalledItem)
+      hazy.push(itemToSelect)
     }
   }
 

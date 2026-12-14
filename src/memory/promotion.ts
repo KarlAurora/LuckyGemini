@@ -100,6 +100,8 @@ export function isEligibleForLongTermPromotion(
     node.supersededBy ||
     node.promotedToGlobalId ||
     node.scope === 'global' ||
+    node.allowGlobalPromotion === false ||
+    (node.type === 'inside_joke' && node.allowGlobalPromotion !== true) ||
     node.importance < config.promotionMinImportance
   ) {
     return false
@@ -168,7 +170,19 @@ export function promoteNodeToGlobalState(params: {
       existing.stabilityHours,
       sourceNode.stabilityHours * EXISTING_GLOBAL_STABILITY_BOOST,
     )
-    existing.lastRecalledAt = Math.max(existing.lastRecalledAt, nowMs)
+    // Preserve richer or newer summary wording instead of silently discarding source details
+    if (
+      sourceNode.summary.length > existing.summary.length ||
+      (sourceNode.createdAt > existing.createdAt &&
+        sourceNode.summary.length >= Math.floor(existing.summary.length * 0.85))
+    ) {
+      existing.summary = sourceNode.summary
+      if (sourceNode.gist) existing.gist = sourceNode.gist
+    }
+    // Do not artificially reset forgetting decay on deduplication — only carry forward actual recall timestamp
+    if (Number.isFinite(sourceNode.lastRecalledAt)) {
+      existing.lastRecalledAt = Math.max(existing.lastRecalledAt, sourceNode.lastRecalledAt)
+    }
     mergeMemoryMetadata(existing, sourceNode)
     sourceNode.promotedToGlobalId = existing.id
     return { promotedNode: existing, wasCreated: false }

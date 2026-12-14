@@ -87,6 +87,8 @@ export interface MemoryNode {
   promotedAt?: number
   /** On a group memory node: ID of the corresponding promoted global memory node */
   promotedToGlobalId?: string
+  /** Optional explicit AI consent flag recorded during extraction (`false` blocks auto-promotion) */
+  allowGlobalPromotion?: boolean
   type: MemoryType
   /** Full clear recollection */
   summary: string
@@ -152,6 +154,10 @@ export interface GroupMemoryState {
   workingBuffer: WorkingMessage[]
   unconsolidatedCount: number
   lastConsolidatedAt: number
+  /** Watermark timestamp of the newest workingBuffer message already fed into consolidation */
+  lastConsolidatedMessageTs?: number
+  /** Watermark ID of the newest workingBuffer message already fed into consolidation */
+  lastConsolidatedMessageId?: string
   memories: MemoryNode[]
   archivedMemories: ArchivedMemory[]
   profiles: Record<string, MemberProfile>

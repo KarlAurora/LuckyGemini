@@ -1,10 +1,15 @@
-import { mkdir, readdir, readFile, rm } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { atomicWriteFile } from '../utils/fs.js'
+import { clamp } from '../utils/math.js'
 import { GLOBAL_MEMORY_SCOPE, type GroupMemoryState, type MemoryNode } from './types.js'
 
 const DEFAULT_STORE_DEBOUNCE_MS = 1500
+const DEFAULT_MAX_CACHED_GROUPS = 128
+const DEFAULT_FALLBACK_STABILITY_HOURS = 48
+const DEFAULT_FALLBACK_IMPORTANCE = 5
 const JSON_FILE_EXT = '.json'
+const CORRUPT_BACKUP_MARKER = '.corrupt-'
 const GLOBAL_WORKSPACE_LABEL = '全局工作区'
 
 function encodeGroupFileName(groupId: string): string {
@@ -28,28 +33,103 @@ function createEmptyGroupState(groupId: string, groupName?: string): GroupMemory
 }
 
 /**
- * Migrates legacy persisted memory nodes (`pinned` -> `isPinned`) transparently on load.
+ * Validates and migrates legacy persisted memory nodes (`pinned` -> `isPinned`) and repairs
+ * missing/non-finite numeric fields (`stabilityHours`, `lastRecalledAt`, `importance`, etc.)
+ * so forgetting curves never degenerate to `NaN`.
  */
-function migrateMemoryNodes(memories: MemoryNode[]): boolean {
-  let hasMigrated = false
-  for (const node of memories as Array<MemoryNode & { pinned?: boolean }>) {
+function migrateAndSanitizeMemoryNodes(memories: unknown[], nowMs = Date.now()): {
+  sanitized: MemoryNode[]
+  wasMigrated: boolean
+} {
+  let wasMigrated = false
+  const sanitized: MemoryNode[] = []
+
+  for (const rawNode of memories) {
+    if (!rawNode || typeof rawNode !== 'object') {
+      wasMigrated = true
+      continue
+    }
+    const node = rawNode as MemoryNode & { pinned?: boolean }
+    if (typeof node.id !== 'string' || typeof node.summary !== 'string') {
+      wasMigrated = true
+      continue
+    }
+
     if ('pinned' in node) {
       if (typeof node.isPinned !== 'boolean') {
         node.isPinned = Boolean(node.pinned)
       }
       delete node.pinned
-      hasMigrated = true
+      wasMigrated = true
     } else if (typeof node.isPinned !== 'boolean') {
       node.isPinned = false
+      wasMigrated = true
     }
+
+    if (!Number.isFinite(node.stabilityHours) || node.stabilityHours <= 0) {
+      node.stabilityHours = DEFAULT_FALLBACK_STABILITY_HOURS
+      wasMigrated = true
+    }
+    if (!Number.isFinite(node.createdAt)) {
+      node.createdAt = nowMs
+      wasMigrated = true
+    }
+    if (!Number.isFinite(node.lastRecalledAt)) {
+      node.lastRecalledAt = node.createdAt
+      wasMigrated = true
+    }
+    if (!Number.isFinite(node.importance)) {
+      node.importance = DEFAULT_FALLBACK_IMPORTANCE
+      wasMigrated = true
+    } else {
+      const clampedImportance = clamp(Math.round(node.importance), 1, 10)
+      if (clampedImportance !== node.importance) {
+        node.importance = clampedImportance
+        wasMigrated = true
+      }
+    }
+    if (!Number.isFinite(node.recallCount) || node.recallCount < 0) {
+      node.recallCount = 0
+      wasMigrated = true
+    }
+    if (!Number.isFinite(node.emotionalValence)) {
+      node.emotionalValence = 0
+      wasMigrated = true
+    }
+    if (!Number.isFinite(node.emotionalArousal)) {
+      node.emotionalArousal = 0.25
+      wasMigrated = true
+    }
+    if (typeof node.gist !== 'string') {
+      node.gist = node.summary
+      wasMigrated = true
+    }
+    if (!Array.isArray(node.participants)) {
+      node.participants = []
+      wasMigrated = true
+    }
+    if (!Array.isArray(node.participantNames)) {
+      node.participantNames = []
+      wasMigrated = true
+    }
+    if (!Array.isArray(node.entities)) {
+      node.entities = []
+      wasMigrated = true
+    }
+    if (!Array.isArray(node.relatedIds)) {
+      node.relatedIds = []
+      wasMigrated = true
+    }
+    sanitized.push(node)
   }
-  return hasMigrated
+
+  return { sanitized, wasMigrated }
 }
 
 /**
  * Zero-native-dependency atomic JSON store for per-group memories.
- * Serializes per-group writes and uses temp-file + atomic rename (with Windows EPERM fallback)
- * plus debounced flushes for crash safety & low I/O.
+ * Serializes per-group writes, preserves corrupted files as read-only backups instead of
+ * silently overwriting them, and bounds in-memory group cache via LRU eviction.
  */
 export class MemoryStore {
   private resolvedMemoryRoot?: string
@@ -58,6 +138,7 @@ export class MemoryStore {
   private readonly cache = new Map<string, GroupMemoryState>()
   private readonly loadingPromises = new Map<string, Promise<GroupMemoryState>>()
   private readonly dirtyGroups = new Set<string>()
+  private readonly readOnlyGroups = new Set<string>()
   private readonly writeChains = new Map<string, Promise<void>>()
   private flushTimer?: ReturnType<typeof setTimeout>
   private hasEnsuredDir = false
@@ -65,8 +146,39 @@ export class MemoryStore {
   constructor(
     baseDir: string | (() => Promise<string>),
     private readonly debounceMs = DEFAULT_STORE_DEBOUNCE_MS,
+    private readonly maxCachedGroups = DEFAULT_MAX_CACHED_GROUPS,
   ) {
     this.dirResolver = typeof baseDir === 'function' ? baseDir : async () => baseDir
+  }
+
+  /** Returns true if `groupId` was switched to read-only protection due to a corrupted/unreadable file. */
+  isReadOnly(groupId: string): boolean {
+    return this.readOnlyGroups.has(groupId)
+  }
+
+  private setCacheEntry(groupId: string, state: GroupMemoryState): void {
+    if (this.cache.has(groupId)) {
+      this.cache.delete(groupId)
+    }
+    this.cache.set(groupId, state)
+    this.evictColdCacheEntries()
+  }
+
+  private evictColdCacheEntries(): void {
+    const limit = Math.max(8, this.maxCachedGroups)
+    if (this.cache.size <= limit) return
+    for (const key of this.cache.keys()) {
+      if (this.cache.size <= limit) break
+      if (
+        key === GLOBAL_MEMORY_SCOPE ||
+        this.dirtyGroups.has(key) ||
+        this.writeChains.has(key) ||
+        this.readOnlyGroups.has(key)
+      ) {
+        continue
+      }
+      this.cache.delete(key)
+    }
   }
 
   private async ensureDir(): Promise<{ memoryRoot: string; groupsDir: string }> {
@@ -101,6 +213,9 @@ export class MemoryStore {
   async load(groupId: string, groupName?: string): Promise<GroupMemoryState> {
     const cached = this.cache.get(groupId)
     if (cached) {
+      // Refresh LRU order
+      this.cache.delete(groupId)
+      this.cache.set(groupId, cached)
       if (groupName && !cached.groupName) cached.groupName = groupName
       return cached
     }
@@ -119,36 +234,80 @@ export class MemoryStore {
     return loadPromise
   }
 
+  private async backupCorruptedFile(filePath: string): Promise<string | undefined> {
+    const backupPath = `${filePath}${CORRUPT_BACKUP_MARKER}${Date.now()}.bak`
+    try {
+      await rename(filePath, backupPath)
+      return backupPath
+    } catch {
+      return undefined
+    }
+  }
+
   private async loadFromDisk(groupId: string, groupName?: string): Promise<GroupMemoryState> {
     const filePath = await this.resolveFilePath(groupId)
+    let rawContent: string
     try {
-      const rawContent = await readFile(filePath, 'utf8')
-      const parsed = JSON.parse(rawContent) as GroupMemoryState
-      if (parsed && parsed.version === 1 && typeof parsed.groupId === 'string') {
-        parsed.workingBuffer ??= []
-        parsed.memories ??= []
-        parsed.archivedMemories ??= []
-        parsed.profiles ??= {}
-        parsed.groupCulture ??= []
-        if (groupName) parsed.groupName = groupName
-        const wasMigrated = migrateMemoryNodes(parsed.memories)
-        this.cache.set(groupId, parsed)
+      rawContent = await readFile(filePath, 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      if (code === 'ENOENT') {
+        const freshState = createEmptyGroupState(groupId, groupName)
+        this.setCacheEntry(groupId, freshState)
+        return freshState
+      }
+      // Transient/permission I/O failure (EACCES/EBUSY/EMFILE): never overwrite disk with empty state
+      console.warn(
+        `[LuckyGemini/MemoryStore] Failed reading memory file for ${groupId} (${code ?? 'IO_ERROR'}); entering read-only fallback:`,
+        err,
+      )
+      this.readOnlyGroups.add(groupId)
+      const safeFallback = createEmptyGroupState(groupId, groupName)
+      this.setCacheEntry(groupId, safeFallback)
+      return safeFallback
+    }
+
+    try {
+      const parsed = JSON.parse(rawContent) as Record<string, unknown>
+      if (parsed && typeof parsed === 'object' && parsed.version === 1 && typeof parsed.groupId === 'string') {
+        const state = parsed as unknown as GroupMemoryState
+        if (!Array.isArray(state.workingBuffer)) state.workingBuffer = []
+        if (!Array.isArray(state.memories)) state.memories = []
+        if (!Array.isArray(state.archivedMemories)) state.archivedMemories = []
+        if (!state.profiles || typeof state.profiles !== 'object' || Array.isArray(state.profiles)) {
+          state.profiles = {}
+        }
+        if (!Array.isArray(state.groupCulture)) state.groupCulture = []
+        if (!Number.isFinite(state.unconsolidatedCount)) state.unconsolidatedCount = 0
+        if (!Number.isFinite(state.lastConsolidatedAt)) state.lastConsolidatedAt = 0
+        if (groupName) state.groupName = groupName
+
+        const { sanitized, wasMigrated } = migrateAndSanitizeMemoryNodes(state.memories)
+        state.memories = sanitized
+        this.readOnlyGroups.delete(groupId)
+        this.setCacheEntry(groupId, state)
         if (wasMigrated) {
           this.markDirty(groupId)
         }
-        return parsed
+        return state
       }
-    } catch {
-      // Missing or corrupted file falls back to a fresh group state
+      throw new Error(`Invalid memory schema version or groupId for "${groupId}"`)
+    } catch (err) {
+      const backupPath = await this.backupCorruptedFile(filePath)
+      this.readOnlyGroups.add(groupId)
+      console.warn(
+        `[LuckyGemini/MemoryStore] Corrupted memory file for ${groupId}; preserved backup at ${backupPath ?? 'in-place (rename failed)'} and switched group to read-only protection:`,
+        err,
+      )
+      const protectedState = createEmptyGroupState(groupId, groupName)
+      this.setCacheEntry(groupId, protectedState)
+      return protectedState
     }
-
-    const freshState = createEmptyGroupState(groupId, groupName)
-    this.cache.set(groupId, freshState)
-    return freshState
   }
 
   /** Marks a group state as modified and schedules a debounced atomic flush. */
   markDirty(groupId: string): void {
+    if (this.readOnlyGroups.has(groupId)) return
     this.dirtyGroups.add(groupId)
     if (this.debounceMs <= 0) {
       void this.flushGroup(groupId).catch(() => {})
@@ -165,12 +324,17 @@ export class MemoryStore {
 
   /** Serializes and atomically writes a single group's cached memory state to disk. */
   async flushGroup(groupId: string): Promise<void> {
+    if (this.readOnlyGroups.has(groupId)) {
+      this.dirtyGroups.delete(groupId)
+      return
+    }
     const previousWrite = this.writeChains.get(groupId) ?? Promise.resolve()
-    const nextWrite = previousWrite
+    let currentWrite: Promise<void>
+    currentWrite = previousWrite
       .catch(() => {})
       .then(async () => {
         const state = this.cache.get(groupId)
-        if (!state) return
+        if (!state || this.readOnlyGroups.has(groupId)) return
         this.dirtyGroups.delete(groupId)
         const filePath = await this.resolveFilePath(groupId)
         const payload = JSON.stringify(state, null, 2)
@@ -181,24 +345,49 @@ export class MemoryStore {
           throw error
         }
       })
+      .finally(() => {
+        if (this.writeChains.get(groupId) === currentWrite) {
+          this.writeChains.delete(groupId)
+        }
+      })
 
-    this.writeChains.set(groupId, nextWrite)
-    await nextWrite
+    this.writeChains.set(groupId, currentWrite)
+    await currentWrite
   }
 
-  /** Flushes every dirty group and awaits all in-flight write chains. */
+  /** Flushes every dirty group with per-group isolation and awaits all in-flight write chains. */
   async flushAll(): Promise<void> {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
       this.flushTimer = undefined
     }
     const groupIds = new Set<string>([...this.dirtyGroups, ...this.writeChains.keys()])
+    const failures: Array<{ groupId: string; error: unknown }> = []
+
     for (const groupId of groupIds) {
-      if (this.dirtyGroups.has(groupId)) {
-        await this.flushGroup(groupId)
-      } else {
-        await this.writeChains.get(groupId)?.catch(() => {})
+      try {
+        if (this.dirtyGroups.has(groupId)) {
+          await this.flushGroup(groupId)
+        } else {
+          await this.writeChains.get(groupId)?.catch(() => {})
+        }
+      } catch (error) {
+        failures.push({ groupId, error })
       }
+    }
+
+    if (failures.length > 0) {
+      if (this.dirtyGroups.size > 0 && this.debounceMs > 0 && !this.flushTimer) {
+        this.flushTimer = setTimeout(() => {
+          this.flushTimer = undefined
+          void this.flushAll().catch(() => {})
+        }, this.debounceMs)
+        this.flushTimer.unref?.()
+      }
+      throw new AggregateError(
+        failures.map((item) => item.error),
+        `Failed flushing ${failures.length} group memory store(s): ${failures.map((item) => item.groupId).join(', ')}`,
+      )
     }
   }
 
@@ -206,6 +395,7 @@ export class MemoryStore {
   async deleteGroup(groupId: string): Promise<boolean> {
     if (!groupId || groupId === GLOBAL_MEMORY_SCOPE) return false
     this.dirtyGroups.delete(groupId)
+    this.readOnlyGroups.delete(groupId)
     const existedInCache = this.cache.delete(groupId)
     const pendingWrite = this.writeChains.get(groupId)
     if (pendingWrite) {
@@ -239,7 +429,7 @@ export class MemoryStore {
       const { groupsDir } = await this.ensureDir()
       const files = await readdir(groupsDir)
       for (const file of files) {
-        if (!file.endsWith(JSON_FILE_EXT)) continue
+        if (!file.endsWith(JSON_FILE_EXT) || file.includes(CORRUPT_BACKUP_MARKER)) continue
         const encoded = file.slice(0, -JSON_FILE_EXT.length)
         const decoded = Buffer.from(encoded, 'base64url').toString('utf8')
         if (decoded && decoded !== GLOBAL_MEMORY_SCOPE) groupIds.add(decoded)
