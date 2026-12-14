@@ -15,6 +15,42 @@ const DEFAULT_GLOBAL_LORE_SCOPE = '__global__'
 const REGEX_LITERAL_RE = /^\/(.+)\/([gimsuy]*)$/
 const ASCII_WORD_KEY_RE = /^[a-zA-Z0-9_]+$/
 const REGEX_META_CHARS_RE = /[.*+?^${}()|[\]\\]/g
+const CJK_CHAR_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/g
+const MAX_SAFE_REGEX_PATTERN_LEN = 256
+const MAX_REGEX_HAYSTACK_CHARS = 8_000
+const NESTED_QUANTIFIER_REDOS_RE = /\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+*{]/
+const REPEATED_WILDCARD_REDOS_RE = /(?:\.\*|\.\+){2,}/
+const compiledRegexCache = new Map<string, RegExp | null>()
+const MAX_COMPILED_REGEX_CACHE = 256
+
+function isPotentiallyUnsafeRegex(pattern: string): boolean {
+  if (pattern.length > MAX_SAFE_REGEX_PATTERN_LEN) return true
+  if (NESTED_QUANTIFIER_REDOS_RE.test(pattern)) return true
+  if (REPEATED_WILDCARD_REDOS_RE.test(pattern)) return true
+  return false
+}
+
+function getSafeCompiledRegex(pattern: string, flags: string): RegExp | null {
+  const safeFlags = flags.replace(/g/g, '')
+  const cacheKey = `${pattern}\u0000${safeFlags}`
+  const cached = compiledRegexCache.get(cacheKey)
+  if (cached !== undefined) return cached
+
+  let compiled: RegExp | null = null
+  if (!isPotentiallyUnsafeRegex(pattern)) {
+    try {
+      compiled = new RegExp(pattern, safeFlags)
+    } catch {
+      compiled = null
+    }
+  }
+  if (compiledRegexCache.size >= MAX_COMPILED_REGEX_CACHE) {
+    const oldest = compiledRegexCache.keys().next().value
+    if (oldest !== undefined) compiledRegexCache.delete(oldest)
+  }
+  compiledRegexCache.set(cacheKey, compiled)
+  return compiled
+}
 
 /** Default scan parameters for `LorebookEngine`. */
 export const DEFAULT_LORE_SCAN_CONFIG: LorebookScanConfig = {
@@ -57,50 +93,70 @@ function createEmptyPositionMap(): Record<LorePosition, LoreMatchResult[]> {
   return {
     before_char: [],
     after_char: [],
+    before_em: [],
+    after_em: [],
     before_an: [],
     after_an: [],
     at_depth: [],
+    outlet: [],
   }
 }
 
 /**
  * Matches a single SillyTavern key against text.
- * Supports `/pattern/flags` regex literals natively as well as plain keywords.
+ * Supports `/pattern/flags` regex literals when regex is enabled (or not explicitly disabled),
+ * with static ReDoS guards and compiled RegExp caching.
  */
 function matchSingleKey(
   key: string,
   haystack: string,
-  options: { caseSensitive: boolean; matchWholeWords: boolean; useRegex: boolean },
+  options: {
+    caseSensitive: boolean
+    matchWholeWords: boolean
+    useRegex: boolean
+    useRegexExplicitFalse?: boolean
+  },
 ): boolean {
   const trimmed = key.trim()
   if (!trimmed) return false
 
-  // SillyTavern supports explicit regex literals like `/foo|bar/i`
   const regexLiteral = trimmed.match(REGEX_LITERAL_RE)
-  if (regexLiteral) {
-    try {
-      const flags =
-        regexLiteral[2].includes('i') || options.caseSensitive
-          ? regexLiteral[2]
-          : `${regexLiteral[2]}i`
-      return new RegExp(regexLiteral[1], flags).test(haystack)
-    } catch {
-      return false
-    }
+  const allowLiteralRegex =
+    Boolean(regexLiteral) &&
+    !options.useRegexExplicitFalse &&
+    (options.useRegex ||
+      Boolean(regexLiteral![2]) ||
+      /[\\^$*+?()[\]{}|]/.test(regexLiteral![1]))
+
+  if (regexLiteral && allowLiteralRegex) {
+    const flags =
+      regexLiteral[2].includes('i') || options.caseSensitive
+        ? regexLiteral[2]
+        : `${regexLiteral[2]}i`
+    const compiled = getSafeCompiledRegex(regexLiteral[1], flags)
+    if (!compiled) return false
+    const boundedHaystack =
+      haystack.length > MAX_REGEX_HAYSTACK_CHARS
+        ? haystack.slice(-MAX_REGEX_HAYSTACK_CHARS)
+        : haystack
+    return compiled.test(boundedHaystack)
   }
 
   if (options.useRegex) {
-    try {
-      const flags = options.caseSensitive ? '' : 'i'
-      return new RegExp(trimmed, flags).test(haystack)
-    } catch {
-      return false
-    }
+    const flags = options.caseSensitive ? '' : 'i'
+    const compiled = getSafeCompiledRegex(trimmed, flags)
+    if (!compiled) return false
+    const boundedHaystack =
+      haystack.length > MAX_REGEX_HAYSTACK_CHARS
+        ? haystack.slice(-MAX_REGEX_HAYSTACK_CHARS)
+        : haystack
+    return compiled.test(boundedHaystack)
   }
 
   if (options.matchWholeWords && isAsciiWordKey(trimmed)) {
     const flags = options.caseSensitive ? '' : 'i'
-    return new RegExp(`\\b${escapeRegExp(trimmed)}\\b`, flags).test(haystack)
+    const compiled = getSafeCompiledRegex(`\\b${escapeRegExp(trimmed)}\\b`, flags)
+    return compiled ? compiled.test(haystack) : false
   }
 
   if (options.caseSensitive) {
@@ -112,7 +168,12 @@ function matchSingleKey(
 function evaluateSecondaryKeys(
   entry: LoreEntry,
   haystack: string,
-  matchOptions: { caseSensitive: boolean; matchWholeWords: boolean; useRegex: boolean },
+  matchOptions: {
+    caseSensitive: boolean
+    matchWholeWords: boolean
+    useRegex: boolean
+    useRegexExplicitFalse?: boolean
+  },
 ): boolean {
   if (!entry.selective || entry.secondaryKeys.length === 0) return true
   const results = entry.secondaryKeys.map((key) => matchSingleKey(key, haystack, matchOptions))
@@ -128,9 +189,20 @@ function evaluateSecondaryKeys(
   }
 }
 
-function estimateTokens(text: string, charsPerToken = DEFAULT_LORE_SCAN_CONFIG.charsPerToken): number {
+/**
+ * Estimates token cost with CJK-aware accounting (~1.0 token per CJK char, ~1/charsPerToken for Latin).
+ */
+export function estimateLoreTokens(
+  text: string,
+  charsPerToken = DEFAULT_LORE_SCAN_CONFIG.charsPerToken,
+): number {
   if (!text) return 0
-  return Math.max(1, Math.ceil(text.length / Math.max(MIN_CHARS_PER_TOKEN, charsPerToken)))
+  const cjkMatches = text.match(CJK_CHAR_RE)
+  const cjkCount = cjkMatches ? cjkMatches.length : 0
+  const nonCjkCount = Math.max(0, text.length - cjkCount)
+  const safeRatio = Math.max(MIN_CHARS_PER_TOKEN, charsPerToken)
+  const estimate = cjkCount + nonCjkCount / safeRatio
+  return Math.max(1, Math.ceil(estimate))
 }
 
 /**
@@ -164,10 +236,11 @@ export class LorebookEngine {
     }
   }
 
-  /** Clears all registered lorebooks, global mounts, and per-scope timed states. */
+  /** Clears all registered lorebooks, global mounts, per-group mounts, and per-scope timed states. */
   clearBooks(): void {
     this.books.clear()
     this.globalMounted.clear()
+    this.groupMounted.clear()
     this.timedStates.clear()
   }
 
@@ -229,13 +302,15 @@ export class LorebookEngine {
       caseSensitive: entry.caseSensitive ?? book.caseSensitive ?? this.config.caseSensitive,
       matchWholeWords: entry.matchWholeWords ?? book.matchWholeWords ?? this.config.matchWholeWords,
       useRegex: entry.useRegex,
+      useRegexExplicitFalse: entry.useRegexExplicitFalse,
     }
     const matchedKeys = entry.keys.filter((key) => matchSingleKey(key, haystack, matchOptions))
     if (
       matchedKeys.length === 0 ||
       !evaluateSecondaryKeys(entry, haystack, matchOptions) ||
+      entry.probability <= 0 ||
       (entry.probability < PROBABILITY_FULL_PERCENT &&
-        this.rng() * PROBABILITY_FULL_PERCENT > entry.probability)
+        this.rng() * PROBABILITY_FULL_PERCENT >= entry.probability)
     ) {
       return undefined
     }
@@ -244,7 +319,7 @@ export class LorebookEngine {
       matchedBy,
       matchedKeys,
       recursionDepth,
-      estimatedTokens: estimateTokens(entry.content, this.config.charsPerToken),
+      estimatedTokens: estimateLoreTokens(entry.content, this.config.charsPerToken),
     }
   }
 
@@ -272,7 +347,7 @@ export class LorebookEngine {
         matchedBy,
         matchedKeys: [],
         recursionDepth: 0,
-        estimatedTokens: estimateTokens(entry.content, this.config.charsPerToken),
+        estimatedTokens: estimateLoreTokens(entry.content, this.config.charsPerToken),
       })
       if (!entry.preventRecursion) recursionQueue.push(entry.content)
     }
@@ -405,6 +480,7 @@ export class LorebookEngine {
   private applyTokenBudget(resolved: LoreMatchResult[]): {
     activated: LoreMatchResult[]
     totalTokens: number
+    budgetUsedTokens: number
     budgetTruncated: number
   } {
     resolved.sort((a, b) => {
@@ -414,19 +490,40 @@ export class LorebookEngine {
 
     const budget = this.config.tokenBudget
     let totalTokens = 0
+    let budgetUsedTokens = 0
     let budgetTruncated = 0
     const activated: LoreMatchResult[] = []
 
     for (const match of resolved) {
-      if (budget > 0 && !match.entry.ignoreBudget && totalTokens + match.estimatedTokens > budget) {
+      if (match.entry.ignoreBudget) {
+        totalTokens += match.estimatedTokens
+        activated.push(match)
+        continue
+      }
+      if (budget > 0 && budgetUsedTokens + match.estimatedTokens > budget) {
         budgetTruncated++
         continue
       }
+      budgetUsedTokens += match.estimatedTokens
       totalTokens += match.estimatedTokens
       activated.push(match)
     }
 
-    return { activated, totalTokens, budgetTruncated }
+    return { activated, totalTokens, budgetUsedTokens, budgetTruncated }
+  }
+
+  /**
+   * Commits sticky/cooldown turn progression for a previously dry-run scan once a real
+   * reply is actually delivered (prevents silent lurk ticks from burning sticky/cooldown turns).
+   */
+  commitScanResult(scopeId: string, activated: LoreMatchResult[]): void {
+    if (!scopeId) return
+    let scopeState = this.timedStates.get(scopeId)
+    if (!scopeState) {
+      scopeState = { turnCount: 0, entries: new Map() }
+      this.timedStates.set(scopeId, scopeState)
+    }
+    this.updateTimedStates(scopeState, activated, scopeState.turnCount + 1)
   }
 
   private updateTimedStates(
@@ -466,16 +563,24 @@ export class LorebookEngine {
     /** Dry run does not mutate sticky/cooldown turn counters */
     dryRun?: boolean
   }): LoreScanOutput {
-    const scopeId = params.scopeId ?? DEFAULT_GLOBAL_LORE_SCOPE
-    const books = this.getActiveBooksForScope(params.scopeId)
+    const scopeId = params.scopeId
+    const effectiveDryRun = params.dryRun ?? !scopeId
+    const books = this.getActiveBooksForScope(scopeId)
     if (books.length === 0) {
-      return { activated: [], byPosition: createEmptyPositionMap(), totalTokens: 0, budgetTruncated: 0 }
+      return {
+        activated: [],
+        byPosition: createEmptyPositionMap(),
+        totalTokens: 0,
+        budgetUsedTokens: 0,
+        budgetTruncated: 0,
+      }
     }
 
-    let scopeState = this.timedStates.get(scopeId)
+    const stateKey = scopeId ?? DEFAULT_GLOBAL_LORE_SCOPE
+    let scopeState = this.timedStates.get(stateKey)
     if (!scopeState) {
       scopeState = { turnCount: 0, entries: new Map() }
-      if (!params.dryRun) this.timedStates.set(scopeId, scopeState)
+      if (!effectiveDryRun) this.timedStates.set(stateKey, scopeState)
     }
 
     const currentTurn = scopeState.turnCount + 1
@@ -522,9 +627,9 @@ export class LorebookEngine {
     })
 
     const resolved = this.resolveInclusionGroups(matchedMap.values())
-    const { activated, totalTokens, budgetTruncated } = this.applyTokenBudget(resolved)
+    const { activated, totalTokens, budgetUsedTokens, budgetTruncated } = this.applyTokenBudget(resolved)
 
-    if (!params.dryRun) {
+    if (!effectiveDryRun) {
       this.updateTimedStates(scopeState, activated, currentTurn)
     }
 
@@ -533,6 +638,6 @@ export class LorebookEngine {
       byPosition[item.entry.position].push(item)
     }
 
-    return { activated, byPosition, totalTokens, budgetTruncated }
+    return { activated, byPosition, totalTokens, budgetUsedTokens, budgetTruncated }
   }
 }

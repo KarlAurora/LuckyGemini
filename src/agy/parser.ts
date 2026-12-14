@@ -3,15 +3,16 @@ import type { AgyErrorKind, AgyModelInfo, AgyStreamEvent, AgyUsage } from './typ
 const THINK_OPEN = '<think>'
 const THINK_CLOSE = '</think>'
 
-const THINK_BLOCK_PATTERN = /^\s*<think>([\s\S]*?)(?:<\/think>\s*|$)/
+const THINK_BLOCK_PATTERN = /^\s*<think>([\s\S]*?)<\/think>\s*/
 const FENCED_JSON_PATTERN = /```(?:json)?\s*([\s\S]*?)```/i
-const MODELS_HEADER_PATTERN = /^(fetching|loading|available|model\s+id|---|===)/i
-const MODEL_LINE_PATTERN = /^([a-zA-Z0-9._:/-]+)(?:\s{2,}(.+))?$/
+const MODELS_HEADER_PATTERN = /^(fetching|loading|available|model\s+id|id(?:\s{2,}|\t|\s+)name\b|---|===)/i
+const MODEL_LINE_PATTERN = /^([a-zA-Z0-9._:/-]+)(?:\s+(.+))?$/
 
 const AUTH_ERROR_PATTERN =
-  /auth(?:entication)?\s*required|not\s+authenticated|unauthenticated|please\s+log\s*in|401|403/i
+  /auth(?:entication)?\s*required|not\s+authenticated|unauthenticated|please\s+log\s*in|\b(?:http\s*|status\s*[:=]?\s*|code\s*[:=]?\s*)?(?:401|403)\b/i
 const QUOTA_ERROR_PATTERN = /quota|exhausted|insufficient|credit|balance/i
-const RATE_LIMIT_ERROR_PATTERN = /rate[\s_-]?limit|too\s+many\s+requests|429/i
+const RATE_LIMIT_ERROR_PATTERN =
+  /rate[\s_-]?limit|too\s+many\s+requests|\b(?:http\s*|status\s*[:=]?\s*|code\s*[:=]?\s*)?429\b/i
 const REQUEST_ERROR_PATTERN =
   /unknown\s+model|invalid\s+model|model\s+not\s+found|invalid\s+flag|flag\s+provided/i
 const NETWORK_ERROR_PATTERN = /econnrefused|enotfound|network|connection\s+reset|tls|socket/i
@@ -49,6 +50,8 @@ function splitThinkingBlock(content: string): { text: string; reasoning?: string
 export class StreamThinkingFilter {
   private state: 'start' | 'thinking' | 'answer' = 'start'
   private held = ''
+  private thinkingFallbackBuffer = ''
+  private static readonly MAX_FALLBACK_BUFFER_CHARS = 8192
 
   /** Consumes the next streamed text chunk and returns any visible text ready to emit. */
   push(piece: string): string {
@@ -64,6 +67,12 @@ export class StreamThinkingFilter {
     }
     const closeIndex = this.held.indexOf(THINK_CLOSE)
     if (closeIndex < 0) {
+      if (this.thinkingFallbackBuffer.length < StreamThinkingFilter.MAX_FALLBACK_BUFFER_CHARS) {
+        this.thinkingFallbackBuffer += this.held.slice(
+          0,
+          Math.max(0, this.held.length - (THINK_CLOSE.length - 1)),
+        )
+      }
       // Retain only the last `THINK_CLOSE.length - 1` chars so a `</think>` tag
       // split across chunk boundaries is still detected without unbounded buffering.
       this.held = this.held.slice(-(THINK_CLOSE.length - 1))
@@ -72,18 +81,31 @@ export class StreamThinkingFilter {
     const remainingText = this.held.slice(closeIndex + THINK_CLOSE.length).trimStart()
     this.state = 'answer'
     this.held = ''
+    this.thinkingFallbackBuffer = ''
     return remainingText
   }
 
-  /** Releases any buffered prefix if the stream ended before confirming a `<think>` block. */
+  /**
+   * Releases any buffered prefix if the stream ended before confirming a `<think>` block,
+   * or recovers unclosed `<think>` content so answers are never silently swallowed empty.
+   */
   flush(): string {
-    return this.state === 'start' ? this.release() : ''
+    if (this.state === 'start') return this.release()
+    if (this.state === 'thinking') {
+      const recovered = (this.thinkingFallbackBuffer + this.held).trim()
+      this.state = 'answer'
+      this.held = ''
+      this.thinkingFallbackBuffer = ''
+      return recovered
+    }
+    return ''
   }
 
   private release(): string {
     const released = this.held
     this.state = 'answer'
     this.held = ''
+    this.thinkingFallbackBuffer = ''
     return released
   }
 }
@@ -308,20 +330,36 @@ function parseStepUpdateEvent(payload: Record<string, unknown>): AgyStreamEvent 
     return text ? { type: 'reasoning', text } : undefined
   }
 
-  const text = extractFirstText(update, ['text_delta', 'content', 'text', 'response'])
-  return text ? { type: 'delta', text, isCumulative: false } : undefined
+  const deltaText = extractFirstText(update, ['text_delta'])
+  if (deltaText) {
+    return { type: 'delta', text: deltaText, isCumulative: false }
+  }
+
+  const snapshotText = extractFirstText(update, ['content', 'text', 'response'])
+  if (!snapshotText) return undefined
+  const state = typeof update.state === 'string' ? update.state.toUpperCase() : ''
+  const isCumulative = state === 'DONE' || update.delta === false || update.cumulative === true
+  return { type: 'delta', text: snapshotText, isCumulative }
 }
 
 function parseMessageDeltaEvent(payload: Record<string, unknown>): AgyStreamEvent | undefined {
   const role = typeof payload.role === 'string' ? payload.role.toLowerCase() : 'assistant'
   if (role !== 'assistant' && role !== 'model' && role !== '') return undefined
 
-  const text =
-    extractFirstText(payload, ['text_delta', 'content', 'text', 'response']) ??
+  const explicitDelta =
+    extractFirstText(payload, ['text_delta']) ??
     (typeof payload.delta === 'string' ? payload.delta : undefined)
-  if (!text) return undefined
+  if (explicitDelta) {
+    return { type: 'delta', text: explicitDelta, isCumulative: false }
+  }
 
-  return { type: 'delta', text, isCumulative: payload.delta === false }
+  const text = extractFirstText(payload, ['content', 'text', 'response'])
+  if (!text) return undefined
+  const isCumulative =
+    payload.delta === false ||
+    payload.cumulative === true ||
+    (payload.type === 'message' && payload.delta !== true)
+  return { type: 'delta', text, isCumulative }
 }
 
 function parseResultEvent(payload: Record<string, unknown>): AgyStreamEvent {
@@ -438,7 +476,14 @@ export function classifyAgyError(params: {
     }
   }
 
-  const combined = `${params.stderr}\n${params.stdout}`.trim()
+  // Prefer classifying stderr (and JSON error field) first so normal JSON fields like
+  // `"input_tokens": 1401` in stdout never trigger false-positive auth/rate-limit matches.
+  const stderrText = params.stderr.trim()
+  const parsedStdoutObj = tryParseJsonObject(params.stdout.trim())
+  const stdoutErrorText =
+    parsedStdoutObj && typeof parsedStdoutObj.error === 'string' ? parsedStdoutObj.error.trim() : ''
+  const primaryErrorText = [stderrText, stdoutErrorText].filter(Boolean).join('\n')
+  const combined = primaryErrorText || params.stdout.trim()
   if (AUTH_ERROR_PATTERN.test(combined)) {
     return {
       kind: 'auth',

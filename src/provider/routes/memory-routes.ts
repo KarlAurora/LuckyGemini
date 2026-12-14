@@ -83,12 +83,28 @@ export async function handleMemoryRoutes(
     if (!groupId || !summary) {
       return jsonErr('groupId 和 summary 为必填项', 400)
     }
-    const importance = parseFiniteNumber(body.importance) ?? DEFAULT_MANUAL_MEMORY_IMPORTANCE
+    if (summary.length > 600) {
+      return jsonErr('summary 长度不能超过 600 字符', 400)
+    }
+    const gist = typeof body.gist === 'string' ? body.gist.trim() : undefined
+    if (gist && gist.length > 240) {
+      return jsonErr('gist 长度不能超过 240 字符', 400)
+    }
+    const rawType = typeof body.type === 'string' && body.type.trim() ? body.type.trim() : 'fact'
+    const allowedTypes = new Set(['episode', 'fact', 'preference', 'relationship', 'inside_joke', 'event'])
+    if (!allowedTypes.has(rawType)) {
+      return jsonErr(`不支持的记忆类型: ${rawType}`, 400)
+    }
+    const parsedImportance = parseFiniteNumber(body.importance)
+    if (parsedImportance !== undefined && (parsedImportance < 1 || parsedImportance > 10)) {
+      return jsonErr('importance 必须在 1 到 10 之间', 400)
+    }
+    const importance = parsedImportance ?? DEFAULT_MANUAL_MEMORY_IMPORTANCE
     const node = await deps.memory.addManualMemory({
       groupId,
       summary,
-      gist: typeof body.gist === 'string' ? body.gist.trim() : undefined,
-      type: (typeof body.type === 'string' && body.type ? body.type : 'fact') as MemoryType,
+      gist,
+      type: rawType as MemoryType,
       importance,
       isPinned: Boolean(body.isPinned),
       entities: parseStringList(body.entities) ?? [],

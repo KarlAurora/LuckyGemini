@@ -22,25 +22,29 @@ export type { LuckyGeminiWebUiDeps } from './routes/common.js'
 export function createAiProviderWebUiHandler(provider: AgyAiProviderService) {
   return {
     async fetch(request: Request): Promise<Response> {
-      const url = new URL(request.url)
-      const path = url.pathname
+      try {
+        const url = new URL(request.url)
+        const path = url.pathname
 
-      if (path === '/api/aiprovider/ais' && request.method === 'GET') {
-        const ais = provider.list().map((ai) => ({ ...ai, ...provider.stats.get(ai.name) }))
-        return jsonOk({ default: provider.defaultName(), ais })
+        if (path === '/api/aiprovider/ais' && request.method === 'GET') {
+          const ais = provider.list().map((ai) => ({ ...ai, ...provider.stats.get(ai.name) }))
+          return jsonOk({ default: provider.defaultName(), ais })
+        }
+
+        if (path === '/api/aiprovider/models' && request.method === 'POST') {
+          return await handleDiscoverModels(provider)
+        }
+
+        if (path === '/api/aiprovider/test' && request.method === 'POST') {
+          return await handleHealthTest(provider, request, {
+            maxPreviewLen: AI_PROVIDER_TEST_PREVIEW_LEN,
+          })
+        }
+
+        return jsonErr('not found', 404)
+      } catch {
+        return jsonErr('internal server error', 500)
       }
-
-      if (path === '/api/aiprovider/models' && request.method === 'POST') {
-        return handleDiscoverModels(provider)
-      }
-
-      if (path === '/api/aiprovider/test' && request.method === 'POST') {
-        return handleHealthTest(provider, request, {
-          maxPreviewLen: AI_PROVIDER_TEST_PREVIEW_LEN,
-        })
-      }
-
-      return jsonErr('not found', 404)
     },
   }
 }
@@ -52,17 +56,21 @@ export function createAiProviderWebUiHandler(provider: AgyAiProviderService) {
 export function createLuckyGeminiWebUiHandler(deps: LuckyGeminiWebUiDeps) {
   return {
     async fetch(request: Request): Promise<Response> {
-      const url = new URL(request.url)
-      const path = url.pathname
+      try {
+        const url = new URL(request.url)
+        const path = url.pathname
 
-      const response =
-        (await handleStatusRoutes(path, request, deps)) ??
-        (await handleAssetRoutes(path, request, deps)) ??
-        (await handleWorkspaceRoutes(path, url, request, deps)) ??
-        (await handleMemoryRoutes(path, url, request, deps)) ??
-        (await handleStickerRoutes(path, request, deps))
+        const response =
+          (await handleStatusRoutes(path, request, deps)) ??
+          (await handleAssetRoutes(path, request, deps)) ??
+          (await handleWorkspaceRoutes(path, url, request, deps)) ??
+          (await handleMemoryRoutes(path, url, request, deps)) ??
+          (await handleStickerRoutes(path, request, deps))
 
-      return response ?? jsonErr('not found', 404)
+        return response ?? jsonErr('not found', 404)
+      } catch {
+        return jsonErr('internal server error', 500)
+      }
     },
   }
 }

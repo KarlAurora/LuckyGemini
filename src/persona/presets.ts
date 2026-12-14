@@ -3,8 +3,8 @@ import type { DialogueExample, LanguageStyleConfig, PersonaConfig, PersonaPreset
 
 const ST_START_SPLIT_RE = /<START>/i
 const LINE_SPLIT_RE = /\r?\n/
-const ST_USER_LINE_RE = /^(?:\{\{user\}\}|user)\s*[:：]\s*(.+)$/i
-const ST_CHAR_LINE_RE = /^(?:\{\{char\}\}|char|assistant)\s*[:：]\s*(.+)$/i
+const ST_USER_LINE_RE = /^(?:\{\{user\}\}|user)\s*[:：]\s*(.*)$/i
+const ST_CHAR_LINE_RE = /^(?:\{\{char\}\}|char|assistant)\s*[:：]\s*(.*)$/i
 const CUSTOM_PRESET_ID = 'custom'
 
 /** Built-in default persona configuration (`莉莉娅`). */
@@ -234,22 +234,51 @@ function parseSillyTavernMesExample(mesExample: string): DialogueExample[] {
   const blocks = mesExample.split(ST_START_SPLIT_RE)
 
   for (const block of blocks) {
-    const lines = block
-      .split(LINE_SPLIT_RE)
-      .map((line) => line.trim())
-      .filter(Boolean)
-    let pendingUser: string | undefined
-    for (const line of lines) {
+    const rawLines = block.split(LINE_SPLIT_RE)
+    let activeSpeaker: 'user' | 'char' | undefined
+    let userLines: string[] = []
+    let charLines: string[] = []
+
+    const flushPair = () => {
+      const userText = userLines.join('\n').trim()
+      const charText = charLines.join('\n').trim()
+      if (userText && charText) {
+        pairs.push({ user: userText, assistant: charText })
+      }
+      userLines = []
+      charLines = []
+    }
+
+    for (const rawLine of rawLines) {
+      const line = rawLine.trim()
+      if (!line) continue
+
       const userMatch = line.match(ST_USER_LINE_RE)
       if (userMatch) {
-        pendingUser = userMatch[1].trim()
+        if (charLines.length > 0) flushPair()
+        else if (userLines.length > 0) userLines = []
+        activeSpeaker = 'user'
+        if (userMatch[1].trim()) userLines.push(userMatch[1].trim())
         continue
       }
+
       const charMatch = line.match(ST_CHAR_LINE_RE)
-      if (charMatch && pendingUser) {
-        pairs.push({ user: pendingUser, assistant: charMatch[1].trim() })
-        pendingUser = undefined
+      if (charMatch) {
+        activeSpeaker = 'char'
+        if (charMatch[1].trim()) charLines.push(charMatch[1].trim())
+        continue
       }
+
+      // Preserve multi-line continuation lines for whichever speaker is currently active
+      if (activeSpeaker === 'user') {
+        userLines.push(line)
+      } else if (activeSpeaker === 'char') {
+        charLines.push(line)
+      }
+    }
+
+    if (userLines.length > 0 && charLines.length > 0) {
+      flushPair()
     }
   }
 
@@ -258,14 +287,18 @@ function parseSillyTavernMesExample(mesExample: string): DialogueExample[] {
 
 /**
  * Parses either a native LuckyGemini `PersonaPreset` JSON object or a
- * SillyTavern Character Card V2 JSON object (`spec === 'chara_card_v2'`).
+ * SillyTavern Character Card V2/V3 JSON object (`spec === 'chara_card_v2' | 'chara_card_v3'`).
  */
 export function normalizePersonaPreset(raw: unknown, fallbackId: string): PersonaPreset | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const rawRecord = raw as Record<string, unknown>
 
-  // SillyTavern Character Card V2 format
-  if (rawRecord.spec === 'chara_card_v2' && rawRecord.data && typeof rawRecord.data === 'object') {
+  // SillyTavern Character Card V2 / V3 format
+  if (
+    (rawRecord.spec === 'chara_card_v2' || rawRecord.spec === 'chara_card_v3') &&
+    rawRecord.data &&
+    typeof rawRecord.data === 'object'
+  ) {
     const cardData = rawRecord.data as Record<string, unknown>
     const name = typeof cardData.name === 'string' && cardData.name.trim() ? cardData.name.trim() : fallbackId
     const exampleDialogues = parseSillyTavernMesExample(

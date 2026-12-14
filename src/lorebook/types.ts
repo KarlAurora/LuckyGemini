@@ -8,9 +8,14 @@ export type SelectiveLogic = 'AND_ANY' | 'NOT_ALL' | 'NOT_ANY' | 'AND_ALL'
 export type LorePosition =
   | 'before_char'
   | 'after_char'
+  | 'before_em'
+  | 'after_em'
   | 'before_an'
   | 'after_an'
   | 'at_depth'
+  | 'outlet'
+
+export type LoreEntryRole = 'system' | 'user' | 'assistant'
 
 /** Normalized SillyTavern-compatible World Info entry. */
 export interface LoreEntry {
@@ -26,10 +31,16 @@ export interface LoreEntry {
   order: number
   position: LorePosition
   depth: number
+  /** Optional SillyTavern message role (`system` | `user` | `assistant`) for `at_depth` entries */
+  role?: LoreEntryRole
+  /** Optional outlet name when `position === 'outlet'` */
+  outletName?: string
   probability: number
   caseSensitive?: boolean
   matchWholeWords?: boolean
   useRegex: boolean
+  /** True when the entry explicitly set `useRegex: false` (disables `/.../` literal auto-regex) */
+  useRegexExplicitFalse?: boolean
   scanDepth?: number
   sticky: number
   cooldown: number
@@ -82,5 +93,7 @@ export interface LoreScanOutput {
   activated: LoreMatchResult[]
   byPosition: Record<LorePosition, LoreMatchResult[]>
   totalTokens: number
+  /** Tokens counted against `tokenBudget` (excludes `ignoreBudget` entries) */
+  budgetUsedTokens?: number
   budgetTruncated: number
 }

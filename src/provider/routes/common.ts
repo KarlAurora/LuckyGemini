@@ -37,8 +37,16 @@ export interface LuckyGeminiWebUiDeps {
   reloadAssets: () => Promise<{ presets: number; lorebooks: number }>
 }
 
+const WINDOWS_PATH_RE = /[A-Za-z]:\\[^\s"'<>]+/g
+const POSIX_PATH_RE = /(?:\/(?:home|Users|root|var|etc|tmp|opt|usr)\/[^\s"'<>]+)/g
+
 export function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
+  const raw = error instanceof Error ? error.message : String(error)
+  // Redact host filesystem paths and truncate noisy subprocess stderr before returning to WebUI clients
+  return raw
+    .replace(WINDOWS_PATH_RE, '<path>')
+    .replace(POSIX_PATH_RE, '<path>')
+    .slice(0, 240)
 }
 
 export function jsonOk(data: unknown, status = 200): Response {
@@ -57,13 +65,21 @@ export function jsonFoundOr404(ok: boolean, notFoundMessage: string): Response {
 }
 
 export async function readJsonBody<T = JsonRecord>(request: Request): Promise<T> {
-  return (await request.json().catch(() => ({}))) as T
+  try {
+    const parsed = await request.json()
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as T
+    }
+    return {} as T
+  } catch {
+    return {} as T
+  }
 }
 
 export async function tryReadJsonBody<T = JsonRecord>(request: Request): Promise<T | undefined> {
   try {
     const parsed = await request.json()
-    return parsed && typeof parsed === 'object' ? (parsed as T) : undefined
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as T) : undefined
   } catch {
     return undefined
   }

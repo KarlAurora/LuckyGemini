@@ -3,7 +3,7 @@ import { basename, extname } from 'node:path'
 import { normalizeStringList } from '../utils/collections.js'
 import { loadJsonFilesFromDir } from '../utils/fs.js'
 import { clamp } from '../utils/math.js'
-import type { Lorebook, LoreEntry, LorePosition, SelectiveLogic } from './types.js'
+import type { Lorebook, LoreEntry, LoreEntryRole, LorePosition, SelectiveLogic } from './types.js'
 
 const DEFAULT_LORE_ORDER = 100
 const DEFAULT_LORE_DEPTH = 4
@@ -23,8 +23,28 @@ const POSITION_MAP: Record<number, LorePosition> = {
   2: 'before_an',
   3: 'after_an',
   4: 'at_depth',
-  5: 'before_char',
-  6: 'after_char',
+  5: 'before_em',
+  6: 'after_em',
+  7: 'outlet',
+}
+
+const ROLE_MAP: Record<number, LoreEntryRole> = {
+  0: 'system',
+  1: 'user',
+  2: 'assistant',
+}
+
+function normalizeRole(value: unknown): LoreEntryRole | undefined {
+  if (typeof value === 'number' && value in ROLE_MAP) {
+    return ROLE_MAP[value]
+  }
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase()
+    if (lower === 'system' || lower === 'user' || lower === 'assistant') {
+      return lower
+    }
+  }
+  return undefined
 }
 
 function normalizeSelectiveLogic(value: unknown): SelectiveLogic {
@@ -49,9 +69,12 @@ function normalizePosition(value: unknown): LorePosition {
     if (
       lower === 'before_char' ||
       lower === 'after_char' ||
+      lower === 'before_em' ||
+      lower === 'after_em' ||
       lower === 'before_an' ||
       lower === 'after_an' ||
-      lower === 'at_depth'
+      lower === 'at_depth' ||
+      lower === 'outlet'
     ) {
       return lower
     }
@@ -87,24 +110,47 @@ export function normalizeLoreEntry(
   bookId: string,
   fallbackUid: string,
 ): LoreEntry {
+  // SillyTavern V2/V3 Character Cards store authoritative World Info fields inside `entry.extensions`
+  const ext =
+    raw.extensions && typeof raw.extensions === 'object' && !Array.isArray(raw.extensions)
+      ? (raw.extensions as Record<string, unknown>)
+      : {}
+  const pick = (...keys: string[]): unknown => {
+    for (const key of keys) {
+      if (ext[key] !== undefined && ext[key] !== null) return ext[key]
+    }
+    for (const key of keys) {
+      if (raw[key] !== undefined && raw[key] !== null) return raw[key]
+    }
+    return undefined
+  }
+
   const uid = String(raw.uid ?? raw.id ?? fallbackUid)
   const keys = normalizeStringList(raw.key ?? raw.keys)
-  const secondaryKeys = normalizeStringList(raw.keysecondary ?? raw.secondary_keys ?? raw.secondaryKeys)
+  const secondaryKeys = normalizeStringList(
+    raw.keysecondary ?? raw.secondary_keys ?? raw.secondaryKeys ?? ext.secondary_keys,
+  )
   const isDisabled = typeof raw.disable === 'boolean' ? raw.disable : undefined
   const enabledField = typeof raw.enabled === 'boolean' ? raw.enabled : undefined
   const enabled = enabledField !== undefined ? enabledField : isDisabled !== undefined ? !isDisabled : true
 
-  const useProbability = raw.useProbability !== false
-  const rawProbability = parseNumber(raw.probability, DEFAULT_LORE_PROBABILITY)
+  const useProbabilityRaw = pick('useProbability', 'use_probability')
+  const useProbability = useProbabilityRaw !== false
+  const rawProbability = parseNumber(pick('probability'), DEFAULT_LORE_PROBABILITY)
   const probability = useProbability ? clamp(rawProbability, 0, 100) : DEFAULT_LORE_PROBABILITY
 
-  const delayUntilRaw = raw.delayUntilRecursion ?? raw.delay_until_recursion
+  const delayUntilRaw = pick('delayUntilRecursion', 'delay_until_recursion')
   const delayUntilRecursion =
     typeof delayUntilRaw === 'boolean'
       ? delayUntilRaw
         ? 1
         : 0
       : Math.max(0, parseNumber(delayUntilRaw, 0))
+
+  const rawUseRegex = pick('useRegex', 'use_regex')
+  const role = normalizeRole(pick('role'))
+  const rawOutlet = pick('outletName', 'outlet_name')
+  const outletName = typeof rawOutlet === 'string' && rawOutlet.trim() ? rawOutlet.trim() : undefined
 
   return {
     uid,
@@ -113,33 +159,36 @@ export function normalizeLoreEntry(
     secondaryKeys,
     content: String(raw.content ?? '').trim(),
     enabled,
-    constant: Boolean(raw.constant),
+    constant: Boolean(raw.constant ?? ext.constant),
     selective: raw.selective !== undefined ? Boolean(raw.selective) : secondaryKeys.length > 0,
-    selectiveLogic: normalizeSelectiveLogic(raw.selectiveLogic ?? raw.selective_logic),
-    order: parseNumber(raw.order ?? raw.insertion_order ?? raw.priority, DEFAULT_LORE_ORDER),
-    position: normalizePosition(raw.position),
-    depth: Math.max(0, parseNumber(raw.depth, DEFAULT_LORE_DEPTH)),
+    selectiveLogic: normalizeSelectiveLogic(pick('selectiveLogic', 'selective_logic')),
+    order: parseNumber(raw.order ?? raw.insertion_order ?? raw.priority ?? ext.display_index, DEFAULT_LORE_ORDER),
+    position: normalizePosition(pick('position')),
+    depth: Math.max(0, parseNumber(pick('depth'), DEFAULT_LORE_DEPTH)),
+    ...(role ? { role } : {}),
+    ...(outletName ? { outletName } : {}),
     probability,
-    caseSensitive: parseOptionalBoolean(raw.caseSensitive ?? raw.case_sensitive),
-    matchWholeWords: parseOptionalBoolean(raw.matchWholeWords ?? raw.match_whole_words),
-    useRegex: Boolean(raw.useRegex ?? raw.use_regex),
-    scanDepth: parseOptionalNumber(raw.scanDepth ?? raw.scan_depth),
-    sticky: Math.max(0, parseNumber(raw.sticky, 0)),
-    cooldown: Math.max(0, parseNumber(raw.cooldown, 0)),
-    delay: Math.max(0, parseNumber(raw.delay, 0)),
-    group: String(raw.group ?? '').trim(),
-    groupWeight: Math.max(1, parseNumber(raw.groupWeight ?? raw.group_weight, DEFAULT_GROUP_WEIGHT)),
-    groupOverride: Boolean(raw.groupOverride ?? raw.group_override),
-    preventRecursion: Boolean(raw.preventRecursion ?? raw.prevent_recursion),
-    excludeRecursion: Boolean(raw.excludeRecursion ?? raw.exclude_recursion),
+    caseSensitive: parseOptionalBoolean(pick('caseSensitive', 'case_sensitive')),
+    matchWholeWords: parseOptionalBoolean(pick('matchWholeWords', 'match_whole_words')),
+    useRegex: rawUseRegex === true,
+    ...(rawUseRegex === false ? { useRegexExplicitFalse: true } : {}),
+    scanDepth: parseOptionalNumber(pick('scanDepth', 'scan_depth')),
+    sticky: Math.max(0, parseNumber(pick('sticky'), 0)),
+    cooldown: Math.max(0, parseNumber(pick('cooldown'), 0)),
+    delay: Math.max(0, parseNumber(pick('delay'), 0)),
+    group: String(pick('group') ?? '').trim(),
+    groupWeight: Math.max(1, parseNumber(pick('groupWeight', 'group_weight'), DEFAULT_GROUP_WEIGHT)),
+    groupOverride: Boolean(pick('groupOverride', 'group_override')),
+    preventRecursion: Boolean(pick('preventRecursion', 'prevent_recursion')),
+    excludeRecursion: Boolean(pick('excludeRecursion', 'exclude_recursion')),
     delayUntilRecursion,
-    ignoreBudget: Boolean(raw.ignoreBudget ?? raw.ignore_budget),
+    ignoreBudget: Boolean(pick('ignoreBudget', 'ignore_budget')),
     bookId,
   }
 }
 
 /**
- * Parses a SillyTavern World Info JSON object (or Character Card V2 embedded `character_book`).
+ * Parses a SillyTavern World Info JSON object (or Character Card V2/V3 embedded `character_book`).
  */
 export function parseLorebookJson(raw: unknown, fallbackId: string): Lorebook {
   if (!raw || typeof raw !== 'object') {
@@ -147,15 +196,17 @@ export function parseLorebookJson(raw: unknown, fallbackId: string): Lorebook {
   }
   const root = raw as Record<string, unknown>
 
-  // Support Character Card V2 embedded `data.character_book`
-  const source =
-    root.spec === 'chara_card_v2' &&
+  // Support Character Card V2 & V3 embedded `data.character_book`
+  const isCharacterCard = root.spec === 'chara_card_v2' || root.spec === 'chara_card_v3'
+  const embeddedBook =
+    isCharacterCard &&
     root.data &&
     typeof root.data === 'object' &&
     (root.data as Record<string, unknown>).character_book &&
     typeof (root.data as Record<string, unknown>).character_book === 'object'
       ? ((root.data as Record<string, unknown>).character_book as Record<string, unknown>)
-      : root
+      : undefined
+  const source = embeddedBook ?? root
 
   const id = String(source.id ?? fallbackId).trim() || fallbackId
   const name = String(source.name ?? id).trim() || id

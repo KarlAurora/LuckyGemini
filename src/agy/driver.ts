@@ -222,6 +222,18 @@ function formatGoDuration(ms: number): string {
 
 function killProcessTree(child: ChildProcess): void {
   if (child.killed || child.exitCode !== null) return
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        shell: false,
+        windowsHide: true,
+        stdio: 'ignore',
+      })
+      killer.unref?.()
+    } catch {
+      // Fallback to direct kill below
+    }
+  }
   try {
     child.kill('SIGTERM')
   } catch {

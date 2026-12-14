@@ -357,6 +357,24 @@ function formatStandardHistoryLine(message: WorkingMessage, personaName: string)
   return `[${time}] ${speaker}${replyTag}：${message.content}`
 }
 
+const INLINE_CONTROL_TAG_RE = /\[\[[^\]]*\]\]/g
+const PROMPT_INLINE_NEWLINES_RE = /[\r\n]+/g
+const LEADING_MARKDOWN_SYNTAX_RE = /^[#>*`~-]+\s*/
+
+/**
+ * Sanitizes untrusted group/user labels before injecting them into Markdown headings or macros,
+ * preventing newline heading forgery (`\n\n# ...`) and inline `[[...]]` directive spoofing.
+ */
+export function sanitizePromptInlineLabel(raw: string, fallback: string): string {
+  const cleaned = raw
+    .replace(PROMPT_INLINE_NEWLINES_RE, ' ')
+    .replace(INLINE_CONTROL_TAG_RE, '')
+    .trim()
+    .replace(LEADING_MARKDOWN_SYNTAX_RE, '')
+    .trim()
+  return cleaned || fallback
+}
+
 function injectAtDepthLore(
   historyLines: string[],
   atDepthEntries: LoreMatchResult[] | undefined,
@@ -368,7 +386,11 @@ function injectAtDepthLore(
   const sortedByDepth = [...atDepthEntries].sort((a, b) => b.entry.depth - a.entry.depth)
   for (const activated of sortedByDepth) {
     const insertIndex = Math.max(0, historyLines.length - activated.entry.depth)
-    const note = `[设定提醒·${activated.entry.comment}] ${expandMacros(activated.entry.content, macros)}`
+    const rolePrefix =
+      activated.entry.role && activated.entry.role !== 'system'
+        ? `[${activated.entry.role}] `
+        : ''
+    const note = `${rolePrefix}[设定提醒·${activated.entry.comment}] ${expandMacros(activated.entry.content, macros)}`
     historyLines.splice(insertIndex, 0, note)
   }
 }
@@ -387,7 +409,7 @@ function formatConversationSection(
     )
     const workingMessageCount = presence.indexedMessages.length
 
-    if (presence.mode === 'active_scan') {
+    if (presence.mode === 'active_scan' || (presence.mode === 'lurking_scan' && historyLines.length > 0)) {
       injectAtDepthLore(historyLines, atDepthEntries, macros)
     }
 
@@ -600,14 +622,21 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
   const lastIndexedHuman = input.presence?.indexedMessages
     ? [...input.presence.indexedMessages].reverse().find((item) => !item.message.isBot)?.message
     : undefined
-  const macroUserName =
-    input.triggerMessage?.userName ?? lastIndexedHuman?.userName ?? DEFAULT_MACRO_USER_NAME
+  const macroUserName = sanitizePromptInlineLabel(
+    input.triggerMessage?.userName ?? lastIndexedHuman?.userName ?? DEFAULT_MACRO_USER_NAME,
+    DEFAULT_MACRO_USER_NAME,
+  )
+  const fallbackGroupName = input.isDirect ? DEFAULT_DIRECT_GROUP_NAME : DEFAULT_GROUP_NAME
+  const safeGroupName = sanitizePromptInlineLabel(
+    input.groupName ?? fallbackGroupName,
+    fallbackGroupName,
+  )
   const currentTime = formatCurrentTimeWithWeekday(nowMs)
 
   const macros: MacroContext = {
     charName: input.persona.name,
     userName: macroUserName,
-    groupName: input.groupName ?? (input.isDirect ? DEFAULT_DIRECT_GROUP_NAME : DEFAULT_GROUP_NAME),
+    groupName: safeGroupName,
     currentTime,
   }
 
@@ -625,9 +654,15 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
   const afterChar = input.lore ? formatLoreEntries(input.lore.byPosition.after_char, macros) : ''
   if (afterChar) sections.push(`# 补充设定与百科\n\n${afterChar}`)
 
-  // 4. Example Dialogues
+  // 4. Example Dialogues (with optional SillyTavern before_em / after_em World Info slots)
+  const beforeEm = input.lore ? formatLoreEntries(input.lore.byPosition.before_em, macros) : ''
+  if (beforeEm) sections.push(`# 对话示例前设定\n\n${beforeEm}`)
+
   const examples = compileExampleDialogues(input.persona, macros)
   if (examples) sections.push(examples)
+
+  const afterEm = input.lore ? formatLoreEntries(input.lore.byPosition.after_em, macros) : ''
+  if (afterEm) sections.push(`# 对话示例后设定\n\n${afterEm}`)
 
   // 5. Dynamic Group Memory
   if (input.memory) {

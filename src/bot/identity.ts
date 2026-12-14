@@ -23,12 +23,16 @@ export function clearIdentityCache(): void {
   identityCache.clear()
 }
 
+const IDENTITY_NEWLINE_RE = /[\r\n]+/g
+const IDENTITY_CONTROL_TAG_RE = /\[\[[^\]]*\]\]/g
+
 /**
- * Normalizes an arbitrary identity field value into a trimmed string (empty string for nullish values).
+ * Normalizes an arbitrary identity field value into a single-line trimmed string
+ * with inline `[[...]]` control directives stripped (empty string for nullish values).
  */
 export function cleanIdentityString(value: unknown): string {
   if (value === undefined || value === null) return ''
-  return String(value).trim()
+  return String(value).replace(IDENTITY_NEWLINE_RE, ' ').replace(IDENTITY_CONTROL_TAG_RE, '').trim()
 }
 
 /**

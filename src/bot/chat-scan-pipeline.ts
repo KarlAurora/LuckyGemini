@@ -395,6 +395,7 @@ export async function executeLurkScanTurn(
             messages: scanTexts,
             scopeId: record.scopeId,
             conversationLength: workingMessages.length,
+            dryRun: true,
           })
         : undefined
 
@@ -526,6 +527,9 @@ export async function executeLurkScanTurn(
       }
 
       if (delivered.hasSpoken) {
+        if (lore) {
+          deps.lorebook.commitScanResult(record.scopeId, lore.activated)
+        }
         const hasEnteredActive = !actions.shouldLeaveActive
         if (hasEnteredActive) {
           deps.presence.enterActive(
@@ -635,6 +639,7 @@ export async function executeActiveScanTurn(
           messages: scanTexts,
           scopeId: record.scopeId,
           conversationLength: fullHistory.length,
+          dryRun: true,
         })
       : undefined
 
@@ -769,6 +774,9 @@ export async function executeActiveScanTurn(
       }
 
       if (delivered.hasSpoken) {
+        if (lore) {
+          deps.lorebook.commitScanResult(record.scopeId, lore.activated)
+        }
         deps.presence.recordBotMessage(record.scopeId, Date.now())
         deps.recordLastReplyAt(record.scopeId, Date.now())
       }

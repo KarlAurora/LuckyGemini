@@ -15,6 +15,13 @@ import {
 const STICKER_FILE_PREFIX = '/api/luckygemini/stickers/file/'
 const STICKER_ITEM_PREFIX = '/api/luckygemini/stickers/'
 const BASE64_DATA_URL_PATTERN = /^data:([^;,]+)?;base64,(.+)$/i
+const MAX_STICKER_REQUEST_BYTES = Math.ceil((MAX_STICKER_BYTES * 4) / 3) + 256 * 1024
+
+function estimateBase64DecodedBytes(b64: string): number {
+  const cleanedLen = b64.replace(/\s+/g, '').length
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((cleanedLen * 3) / 4) - padding)
+}
 
 /** Handles sticker library listing, binary serving, upload, metadata update, and deletion routes. */
 export async function handleStickerRoutes(
@@ -44,15 +51,28 @@ export async function handleStickerRoutes(
   }
 
   if (path === '/api/luckygemini/stickers/upload' && request.method === 'POST') {
+    const contentLengthHeader = request.headers.get('content-length')
+    if (contentLengthHeader) {
+      const declaredBytes = Number(contentLengthHeader)
+      if (Number.isFinite(declaredBytes) && declaredBytes > MAX_STICKER_REQUEST_BYTES) {
+        return jsonErr('请求体过大，单张表情包不能超过 8MB', 413)
+      }
+    }
     const body = await readJsonBody<JsonRecord>(request)
     const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl : ''
+    if (dataUrl.length > MAX_STICKER_REQUEST_BYTES) {
+      return jsonErr('单张表情包不能超过 8MB', 413)
+    }
     const match = dataUrl.match(BASE64_DATA_URL_PATTERN)
     if (!match) {
       return jsonErr('请上传有效的图片文件（base64 dataUrl）', 400)
     }
+    if (estimateBase64DecodedBytes(match[2]) > MAX_STICKER_BYTES) {
+      return jsonErr('单张表情包不能超过 8MB', 413)
+    }
     const bytes = new Uint8Array(Buffer.from(match[2], 'base64'))
     if (bytes.byteLength > MAX_STICKER_BYTES) {
-      return jsonErr('单张表情包不能超过 8MB', 400)
+      return jsonErr('单张表情包不能超过 8MB', 413)
     }
     const tags = parseStringList(body.tags, 'whitespace') ?? []
     const result = await deps.stickers.addFromBytes({
