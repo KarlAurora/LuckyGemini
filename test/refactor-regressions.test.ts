@@ -517,7 +517,7 @@ describe('LuckyGemini LG-3 Refactor & Bugfix Regressions', () => {
       'utf8',
     )
     const workspaces = new WorkspaceConfigManager({
-      config: LuckyGemini.Config({}),
+      config: LuckyGemini.Config(undefined),
       dataDir: dir,
       flushDebounceMs: 0,
     })
@@ -575,7 +575,7 @@ describe('LuckyGemini LG-3 Refactor & Bugfix Regressions', () => {
       memory,
       stickers: new StickerManager(dir),
       chatHandler: { clearScopeCaches },
-      runtime: { config: LuckyGemini.Config({}), filePresets: new Map() },
+      runtime: { config: LuckyGemini.Config(undefined), filePresets: new Map() },
       getDataDir: async () => dir,
       reloadAssets: async () => ({ presets: 0, lorebooks: 0 }),
     })

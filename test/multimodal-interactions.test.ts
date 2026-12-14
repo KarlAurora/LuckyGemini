@@ -472,7 +472,7 @@ describe('LuckyGemini v0.2 end-to-end multimodal, forward, reaction, sticker, po
     )
     const memory = new GroupMemoryManager({ dataDir: dir, flushDebounceMs: 0, config: { extractionMode: 'heuristic' } })
     const stickers = new StickerManager(dir)
-    const cfg = LuckyGemini.Config({})
+    const cfg = LuckyGemini.Config(undefined)
 
     const mockProvider: any = {
       defaultName: () => 'agy-cli',

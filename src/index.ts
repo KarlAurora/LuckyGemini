@@ -591,7 +591,10 @@ export function apply(
   const bridgeController = setupOpenAIBridge({ ctx, logger, executor, runtime, lorebook })
 
   // Live config hot-update without restarting dependent plugins
-  ctx.on('internal/update' as any, (next: Config) => {
+  const configEventBus = ctx as unknown as {
+    on(event: 'internal/update', listener: (next: Config) => void): void
+  }
+  configEventBus.on('internal/update', (next: Config) => {
     const previousSweepMinutes = runtime.config.memory.sweepIntervalMinutes
     runtime.config = next
     workspaces.updateGlobalConfig(next)
