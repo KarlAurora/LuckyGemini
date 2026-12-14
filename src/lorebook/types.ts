@@ -4,6 +4,7 @@
  */
 export type SelectiveLogic = 'AND_ANY' | 'NOT_ALL' | 'NOT_ANY' | 'AND_ALL'
 
+/** Prompt injection slot for an activated lorebook entry. */
 export type LorePosition =
   | 'before_char'
   | 'after_char'
@@ -11,8 +12,7 @@ export type LorePosition =
   | 'after_an'
   | 'at_depth'
 
-export type LoreRole = 'system' | 'user' | 'assistant'
-
+/** Normalized SillyTavern-compatible World Info entry. */
 export interface LoreEntry {
   uid: string
   comment: string
@@ -26,7 +26,6 @@ export interface LoreEntry {
   order: number
   position: LorePosition
   depth: number
-  role: LoreRole
   probability: number
   caseSensitive?: boolean
   matchWholeWords?: boolean
@@ -45,12 +44,11 @@ export interface LoreEntry {
   bookId: string
 }
 
+/** Normalized SillyTavern-compatible World Info / Lorebook collection. */
 export interface Lorebook {
   id: string
   name: string
-  description?: string
   scanDepth?: number
-  tokenBudget?: number
   recursiveScanning?: boolean
   maxRecursionSteps?: number
   caseSensitive?: boolean
@@ -58,6 +56,7 @@ export interface Lorebook {
   entries: LoreEntry[]
 }
 
+/** Global default scan settings for `LorebookEngine`. */
 export interface LorebookScanConfig {
   defaultScanDepth: number
   tokenBudget: number
@@ -69,6 +68,7 @@ export interface LorebookScanConfig {
   charsPerToken: number
 }
 
+/** Single activated lorebook entry returned by `LorebookEngine.scan()`. */
 export interface LoreMatchResult {
   entry: LoreEntry
   matchedBy: 'constant' | 'sticky' | 'keyword' | 'recursion'
@@ -77,6 +77,7 @@ export interface LoreMatchResult {
   estimatedTokens: number
 }
 
+/** Aggregated scan output grouped by prompt insertion position and token budget accounting. */
 export interface LoreScanOutput {
   activated: LoreMatchResult[]
   byPosition: Record<LorePosition, LoreMatchResult[]>

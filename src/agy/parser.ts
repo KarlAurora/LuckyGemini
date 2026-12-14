@@ -3,8 +3,38 @@ import type { AgyErrorKind, AgyModelInfo, AgyStreamEvent, AgyUsage } from './typ
 const THINK_OPEN = '<think>'
 const THINK_CLOSE = '</think>'
 
-export function splitThinkingBlock(content: string): { text: string; reasoning?: string } {
-  const match = content.match(/^\s*<think>([\s\S]*?)(?:<\/think>\s*|$)/)
+const THINK_BLOCK_PATTERN = /^\s*<think>([\s\S]*?)(?:<\/think>\s*|$)/
+const FENCED_JSON_PATTERN = /```(?:json)?\s*([\s\S]*?)```/i
+const MODELS_HEADER_PATTERN = /^(fetching|loading|available|model\s+id|---|===)/i
+const MODEL_LINE_PATTERN = /^([a-zA-Z0-9._:/-]+)(?:\s{2,}(.+))?$/
+
+const AUTH_ERROR_PATTERN =
+  /auth(?:entication)?\s*required|not\s+authenticated|unauthenticated|please\s+log\s*in|401|403/i
+const QUOTA_ERROR_PATTERN = /quota|exhausted|insufficient|credit|balance/i
+const RATE_LIMIT_ERROR_PATTERN = /rate[\s_-]?limit|too\s+many\s+requests|429/i
+const REQUEST_ERROR_PATTERN =
+  /unknown\s+model|invalid\s+model|model\s+not\s+found|invalid\s+flag|flag\s+provided/i
+const NETWORK_ERROR_PATTERN = /econnrefused|enotfound|network|connection\s+reset|tls|socket/i
+
+const ERROR_DETAIL_LIMIT = 240
+const SERVER_ERROR_DETAIL_LIMIT = 300
+
+const IGNORED_STEP_TYPES = new Set(['user_input', 'tool_call', 'tool_result'])
+
+interface ParsedAgyJson {
+  text: string
+  model: string
+  conversationId?: string
+  reasoning?: string
+  structuredOutput?: unknown
+  usage?: AgyUsage
+  status?: string
+  error?: string
+  raw: Record<string, unknown>
+}
+
+function splitThinkingBlock(content: string): { text: string; reasoning?: string } {
+  const match = content.match(THINK_BLOCK_PATTERN)
   if (!match) return { text: content }
   return {
     text: content.slice(match[0].length),
@@ -13,13 +43,14 @@ export function splitThinkingBlock(content: string): { text: string; reasoning?:
 }
 
 /**
- * Stateful streaming filter that removes leading `<think>...</think>` blocks
+ * Stateful streaming filter that strips a leading `<think>...</think>` block
  * without introducing buffering latency once the visible answer begins.
  */
 export class StreamThinkingFilter {
   private state: 'start' | 'thinking' | 'answer' = 'start'
   private held = ''
 
+  /** Consumes the next streamed text chunk and returns any visible text ready to emit. */
   push(piece: string): string {
     if (!piece) return ''
     if (this.state === 'answer') return piece
@@ -31,30 +62,33 @@ export class StreamThinkingFilter {
       this.state = 'thinking'
       this.held = head.slice(THINK_OPEN.length)
     }
-    const end = this.held.indexOf(THINK_CLOSE)
-    if (end < 0) {
+    const closeIndex = this.held.indexOf(THINK_CLOSE)
+    if (closeIndex < 0) {
+      // Retain only the last `THINK_CLOSE.length - 1` chars so a `</think>` tag
+      // split across chunk boundaries is still detected without unbounded buffering.
       this.held = this.held.slice(-(THINK_CLOSE.length - 1))
       return ''
     }
-    const rest = this.held.slice(end + THINK_CLOSE.length).trimStart()
+    const remainingText = this.held.slice(closeIndex + THINK_CLOSE.length).trimStart()
     this.state = 'answer'
     this.held = ''
-    return rest
+    return remainingText
   }
 
+  /** Releases any buffered prefix if the stream ended before confirming a `<think>` block. */
   flush(): string {
     return this.state === 'start' ? this.release() : ''
   }
 
   private release(): string {
-    const out = this.held
+    const released = this.held
     this.state = 'answer'
     this.held = ''
-    return out
+    return released
   }
 }
 
-function toNumber(value: unknown): number | undefined {
+function parseNumber(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
     return Number(value)
@@ -62,14 +96,21 @@ function toNumber(value: unknown): number | undefined {
   return undefined
 }
 
-export function extractUsage(rawUsage: unknown): AgyUsage | undefined {
-  if (!rawUsage || typeof rawUsage !== 'object') return undefined
-  const u = rawUsage as Record<string, unknown>
-  const input = toNumber(u.input_tokens ?? u.prompt_tokens ?? u.input)
-  const output = toNumber(u.output_tokens ?? u.completion_tokens ?? u.output)
-  const thinking = toNumber(u.thinking_tokens ?? u.reasoning_tokens)
-  const cacheRead = toNumber(u.cache_read_tokens ?? u.cached_tokens)
-  const total = toNumber(u.total_tokens ?? u.total)
+function parsePlainObject(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>
+  }
+  return undefined
+}
+
+function extractUsage(rawUsage: unknown): AgyUsage | undefined {
+  const usageObj = parsePlainObject(rawUsage)
+  if (!usageObj) return undefined
+  const input = parseNumber(usageObj.input_tokens ?? usageObj.prompt_tokens ?? usageObj.input)
+  const output = parseNumber(usageObj.output_tokens ?? usageObj.completion_tokens ?? usageObj.output)
+  const thinking = parseNumber(usageObj.thinking_tokens ?? usageObj.reasoning_tokens)
+  const cacheRead = parseNumber(usageObj.cache_read_tokens ?? usageObj.cached_tokens)
+  const total = parseNumber(usageObj.total_tokens ?? usageObj.total)
   if (input === undefined && output === undefined && total === undefined) return undefined
   return {
     input: input ?? 0,
@@ -84,20 +125,14 @@ function tryParseJsonObject(text: string): Record<string, unknown> | undefined {
   const trimmed = text.trim()
   if (!trimmed) return undefined
   try {
-    const parsed = JSON.parse(trimmed)
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>
-    }
+    return parsePlainObject(JSON.parse(trimmed))
   } catch {
     // Fallback: locate the outermost JSON object if diagnostic text was prefixed/suffixed
-    const first = trimmed.indexOf('{')
-    const last = trimmed.lastIndexOf('}')
-    if (first >= 0 && last > first) {
+    const firstBrace = trimmed.indexOf('{')
+    const lastBrace = trimmed.lastIndexOf('}')
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
       try {
-        const parsed = JSON.parse(trimmed.slice(first, last + 1))
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>
-        }
+        return parsePlainObject(JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)))
       } catch {
         return undefined
       }
@@ -110,13 +145,12 @@ function extractTextFromField(value: unknown): string | undefined {
   if (typeof value === 'string') return value
   if (Array.isArray(value)) {
     const parts = value
-      .map((item) => {
-        if (typeof item === 'string') return item
-        if (item && typeof item === 'object') {
-          const obj = item as Record<string, unknown>
-          if (typeof obj.text === 'string') return obj.text
-          if (typeof obj.content === 'string') return obj.content
-        }
+      .map((entry) => {
+        if (typeof entry === 'string') return entry
+        const record = parsePlainObject(entry)
+        if (!record) return ''
+        if (typeof record.text === 'string') return record.text
+        if (typeof record.content === 'string') return record.content
         return ''
       })
       .filter(Boolean)
@@ -125,81 +159,34 @@ function extractTextFromField(value: unknown): string | undefined {
   return undefined
 }
 
-export interface ParsedAgyJson {
-  text: string
-  model: string
-  conversationId?: string
-  reasoning?: string
-  structuredOutput?: unknown
-  usage?: AgyUsage
-  status?: string
-  error?: string
-  raw: Record<string, unknown>
+function extractFirstText(
+  record: Record<string, unknown>,
+  keys: readonly string[],
+): string | undefined {
+  for (const key of keys) {
+    const extracted = extractTextFromField(record[key])
+    if (extracted !== undefined) return extracted
+  }
+  return undefined
 }
 
-export function parseAgyJsonOutput(stdout: string, fallbackModel: string): ParsedAgyJson {
-  const obj = tryParseJsonObject(stdout)
-  if (!obj) {
-    const { text, reasoning } = splitThinkingBlock(stdout.trim())
-    return {
-      text,
-      model: fallbackModel,
-      ...(reasoning ? { reasoning } : {}),
-      raw: { rawText: stdout },
-    }
+function extractSessionId(
+  primary: Record<string, unknown>,
+  secondary?: Record<string, unknown>,
+): string | undefined {
+  if (typeof primary.conversation_id === 'string' && primary.conversation_id) {
+    return primary.conversation_id
   }
-
-  const status = typeof obj.status === 'string' ? obj.status : undefined
-  const error =
-    typeof obj.error === 'string'
-      ? obj.error
-      : obj.error && typeof obj.error === 'object' && typeof (obj.error as Record<string, unknown>).message === 'string'
-        ? String((obj.error as Record<string, unknown>).message)
-        : undefined
-
-  const rawText =
-    extractTextFromField(obj.response) ??
-    extractTextFromField(obj.result) ??
-    extractTextFromField(obj.text) ??
-    extractTextFromField(obj.content) ??
-    (obj.structured_output !== undefined ? JSON.stringify(obj.structured_output) : '')
-
-  const { text, reasoning: thinkReasoning } = splitThinkingBlock(rawText)
-  const explicitReasoning =
-    typeof obj.reasoning === 'string' && obj.reasoning.trim()
-      ? obj.reasoning.trim()
-      : typeof obj.thinking === 'string' && obj.thinking.trim()
-        ? obj.thinking.trim()
-        : undefined
-
-  const conversationId =
-    typeof obj.conversation_id === 'string' && obj.conversation_id
-      ? obj.conversation_id
-      : typeof obj.session_id === 'string' && obj.session_id
-        ? obj.session_id
-        : undefined
-
-  const model =
-    typeof obj.model === 'string' && obj.model.trim()
-      ? obj.model.trim()
-      : fallbackModel
-
-  const structuredOutput =
-    obj.structured_output !== undefined
-      ? obj.structured_output
-      : tryParseStructuredFromText(text)
-
-  return {
-    text,
-    model,
-    conversationId,
-    reasoning: explicitReasoning ?? thinkReasoning,
-    structuredOutput,
-    usage: extractUsage(obj.usage ?? obj.stats),
-    status,
-    error,
-    raw: obj,
+  if (typeof primary.session_id === 'string' && primary.session_id) {
+    return primary.session_id
   }
+  if (secondary && typeof secondary.conversation_id === 'string' && secondary.conversation_id) {
+    return secondary.conversation_id
+  }
+  if (secondary && typeof secondary.session_id === 'string' && secondary.session_id) {
+    return secondary.session_id
+  }
+  return undefined
 }
 
 function tryParseStructuredFromText(text: string): unknown {
@@ -212,7 +199,7 @@ function tryParseStructuredFromText(text: string): unknown {
       return undefined
     }
   }
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i)
+  const fenced = trimmed.match(FENCED_JSON_PATTERN)
   if (fenced) {
     try {
       return JSON.parse(fenced[1].trim())
@@ -223,169 +210,216 @@ function tryParseStructuredFromText(text: string): unknown {
   return undefined
 }
 
-export function parseAgyStreamLine(line: string): AgyStreamEvent | undefined {
-  const trimmed = line.trim()
-  if (!trimmed) return undefined
-  const obj = tryParseJsonObject(trimmed)
-  if (!obj) return undefined
-
-  // Native `agy --output-format stream-json` uses `"event"` envelopes:
-  //   {"event":"init","conversation_id":"...","init":{...}}
-  //   {"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"..."}}
-  //   {"event":"result","result":{"status":"SUCCESS","response":"...","usage":{...}}}
-  const kind =
-    typeof obj.event === 'string'
-      ? obj.event.toLowerCase()
-      : typeof obj.type === 'string'
-        ? obj.type.toLowerCase()
-        : ''
-
-  if (kind === 'init' || kind === 'session_start') {
-    const inner = obj.init && typeof obj.init === 'object' ? (obj.init as Record<string, unknown>) : obj
+/**
+ * Parses stdout from `agy --output-format json`, gracefully handling plain text
+ * fallbacks, embedded `<think>` blocks, token usage, and structured JSON payloads.
+ */
+export function parseAgyJsonOutput(stdout: string, fallbackModel: string): ParsedAgyJson {
+  const payload = tryParseJsonObject(stdout)
+  if (!payload) {
+    const { text, reasoning } = splitThinkingBlock(stdout.trim())
     return {
-      type: 'init',
-      sessionId:
-        typeof obj.conversation_id === 'string'
-          ? obj.conversation_id
-          : typeof obj.session_id === 'string'
-            ? obj.session_id
-            : typeof inner.conversation_id === 'string'
-              ? inner.conversation_id
-              : undefined,
-      model:
-        typeof inner.model === 'string'
-          ? inner.model
-          : typeof obj.model === 'string'
-            ? obj.model
-            : undefined,
+      text,
+      model: fallbackModel,
+      ...(reasoning ? { reasoning } : {}),
+      raw: { rawText: stdout },
     }
   }
 
-  if (kind === 'error') {
-    const message =
-      typeof obj.message === 'string'
-        ? obj.message
-        : typeof obj.error === 'string'
-          ? obj.error
-          : JSON.stringify(obj)
+  const status = typeof payload.status === 'string' ? payload.status : undefined
+  const errorObj = parsePlainObject(payload.error)
+  const error =
+    typeof payload.error === 'string'
+      ? payload.error
+      : errorObj && typeof errorObj.message === 'string'
+        ? errorObj.message
+        : undefined
+
+  const rawText =
+    extractFirstText(payload, ['response', 'result', 'text', 'content']) ??
+    (payload.structured_output !== undefined ? JSON.stringify(payload.structured_output) : '')
+
+  const { text, reasoning: thinkReasoning } = splitThinkingBlock(rawText)
+  const explicitReasoning =
+    typeof payload.reasoning === 'string' && payload.reasoning.trim()
+      ? payload.reasoning.trim()
+      : typeof payload.thinking === 'string' && payload.thinking.trim()
+        ? payload.thinking.trim()
+        : undefined
+
+  const model =
+    typeof payload.model === 'string' && payload.model.trim()
+      ? payload.model.trim()
+      : fallbackModel
+
+  const structuredOutput =
+    payload.structured_output !== undefined
+      ? payload.structured_output
+      : tryParseStructuredFromText(text)
+
+  return {
+    text,
+    model,
+    conversationId: extractSessionId(payload),
+    reasoning: explicitReasoning ?? thinkReasoning,
+    structuredOutput,
+    usage: extractUsage(payload.usage ?? payload.stats),
+    status,
+    error,
+    raw: payload,
+  }
+}
+
+function parseInitEvent(payload: Record<string, unknown>): AgyStreamEvent {
+  const inner = parsePlainObject(payload.init) ?? payload
+  return {
+    type: 'init',
+    sessionId: extractSessionId(payload, inner),
+    model:
+      typeof inner.model === 'string'
+        ? inner.model
+        : typeof payload.model === 'string'
+          ? payload.model
+          : undefined,
+  }
+}
+
+function parseErrorEvent(payload: Record<string, unknown>): AgyStreamEvent {
+  const message =
+    typeof payload.message === 'string'
+      ? payload.message
+      : typeof payload.error === 'string'
+        ? payload.error
+        : JSON.stringify(payload)
+  return {
+    type: 'error',
+    message,
+    code: typeof payload.code === 'string' ? payload.code : undefined,
+  }
+}
+
+function parseStepUpdateEvent(payload: Record<string, unknown>): AgyStreamEvent | undefined {
+  const update = parsePlainObject(payload.step_update) ?? payload
+  const stepType = typeof update.step_type === 'string' ? update.step_type.toLowerCase() : ''
+  if (IGNORED_STEP_TYPES.has(stepType)) return undefined
+
+  if (stepType === 'thinking' || stepType === 'reasoning') {
+    const text = extractFirstText(update, ['text_delta', 'content', 'text'])
+    return text ? { type: 'reasoning', text } : undefined
+  }
+
+  const text = extractFirstText(update, ['text_delta', 'content', 'text', 'response'])
+  return text ? { type: 'delta', text, isCumulative: false } : undefined
+}
+
+function parseMessageDeltaEvent(payload: Record<string, unknown>): AgyStreamEvent | undefined {
+  const role = typeof payload.role === 'string' ? payload.role.toLowerCase() : 'assistant'
+  if (role !== 'assistant' && role !== 'model' && role !== '') return undefined
+
+  const text =
+    extractFirstText(payload, ['text_delta', 'content', 'text', 'response']) ??
+    (typeof payload.delta === 'string' ? payload.delta : undefined)
+  if (!text) return undefined
+
+  return { type: 'delta', text, isCumulative: payload.delta === false }
+}
+
+function parseResultEvent(payload: Record<string, unknown>): AgyStreamEvent {
+  const inner = parsePlainObject(payload.result) ?? payload
+  const status = typeof inner.status === 'string' ? inner.status.toUpperCase() : ''
+  const errorMessage =
+    typeof inner.error === 'string' && inner.error.trim() ? inner.error.trim() : undefined
+
+  if (status === 'ERROR' || errorMessage) {
     return {
       type: 'error',
-      message,
-      code: typeof obj.code === 'string' ? obj.code : undefined,
+      message: errorMessage ?? 'agy-cli returned ERROR result',
     }
   }
+
+  return {
+    type: 'result',
+    text: extractFirstText(inner, ['response', 'result', 'text', 'content']),
+    model: typeof inner.model === 'string' ? inner.model : undefined,
+    conversationId: extractSessionId(inner),
+    usage: extractUsage(inner.usage ?? inner.stats),
+    structuredOutput: inner.structured_output,
+    raw: inner,
+  }
+}
+
+/**
+ * Parses a single NDJSON line from `agy --output-format stream-json` into a normalized
+ * `AgyStreamEvent`. Supports both native `"event"` envelopes and legacy `"type"` envelopes.
+ */
+export function parseAgyStreamLine(line: string): AgyStreamEvent | undefined {
+  const payload = tryParseJsonObject(line)
+  if (!payload) return undefined
+
+  const kind =
+    typeof payload.event === 'string'
+      ? payload.event.toLowerCase()
+      : typeof payload.type === 'string'
+        ? payload.type.toLowerCase()
+        : ''
+
+  if (kind === 'init' || kind === 'session_start') return parseInitEvent(payload)
+  if (kind === 'error') return parseErrorEvent(payload)
 
   if (kind === 'thinking' || kind === 'reasoning') {
-    const text = extractTextFromField(obj.content ?? obj.text ?? obj.delta) ?? ''
-    if (!text) return undefined
-    return { type: 'reasoning', text }
+    const text = extractFirstText(payload, ['content', 'text', 'delta'])
+    return text ? { type: 'reasoning', text } : undefined
   }
 
-  if (kind === 'step_update') {
-    const update =
-      obj.step_update && typeof obj.step_update === 'object'
-        ? (obj.step_update as Record<string, unknown>)
-        : obj
-    const stepType = typeof update.step_type === 'string' ? update.step_type.toLowerCase() : ''
-    if (stepType === 'user_input' || stepType === 'tool_call' || stepType === 'tool_result') {
-      return undefined
-    }
-    if (stepType === 'thinking' || stepType === 'reasoning') {
-      const text =
-        extractTextFromField(update.text_delta) ??
-        extractTextFromField(update.content) ??
-        extractTextFromField(update.text)
-      return text ? { type: 'reasoning', text } : undefined
-    }
-    const text =
-      extractTextFromField(update.text_delta) ??
-      extractTextFromField(update.content) ??
-      extractTextFromField(update.text) ??
-      extractTextFromField(update.response)
-    if (!text) return undefined
-    return { type: 'delta', text, isCumulative: false }
-  }
+  if (kind === 'step_update') return parseStepUpdateEvent(payload)
 
   if (kind === 'message' || kind === 'assistant' || kind === 'delta' || kind === 'content_block_delta') {
-    const role = typeof obj.role === 'string' ? obj.role.toLowerCase() : 'assistant'
-    if (role !== 'assistant' && role !== 'model' && role !== '') return undefined
-    const text =
-      extractTextFromField(obj.text_delta) ??
-      extractTextFromField(obj.content) ??
-      extractTextFromField(obj.text) ??
-      extractTextFromField(obj.response) ??
-      (typeof obj.delta === 'string' ? obj.delta : undefined)
-    if (!text) return undefined
-    const isCumulative = obj.delta === false
-    return { type: 'delta', text, isCumulative }
+    return parseMessageDeltaEvent(payload)
   }
 
   if (kind === 'result' || kind === 'done' || kind === 'complete') {
-    const inner =
-      obj.result && typeof obj.result === 'object' ? (obj.result as Record<string, unknown>) : obj
-    const status = typeof inner.status === 'string' ? inner.status.toUpperCase() : ''
-    const errMsg = typeof inner.error === 'string' && inner.error.trim() ? inner.error.trim() : undefined
-    if (status === 'ERROR' || errMsg) {
-      return {
-        type: 'error',
-        message: errMsg ?? 'agy-cli returned ERROR result',
-      }
-    }
-    const text =
-      extractTextFromField(inner.response) ??
-      extractTextFromField(inner.result) ??
-      extractTextFromField(inner.text) ??
-      extractTextFromField(inner.content)
-    return {
-      type: 'result',
-      text,
-      model: typeof inner.model === 'string' ? inner.model : undefined,
-      conversationId:
-        typeof inner.conversation_id === 'string'
-          ? inner.conversation_id
-          : typeof inner.session_id === 'string'
-            ? inner.session_id
-            : undefined,
-      usage: extractUsage(inner.usage ?? inner.stats),
-      structuredOutput: inner.structured_output,
-      raw: inner,
-    }
+    return parseResultEvent(payload)
   }
 
   return undefined
 }
 
 /**
- * Parses output from `agy models`:
- *   Fetching available models...
- *   gemini-4-neon-high\tGemini 4 Neon (High)
+ * Parses model listings from `agy models` stdout (tab-separated or space-aligned rows).
  */
 export function parseAgyModelsOutput(stdout: string): AgyModelInfo[] {
   const models: AgyModelInfo[] = []
-  const seen = new Set<string>()
+  const seenIds = new Set<string>()
+
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim()
-    if (!line) continue
-    if (/^(fetching|loading|available|model\s+id|---|===)/i.test(line)) continue
-    let id = ''
+    if (!line || MODELS_HEADER_PATTERN.test(line)) continue
+
+    let modelId = ''
     let label = ''
     if (line.includes('\t')) {
       const [first, ...rest] = line.split('\t')
-      id = first.trim()
-      label = rest.join(' ').trim() || id
+      modelId = first.trim()
+      label = rest.join(' ').trim() || modelId
     } else {
-      const match = line.match(/^([a-zA-Z0-9._:/-]+)(?:\s{2,}(.+))?$/)
+      const match = line.match(MODEL_LINE_PATTERN)
       if (!match) continue
-      id = match[1].trim()
-      label = (match[2] ?? id).trim()
+      modelId = match[1].trim()
+      label = (match[2] ?? modelId).trim()
     }
-    if (!id || id.endsWith('...') || seen.has(id)) continue
-    seen.add(id)
-    models.push({ id, label })
+
+    if (!modelId || modelId.endsWith('...') || seenIds.has(modelId)) continue
+    seenIds.add(modelId)
+    models.push({ id: modelId, label })
   }
+
   return models
 }
 
+/**
+ * Classifies `agy-cli` process failures into normalized `AgyErrorKind` categories
+ * with concise, user-actionable diagnostic messages.
+ */
 export function classifyAgyError(params: {
   stderr: string
   stdout: string
@@ -399,43 +433,46 @@ export function classifyAgyError(params: {
   if (params.spawnErrorCode === 'ENOENT') {
     return {
       kind: 'config',
-      message: 'agy-cli binary was not found. Please install Antigravity CLI (`agy`) or configure `agy.binaryPath`.',
+      message:
+        'agy-cli binary was not found. Please install Antigravity CLI (`agy`) or configure `agy.binaryPath`.',
     }
   }
+
   const combined = `${params.stderr}\n${params.stdout}`.trim()
-  if (/auth(?:entication)?\s*required|not\s+authenticated|unauthenticated|please\s+log\s*in|401|403/i.test(combined)) {
+  if (AUTH_ERROR_PATTERN.test(combined)) {
     return {
       kind: 'auth',
-      message: `agy-cli is not authenticated. Run \`agy\` interactively once to sign in. Details: ${combined.slice(0, 240)}`,
+      message: `agy-cli is not authenticated. Run \`agy\` interactively once to sign in. Details: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
-  if (/quota|exhausted|insufficient|credit|balance/i.test(combined)) {
+  if (QUOTA_ERROR_PATTERN.test(combined)) {
     return {
       kind: 'quota',
-      message: `agy-cli quota exhausted: ${combined.slice(0, 240)}`,
+      message: `agy-cli quota exhausted: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
-  if (/rate[\s_-]?limit|too\s+many\s+requests|429/i.test(combined)) {
+  if (RATE_LIMIT_ERROR_PATTERN.test(combined)) {
     return {
       kind: 'rate-limit',
-      message: `agy-cli rate limited: ${combined.slice(0, 240)}`,
+      message: `agy-cli rate limited: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
-  if (/unknown\s+model|invalid\s+model|model\s+not\s+found|invalid\s+flag|flag\s+provided/i.test(combined)) {
+  if (REQUEST_ERROR_PATTERN.test(combined)) {
     return {
       kind: 'request',
-      message: `agy-cli rejected the request: ${combined.slice(0, 240)}`,
+      message: `agy-cli rejected the request: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
-  if (/econnrefused|enotfound|network|connection\s+reset|tls|socket/i.test(combined)) {
+  if (NETWORK_ERROR_PATTERN.test(combined)) {
     return {
       kind: 'network',
-      message: `agy-cli network error: ${combined.slice(0, 240)}`,
+      message: `agy-cli network error: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
+
   const detail = params.stderr.trim() || params.stdout.trim() || `exit code ${params.exitCode ?? 'unknown'}`
   return {
     kind: 'server',
-    message: `agy-cli failed (${params.exitCode ?? 'signal'}): ${detail.slice(0, 300)}`,
+    message: `agy-cli failed (${params.exitCode ?? 'signal'}): ${detail.slice(0, SERVER_ERROR_DETAIL_LIMIT)}`,
   }
 }

@@ -1,6 +1,17 @@
-import type { LoreScanOutput } from '../lorebook/types.js'
+import type { EffectiveAffectView } from '../bot/affect.js'
+import {
+  extractWorkingMessageIdentity,
+  formatSpeakerWithIdentity,
+} from '../bot/identity.js'
+import type { LoreMatchResult, LoreScanOutput } from '../lorebook/types.js'
 import type { StagedMediaFile } from '../media/staging.js'
-import type { MemoryRecallResult, WorkingMessage } from '../memory/types.js'
+import type {
+  MemberProfile,
+  MemoryRecallResult,
+  RecalledMemoryItem,
+  UserIdentity,
+  WorkingMessage,
+} from '../memory/types.js'
 import {
   compileExampleDialogues,
   compilePersonaBlock,
@@ -10,34 +21,89 @@ import {
 } from '../persona/compiler.js'
 import type { LanguageStyleConfig, PersonaConfig } from '../persona/types.js'
 
+const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
+const MS_PER_MINUTE = 60_000
+const MINUTES_PER_HOUR = 60
+const HOURS_PER_DAY = 24
+const DAYS_PER_MONTH = 30
+const RECENT_MINUTES_THRESHOLD = 2
+const MAX_RECENT_PROFILE_FACTS = 3
+const MAX_RECENT_GLOBAL_PROFILE_FACTS = 2
+const SECTION_DIVIDER = '\n\n---\n\n'
+const DEFAULT_MACRO_USER_NAME = '群友'
+const DEFAULT_DIRECT_GROUP_NAME = '私聊'
+const DEFAULT_GROUP_NAME = 'QQ群聊'
+
+/** Feature flags controlling which native tools and interactive action hints are exposed to the LLM. */
 export interface PromptCapabilities {
-  webSearch?: boolean
+  /** Allow calling native `search_web` / `read_url_content` for real-time lookup */
+  allowWebSearch?: boolean
   allowReactions?: boolean
   reactionCatalogHint?: string
   allowStickers?: boolean
   stickerCatalog?: string
   allowPoke?: boolean
+  /** Allow autonomous targeted [[reply:mX]], [[at:...]], [[next]], [[silent]], [[leave]] controls */
+  allowAutonomousControls?: boolean
+  /** Allow model to emit invisible `[[affect:mood=±N,interest=±N,vibe=...]]` self-feedback */
+  allowAffectFeedback?: boolean
+  /** Allow model to explicitly promote an essential fact to global memory via `[[remember_global:...]]` */
+  allowGlobalMemoryPromotion?: boolean
   /** Whether current bot platform supports native QQ `<face>` tags (`bot.features.includes('message.face')`) */
   supportsNativeFace?: boolean
 }
 
+/** Compact-indexed reference to a working message in presence scan prompts. */
+export interface PromptMessageRef {
+  /** Compact ref shown to the LLM (e.g. `m1`, `m2`) */
+  ref: string
+  message: WorkingMessage
+  /** True when the message arrived after the previous scan watermark */
+  isNew?: boolean
+}
+
+/** Group presence state supplied when assembling a lurking or active scan prompt. */
+export interface PromptPresenceContext {
+  mode: 'lurking_scan' | 'active_scan'
+  /** For `lurking_scan`: inspecting recent messages vs deciding whether to revive a cold group */
+  lurkKind?: 'recent_messages' | 'cold_group'
+  /** Minutes elapsed since the last message in this group */
+  silenceMinutes: number
+  /** Hours elapsed since the bot was last active in this group */
+  hoursSinceActive?: number
+  /** Optional explicit trigger hint (e.g. someone @-mentioned or replied to the bot) */
+  explicitTriggerNote?: string
+  /** Compact-indexed messages (short recent slice for lurking; full working history for active) */
+  indexedMessages: PromptMessageRef[]
+  /** Recent group participants for accurate `[[at:...]]` and `[[poke:...]]` targeting */
+  participants?: Array<{ userId: string; userName: string; userNick?: string; groupNick?: string }>
+}
+
+/** Full input context required to assemble a layered chat prompt. */
 export interface PromptAssemblyInput {
   persona: PersonaConfig
   style: LanguageStyleConfig
   lore?: LoreScanOutput
   memory?: MemoryRecallResult
   workingMessages: WorkingMessage[]
-  triggerMessage: {
+  triggerMessage?: {
     userId: string
     userName: string
+    userNick?: string
+    groupNick?: string
     content: string
     timestamp?: number
     replyToUser?: string
+    replyToIdentity?: UserIdentity
     quoteText?: string
   }
+  /** Human-like lurking/active group scan context (when omitted, uses direct single-message trigger mode) */
+  presence?: PromptPresenceContext
+  /** Dynamic per-group + global mood, speaking interest, atmosphere, and memory reminiscences */
+  affect?: EffectiveAffectView
   /** Locally staged images / stickers / audio / video for native agy-cli `view_file` inspection */
   stagedMedia?: StagedMediaFile[]
-  /** Unpacked merged forward chat transcript, if the trigger message included one */
+  /** Unpacked merged forward chat transcript, if any recent/trigger message included one */
   forwardTranscript?: string
   /** Enabled native tools & QQ interactive action hints */
   capabilities?: PromptCapabilities
@@ -46,6 +112,7 @@ export interface PromptAssemblyInput {
   nowMs?: number
 }
 
+/** Output of `assembleChatPrompt`, containing the rendered prompt string and layer counters. */
 export interface AssembledPrompt {
   prompt: string
   meta: {
@@ -58,69 +125,463 @@ export interface AssembledPrompt {
   }
 }
 
-function formatLoreEntries(entries: Array<{ entry: { comment: string; content: string } }>, macros: MacroContext): string {
+function formatCurrentTimeWithWeekday(nowMs: number): string {
+  const date = new Date(nowMs)
+  const base = date.toLocaleString('zh-CN', { hour12: false })
+  return `${base} (${WEEKDAY_ZH[date.getDay()]})`
+}
+
+function formatDurationZh(minutes: number): string {
+  const rounded = Math.max(0, Math.round(minutes))
+  if (rounded < 1) return '不到 1 分钟'
+  if (rounded < MINUTES_PER_HOUR) return `${rounded} 分钟`
+  const hours = Math.floor(rounded / MINUTES_PER_HOUR)
+  const remainingMinutes = rounded % MINUTES_PER_HOUR
+  return remainingMinutes > 0 ? `${hours} 小时 ${remainingMinutes} 分钟` : `${hours} 小时`
+}
+
+function formatRelativeAge(deltaMs: number): string {
+  const minutes = Math.max(0, Math.floor(deltaMs / MS_PER_MINUTE))
+  if (minutes < MINUTES_PER_HOUR) {
+    return minutes <= RECENT_MINUTES_THRESHOLD ? '刚才' : `${minutes}分钟前`
+  }
+  const hours = Math.floor(minutes / MINUTES_PER_HOUR)
+  if (hours < HOURS_PER_DAY) return `${hours}小时前`
+  const days = Math.floor(hours / HOURS_PER_DAY)
+  if (days < DAYS_PER_MONTH) return `${days}天前`
+  return `${Math.floor(days / DAYS_PER_MONTH)}个月前`
+}
+
+function formatMessageTime(timestamp: number): string {
+  return new Date(timestamp).toLocaleTimeString('zh-CN', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  })
+}
+
+function formatLoreEntries(
+  entries: Array<{ entry: { comment: string; content: string } }>,
+  macros: MacroContext,
+): string {
   if (entries.length === 0) return ''
   return entries
-    .map((m) => `### ${m.entry.comment}\n${expandMacros(m.entry.content, macros)}`)
+    .map((activated) => `### ${activated.entry.comment}\n${expandMacros(activated.entry.content, macros)}`)
     .join('\n\n')
 }
 
+function formatProfileIdentityHeader(profile: MemberProfile, extraLabel?: string): string {
+  const nickMeta: string[] = []
+  if (profile.userNick) nickMeta.push(`用户昵称:${profile.userNick}`)
+  if (profile.groupNick) nickMeta.push(`群昵称:${profile.groupNick}`)
+  if (!profile.userNick && !profile.groupNick && profile.displayName && profile.displayName !== profile.userId) {
+    nickMeta.push(`昵称:${profile.displayName}`)
+  }
+  if (profile.aliases.length > 0) nickMeta.push(`曾用名:${profile.aliases.join('、')}`)
+  const familiarityPart = `${extraLabel ? `${extraLabel}·` : ''}熟悉度:${Math.round(profile.familiarity)}/100`
+  const metaText = [...nickMeta, familiarityPart].join(' | ')
+  return `[QQ:${profile.userId}] (${metaText})`
+}
+
+function formatMemoryParticipantTag(participants: string[]): string {
+  if (participants.length === 0) return ''
+  return `[QQ:${participants.join(',')}] `
+}
+
+function formatProfileLines(
+  profiles: MemberProfile[],
+  options: {
+    extraLabel?: string
+    traitLabel: string
+    factLabel: string
+    maxFacts: number
+  },
+): string[] {
+  return profiles.map((profile) => {
+    const parts: string[] = [formatProfileIdentityHeader(profile, options.extraLabel)]
+    if (profile.traits.length > 0) parts.push(`${options.traitLabel}:${profile.traits.join('、')}`)
+    if (profile.interests.length > 0) parts.push(`兴趣:${profile.interests.join('、')}`)
+    if (profile.notableFacts.length > 0) {
+      parts.push(`${options.factLabel}:${profile.notableFacts.slice(-options.maxFacts).join('；')}`)
+    }
+    return `- ${parts.join(' | ')}`
+  })
+}
+
+function formatMemoryItemLines(
+  items: RecalledMemoryItem[],
+  nowMs: number,
+  options: { suffix?: string; useGist?: boolean } = {},
+): string[] {
+  return items.map((memoryItem) => {
+    const ageLabel = formatRelativeAge(nowMs - memoryItem.memory.createdAt)
+    const qqTag = formatMemoryParticipantTag(memoryItem.memory.participants)
+    const tag = options.suffix ? `${ageLabel}·${options.suffix}` : ageLabel
+    const text = options.useGist ? memoryItem.memory.gist : memoryItem.memory.summary
+    return `- [${tag}] ${qqTag}${text}`
+  })
+}
+
 function formatMemorySection(memory: MemoryRecallResult, nowMs: number): string {
-  const blocks: string[] = []
+  const localBlocks: string[] = []
 
   if (memory.profiles.length > 0) {
-    const lines = memory.profiles.map((p) => {
-      const parts: string[] = [`${p.displayName}(熟悉度:${Math.round(p.familiarity)}/100)`]
-      if (p.traits.length > 0) parts.push(`性格印象:${p.traits.join('、')}`)
-      if (p.interests.length > 0) parts.push(`兴趣:${p.interests.join('、')}`)
-      if (p.notableFacts.length > 0) parts.push(`已知信息:${p.notableFacts.slice(-3).join('；')}`)
-      return `- ${parts.join(' | ')}`
+    const lines = formatProfileLines(memory.profiles, {
+      traitLabel: '性格印象',
+      factLabel: '已知信息',
+      maxFacts: MAX_RECENT_PROFILE_FACTS,
     })
-    blocks.push(`## 群友印象\n${lines.join('\n')}`)
+    localBlocks.push(`## 群友印象（以 QQ号 为唯一标识，改名后仍按 QQ号 识别）\n${lines.join('\n')}`)
   }
 
   if (memory.groupCulture.length > 0) {
-    blocks.push(`## 群内氛围与梗\n${memory.groupCulture.map((c) => `- ${c}`).join('\n')}`)
+    localBlocks.push(`## 群内氛围与梗\n${memory.groupCulture.map((note) => `- ${note}`).join('\n')}`)
   }
 
   if (memory.vivid.length > 0) {
-    const lines = memory.vivid.map((item) => {
-      const ageLabel = formatRelativeAge(nowMs - item.memory.createdAt)
-      return `- [${ageLabel}] ${item.memory.summary}`
-    })
-    blocks.push(`## 清晰记忆（可以直接自然提及）\n${lines.join('\n')}`)
+    const lines = formatMemoryItemLines(memory.vivid, nowMs)
+    localBlocks.push(`## 清晰记忆（可以直接自然提及）\n${lines.join('\n')}`)
   }
 
   if (memory.hazy.length > 0) {
-    const lines = memory.hazy.map((item) => {
-      const ageLabel = formatRelativeAge(nowMs - item.memory.createdAt)
-      return `- [${ageLabel}·记忆较淡] ${item.memory.gist}`
+    const lines = formatMemoryItemLines(memory.hazy, nowMs, {
+      suffix: '记忆较淡',
+      useGist: true,
     })
-    blocks.push(
+    localBlocks.push(
       `## 模糊印象（时间久了记不太清细节，如果提及请用“好像/隐约记得”等自然口吻，不要强行编造细节）\n${lines.join('\n')}`,
     )
   }
 
   if (memory.reactivated.length > 0) {
-    const lines = memory.reactivated.map((item) => {
-      const ageLabel = formatRelativeAge(nowMs - item.memory.createdAt)
-      return `- [${ageLabel}·被刚才的话题勾起] ${item.memory.summary}`
+    const lines = formatMemoryItemLines(memory.reactivated, nowMs, {
+      suffix: '被刚才的话题勾起',
     })
-    blocks.push(`## 刚刚被勾起的旧记忆（类似“经你一说我想起来了”）\n${lines.join('\n')}`)
+    localBlocks.push(`## 刚刚被勾起的旧记忆（类似“经你一说我想起来了”）\n${lines.join('\n')}`)
   }
 
-  if (blocks.length === 0) return ''
-  return `# 动态群聊记忆（请自然融进对话，切忌生硬背诵记忆条目）\n\n${blocks.join('\n\n')}`
+  const globalBlocks: string[] = []
+  if (memory.globalProfiles && memory.globalProfiles.length > 0) {
+    const lines = formatProfileLines(memory.globalProfiles, {
+      extraLabel: '跨群熟人',
+      traitLabel: '印象',
+      factLabel: '核心信息',
+      maxFacts: MAX_RECENT_GLOBAL_PROFILE_FACTS,
+    })
+    globalBlocks.push(`### 跨群深刻印象（全局熟人档案，以 QQ号 标识）\n${lines.join('\n')}`)
+  }
+
+  if (memory.globalVivid && memory.globalVivid.length > 0) {
+    const lines = formatMemoryItemLines(memory.globalVivid, nowMs, {
+      suffix: '全局核心记忆',
+    })
+    globalBlocks.push(`### 全局清晰记忆\n${lines.join('\n')}`)
+  }
+
+  if (memory.globalHazy && memory.globalHazy.length > 0) {
+    const lines = formatMemoryItemLines(memory.globalHazy, nowMs, {
+      suffix: '全局模糊印象',
+      useGist: true,
+    })
+    globalBlocks.push(`### 全局模糊印象\n${lines.join('\n')}`)
+  }
+
+  const outputSections: string[] = []
+  if (localBlocks.length > 0) {
+    outputSections.push(
+      `# 动态群聊记忆（本群工作区，请自然融进对话，切忌生硬背诵，也绝不要串用其他群的聊天内容）\n\n${localBlocks.join('\n\n')}`,
+    )
+  }
+  if (globalBlocks.length > 0) {
+    outputSections.push(
+      `# 全局跨群记忆（仅包含你曾认定极有必要或长期非常强烈的印象）\n\n${globalBlocks.join('\n\n')}`,
+    )
+  }
+
+  return outputSections.join('\n\n')
 }
 
-function formatRelativeAge(deltaMs: number): string {
-  const minutes = Math.max(0, Math.floor(deltaMs / 60_000))
-  if (minutes < 60) return minutes <= 2 ? '刚才' : `${minutes}分钟前`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}小时前`
-  const days = Math.floor(hours / 24)
-  if (days < 30) return `${days}天前`
-  return `${Math.floor(days / 30)}个月前`
+function formatAffectSection(affect: EffectiveAffectView, nowMs: number): string {
+  const lines: string[] = [
+    '# 当前心境与发言兴致（动态调节语气、篇幅与水群欲望；绝不要直接向群友报出数值分数）',
+    `- 综合状态：心情「${affect.moodLabel}」(${affect.effectiveMood}/100) | 发言兴致「${affect.interestLabel}」(${affect.effectiveInterest}/100)`,
+    `- 构成细节：本群心情 ${affect.groupMood} / 本群兴趣 ${affect.groupInterest}（感知群氛围：${affect.atmosphere}）；全局心情 ${affect.globalMood}（${affect.globalVibe}） / 全局兴致 ${affect.globalInterest}`,
+    `- 动态风格倾向：${affect.styleGuidance}`,
+  ]
+
+  if (affect.recentReflections.length > 0) {
+    lines.push('- 近期内心波动与记忆回想（可自然潜移默化地影响语气，不必刻意复述）：')
+    for (const reflection of affect.recentReflections) {
+      const age = formatRelativeAge(nowMs - reflection.timestamp)
+      const sourceTag =
+        reflection.source === 'memory_review'
+          ? '回忆触发'
+          : reflection.source === 'event'
+            ? '互动触发'
+            : '对话感知'
+      lines.push(`  - [${age}·${sourceTag}] ${reflection.thought}`)
+    }
+  }
+
+  return lines.join('\n')
+}
+
+function formatReplySpeaker(replyToIdentity?: UserIdentity, replyToUser?: string): string {
+  if (replyToIdentity) {
+    return formatSpeakerWithIdentity(replyToIdentity, replyToUser)
+  }
+  return replyToUser ?? ''
+}
+
+function formatWorkingMessageSpeaker(message: WorkingMessage, personaName: string): string {
+  return message.isBot
+    ? `${personaName}(你)`
+    : formatSpeakerWithIdentity(extractWorkingMessageIdentity(message), message.userName)
+}
+
+function formatIndexedHistoryLine(item: PromptMessageRef, personaName: string): string {
+  const message = item.message
+  const time = formatMessageTime(message.timestamp)
+  const newTag = item.isNew ? ' [新]' : ''
+  const speaker = formatWorkingMessageSpeaker(message, personaName)
+  const replySpeaker = formatReplySpeaker(message.replyToIdentity, message.replyToUser)
+  const replyTag = replySpeaker ? ` [回复 ${replySpeaker}]` : ''
+  return `[${item.ref} | ${time}]${newTag} ${speaker}${replyTag}：${message.content}`
+}
+
+function formatStandardHistoryLine(message: WorkingMessage, personaName: string): string {
+  const time = formatMessageTime(message.timestamp)
+  const speaker = formatWorkingMessageSpeaker(message, personaName)
+  const replySpeaker = formatReplySpeaker(message.replyToIdentity, message.replyToUser)
+  const replyTag = replySpeaker ? ` [回复 ${replySpeaker}]` : ''
+  return `[${time}] ${speaker}${replyTag}：${message.content}`
+}
+
+function injectAtDepthLore(
+  historyLines: string[],
+  atDepthEntries: LoreMatchResult[] | undefined,
+  macros: MacroContext,
+): void {
+  if (!atDepthEntries || atDepthEntries.length === 0) return
+  // Sort by descending depth (furthest from the end first) so earlier splices into
+  // lower indices do not shift the relative distance-from-end of shallower entries.
+  const sortedByDepth = [...atDepthEntries].sort((a, b) => b.entry.depth - a.entry.depth)
+  for (const activated of sortedByDepth) {
+    const insertIndex = Math.max(0, historyLines.length - activated.entry.depth)
+    const note = `[设定提醒·${activated.entry.comment}] ${expandMacros(activated.entry.content, macros)}`
+    historyLines.splice(insertIndex, 0, note)
+  }
+}
+
+function formatConversationSection(
+  input: PromptAssemblyInput,
+  macros: MacroContext,
+  currentTime: string,
+): { section?: string; workingMessageCount: number } {
+  const presence = input.presence
+  const atDepthEntries = input.lore?.byPosition.at_depth
+
+  if (presence) {
+    const historyLines = presence.indexedMessages.map((item) =>
+      formatIndexedHistoryLine(item, input.persona.name),
+    )
+    const workingMessageCount = presence.indexedMessages.length
+
+    if (presence.mode === 'active_scan') {
+      injectAtDepthLore(historyLines, atDepthEntries, macros)
+    }
+
+    if (presence.mode === 'lurking_scan') {
+      const section =
+        historyLines.length > 0
+          ? `# 刚瞥到的最近几条群聊消息（${macros.groupName}，当前时间：${currentTime}）\n${historyLines.join('\n')}`
+          : `# 群聊近况（${macros.groupName}，当前时间：${currentTime}）\n群里已经安静了大约 ${formatDurationZh(presence.silenceMinutes)}，暂时没有新消息。`
+      return { section, workingMessageCount }
+    }
+
+    const participantLine =
+      presence.participants && presence.participants.length > 0
+        ? `当前活跃群友：${presence.participants
+            .map((participant) =>
+              formatSpeakerWithIdentity(extractWorkingMessageIdentity(participant), participant.userName),
+            )
+            .join('、')}\n`
+        : ''
+
+    return {
+      section: `# 完整群聊上下文（${macros.groupName}，当前时间：${currentTime}，标有 [新] 的是上次扫描后的新消息）\n${participantLine}${historyLines.join('\n') || '（暂无历史消息）'}`,
+      workingMessageCount,
+    }
+  }
+
+  const historyLines = input.workingMessages.map((message) =>
+    formatStandardHistoryLine(message, input.persona.name),
+  )
+  injectAtDepthLore(historyLines, atDepthEntries, macros)
+
+  const contextHeader = input.isDirect
+    ? `# 最近私聊记录（当前时间：${currentTime}）`
+    : `# 最近群聊记录（${macros.groupName}，当前时间：${currentTime}）`
+
+  return {
+    section: historyLines.length > 0 ? `${contextHeader}\n${historyLines.join('\n')}` : undefined,
+    workingMessageCount: input.workingMessages.length,
+  }
+}
+
+function formatCapabilitiesSection(capabilities: PromptCapabilities): string {
+  const capLines: string[] = []
+
+  if (capabilities.allowAutonomousControls) {
+    capLines.push(
+      '- **精准引用回复**：如果想专门回复上面某条带编号的消息，在该条发言开头写 `[[reply:m编号]]`（如 `[[reply:m5]]`）；不需要引用时直接说话即可，切忌每条都强行引用。',
+      '- **自主 @ 群友**：想点名或同时面向多位群友时，在正文中写 `[[at:昵称或uid]]`（如 `[[at:阿哲]]`）；不需要 @ 时直接说话即可。',
+      '- **多条气泡 / 分别回应多人**：如果想分几条消息说（例如先回复 A 再 @B，或先吐槽一句再补一句），用 `[[next]]` 分隔不同气泡（最多 4 条），每个气泡可独立带 `[[reply:m编号]]` / `[[at:...]]` / `[[sticker:...]]`。',
+    )
+  }
+
+  if (capabilities.allowWebSearch) {
+    capLines.push(
+      '- **联网搜索**：当群友询问实时新闻、天气、价格、最新资讯或你不确定但需要核实的事实时，可直接调用 `search_web` 联网查询并自然地用角色口吻回答，不要向群友暴露工具调用细节。',
+    )
+  }
+
+  if (capabilities.allowReactions) {
+    const targetHint = capabilities.allowAutonomousControls
+      ? '可写 `[[react:m编号:表情名或ID]]`（如 `[[react:m5:狗头]]`）精准贴给某条消息，也可直接写 `[[react:点赞]]` 贴给最新消息'
+      : '可在回复末尾附加 `[[react:表情名或ID]]`（如 `[[react:狗头]]` 或 `[[react:76]]`）'
+    const catalogSuffix = capabilities.reactionCatalogHint ? `\n  ${capabilities.reactionCatalogHint}` : ''
+    capLines.push(
+      `- **给消息贴表情**：若你觉得某条消息很适合顺手贴个表情（例如点赞、笑哭、狗头、爱心），${targetHint}。如果只贴表情不说话最自然，也可以只输出 \`[[react:...]]\`。不要每条都贴。${catalogSuffix}`,
+    )
+  }
+
+  if (capabilities.allowStickers && capabilities.stickerCatalog) {
+    capLines.push(
+      `- **表情包回复**：如果你觉得发一张表情包能让聊天更生动，可在回复末尾附带 \`[[sticker:表情包ID或标签]]\`（最多 1 个，切忌滥用）。可用表情包库：\n${capabilities.stickerCatalog}`,
+    )
+  }
+
+  if (capabilities.supportsNativeFace) {
+    capLines.push(
+      '- **行内 QQ 小黄脸**：需要时可在正文中穿插 `[[face:狗头]]`、`[[face:笑哭]]` 等标签，会自动渲染为原生 QQ 表情（切勿直接手写 `[狗头]` 纯文本）。',
+    )
+  } else {
+    capLines.push(
+      '- **行内表情**：当前聊天通道不支持 QQ 专用小黄脸标签，请直接使用标准 Unicode Emoji（如 🐶、😂、👍、😅），**绝对不要**手写 `[狗头]`、`[滑稽]` 这类方括号纯文本。',
+    )
+  }
+
+  if (capabilities.allowPoke) {
+    const pokeSyntax = capabilities.allowAutonomousControls
+      ? '`[[poke:昵称或uid]]`（或 `[[poke]]` 戳最新发言者）'
+      : '`[[poke]]`'
+    capLines.push(`- **戳一戳**：如果符合语境想调皮地戳对方一下，可附带 ${pokeSyntax}。`)
+  }
+
+  if (capabilities.allowAffectFeedback) {
+    capLines.push(
+      '- **隐藏心境反馈**：若刚才的群聊内容或氛围明显影响了你的心情或发言兴致，可在输出最末尾附带一条群友不可见的自评标签 `[[affect:mood=±数值,interest=±数值,vibe=群氛围短词]]`（例如 `[[affect:mood=+6,interest=+10,vibe=热闹沙雕]]` 或 `[[affect:mood=-5,interest=-8,vibe=有点冷场]]`，可选加 `global_mood=±数值` 影响全局心情；数值一般控制在 -15 到 +15，无明显变化可不写）。',
+    )
+  }
+
+  if (capabilities.allowGlobalMemoryPromotion) {
+    capLines.push(
+      '- **上升为全局记忆（极慎用）**：默认记忆严格隔离在本群。仅当你觉得某件事跨群也非常有必要长期记住（如核心熟人的重要身份、重大人生事件或跨群长期约定）时，可在末尾附带隐藏标签 `[[remember_global:一句话核心记忆]]`（涉及人物时请以 `QQ:xxx` 标识，可在正文中附注昵称/群昵称），普通日常绝不要使用。',
+    )
+  }
+
+  return `# 可用互动与能力（按需自然使用）\n${capLines.join('\n')}`
+}
+
+function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string): string {
+  const directiveLines: string[] = []
+  const presence = input.presence
+
+  if (presence?.mode === 'lurking_scan') {
+    directiveLines.push('# 当前状态：潜水窥屏（Lurking）')
+    if (presence.hoursSinceActive !== undefined) {
+      directiveLines.push(
+        `你当前在群里处于**潜水状态**（距离上次在群里活跃水群已过去约 ${presence.hoursSinceActive.toFixed(1)} 小时）。你只是刚好顺手点开群聊瞄了一眼。`,
+      )
+    } else {
+      directiveLines.push('你当前在群里处于**潜水状态**，只是刚好顺手点开群聊瞄了一眼。')
+    }
+
+    if (presence.lurkKind === 'cold_group') {
+      directiveLines.push(
+        '',
+        `群里已经冷清了约 ${formatDurationZh(presence.silenceMinutes)}。请结合你的人设、当前时间（${currentTime}）、群内氛围与记忆，自主判断：`,
+        '- 如果现在懒得说话、时间不合适或没什么想聊的：**只输出 `[[silent]]`**，继续安安静静潜水。',
+        '- 如果觉得冷群太久有点无聊，想出来暖暖群/找大家唠嗑：直接自然地开启一个符合人设的新话题、日常吐槽或随口分享（切忌生硬说“大家怎么不说话了”这种客服套话）。一旦你发言，你就会进入**活跃水群状态**。',
+      )
+    } else {
+      directiveLines.push(
+        '',
+        '请看看上面刚瞥到的这几条最近消息，以真人的心态自主判断：',
+        '- 如果你对当前话题不感兴趣、插不上嘴、或者大家正在聊与你无关的琐事：**只输出 `[[silent]]`**，继续潜水不要强行搭话（如果想顺手匿名点个赞但不说话，也可以只输出 `[[react:m编号:表情]] [[silent]]`）。',
+        '- 如果你对其中某条消息感兴趣、想吐槽、想接梗或想加入闲聊：直接自然地以角色口吻发言（可按需使用 `[[reply:m编号]]` / `[[at:...]]` / `[[react:...]]` / `[[sticker:...]]` / `[[face:...]]`）。一旦你决定发言，你就会浮出水面进入**活跃水群状态**。',
+      )
+    }
+  } else if (presence?.mode === 'active_scan') {
+    directiveLines.push(
+      '# 当前状态：活跃水群（Active）',
+      '你当前正浮在水面上**活跃水群**，已看到上方完整群聊上下文，所有互动功能均已解禁。',
+    )
+    if (presence.explicitTriggerNote) {
+      directiveLines.push('', `> 触发提示：${presence.explicitTriggerNote}`)
+    }
+    directiveLines.push(
+      '',
+      '请像真人水群一样完全自主决定这一轮怎么行动：',
+      '1. **自由选择话题与对象**：你可以接最新的话茬、回应前面某条感兴趣的消息（`[[reply:m编号]]`）、同时回应多位群友（用 `[[next]]` 分多条气泡或 `[[at:昵称]]`）、顺着自己上一句话继续补充、或者不针对任何人泛泛插科打诨。',
+      '2. **不强行回复每一条**：如果大家正在快速刷屏、话题还没说完、或者这句没必要接话，可以只输出 `[[silent]]` 继续在线围观（也可顺手只贴个 `[[react:m编号:表情]]`）。',
+      '3. **自主决定何时退回潜水**：如果你觉得这波聊完了、话题变得无聊、或者想先去忙自己的事，可以在说完收尾/告别的话后加上 `[[leave]]`，或者直接只输出 `[[leave]]` 悄无声息退回潜水状态。',
+      `4. 请直接以「${input.persona.name}」的身份输出要发到群里的自然内容（以及需要使用的控制/互动标签），绝不要输出内心独白、分析过程或解释为什么回复。`,
+    )
+  } else if (input.triggerMessage) {
+    const triggerIdentity = extractWorkingMessageIdentity(input.triggerMessage)
+    const triggerSpeaker = formatSpeakerWithIdentity(triggerIdentity, input.triggerMessage.userName)
+    const replySpeaker = formatReplySpeaker(
+      input.triggerMessage.replyToIdentity,
+      input.triggerMessage.replyToUser,
+    )
+    const replyNote = replySpeaker ? `（回复 ${replySpeaker}）` : ''
+    directiveLines.push(
+      '# 当前需要你回复的消息',
+      `${triggerSpeaker}${replyNote}：${input.triggerMessage.content}`,
+    )
+
+    if (input.triggerMessage.quoteText) {
+      const quoteAuthor = replySpeaker ? `${replySpeaker}：` : ''
+      directiveLines.push('', '## 被引用的原消息内容', `${quoteAuthor}${input.triggerMessage.quoteText}`)
+    }
+  }
+
+  if (input.forwardTranscript) {
+    directiveLines.push('', '## 附带的合并转发聊天记录', input.forwardTranscript)
+  }
+
+  if (input.stagedMedia && input.stagedMedia.length > 0) {
+    directiveLines.push(
+      '',
+      '## 附带的多模态媒体文件（必须先调用 `view_file` 查看下列本地文件路径后再自然回应；回复群友时绝不要泄露本地路径或 `file://` 链接）',
+      ...input.stagedMedia.map((mediaFile, index) => {
+        const sourceTag = mediaFile.source ? ` [来自:${mediaFile.source}]` : ''
+        const labelTag = mediaFile.label ? ` (${mediaFile.label})` : ''
+        return `${index + 1}. [${mediaFile.kind}]${sourceTag}${labelTag} -> \`${mediaFile.localPath}\``
+      }),
+    )
+  }
+
+  if (!presence) {
+    directiveLines.push(
+      '',
+      `请直接以「${input.persona.name}」的身份回复上述发言，只输出要发送到聊天窗口的正文内容（可按需附带上述 [[react:...]] / [[sticker:...]] / [[face:...]] 指令）。`,
+    )
+  }
+
+  return directiveLines.join('\n')
 }
 
 /**
@@ -132,24 +593,29 @@ function formatRelativeAge(deltaMs: number): string {
  *   5. Dynamic Group Memory (Profiles + Vivid / Hazy / Reactivated)
  *   6. World Info (before_an) -> Post-History Instructions -> World Info (after_an)
  *   7. Recent Working Conversation with `at_depth` Lorebook injections
- *   8. Current Trigger Message & Output Directive
+ *   8. Native Capabilities + Current Trigger / Lurking / Active Autonomous Directive
  */
 export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt {
   const nowMs = input.nowMs ?? Date.now()
+  const lastIndexedHuman = input.presence?.indexedMessages
+    ? [...input.presence.indexedMessages].reverse().find((item) => !item.message.isBot)?.message
+    : undefined
+  const macroUserName =
+    input.triggerMessage?.userName ?? lastIndexedHuman?.userName ?? DEFAULT_MACRO_USER_NAME
+  const currentTime = formatCurrentTimeWithWeekday(nowMs)
+
   const macros: MacroContext = {
     charName: input.persona.name,
-    userName: input.triggerMessage.userName,
-    groupName: input.groupName ?? (input.isDirect ? '私聊' : 'QQ群聊'),
-    currentTime: new Date(nowMs).toLocaleString('zh-CN', { hour12: false }),
+    userName: macroUserName,
+    groupName: input.groupName ?? (input.isDirect ? DEFAULT_DIRECT_GROUP_NAME : DEFAULT_GROUP_NAME),
+    currentTime,
   }
 
   const sections: string[] = []
 
   // 1. World Info: before_char
   const beforeChar = input.lore ? formatLoreEntries(input.lore.byPosition.before_char, macros) : ''
-  if (beforeChar) {
-    sections.push(`# 世界观与背景知识\n\n${beforeChar}`)
-  }
+  if (beforeChar) sections.push(`# 世界观与背景知识\n\n${beforeChar}`)
 
   // 2. Persona & Language Style
   sections.push(compilePersonaBlock(input.persona, macros))
@@ -157,9 +623,7 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
 
   // 3. World Info: after_char
   const afterChar = input.lore ? formatLoreEntries(input.lore.byPosition.after_char, macros) : ''
-  if (afterChar) {
-    sections.push(`# 补充设定与百科\n\n${afterChar}`)
-  }
+  if (afterChar) sections.push(`# 补充设定与百科\n\n${afterChar}`)
 
   // 4. Example Dialogues
   const examples = compileExampleDialogues(input.persona, macros)
@@ -169,6 +633,11 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
   if (input.memory) {
     const memoryBlock = formatMemorySection(input.memory, nowMs)
     if (memoryBlock) sections.push(memoryBlock)
+  }
+
+  // 5.5 Dynamic Mood, Interest & Memory Reminiscences
+  if (input.affect) {
+    sections.push(formatAffectSection(input.affect, nowMs))
   }
 
   // 6. before_an / Author's Note / after_an
@@ -182,149 +651,27 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
   const afterAn = input.lore ? formatLoreEntries(input.lore.byPosition.after_an, macros) : ''
   if (afterAn) sections.push(`# 补充注释\n\n${afterAn}`)
 
-  // 7. Recent Group Chat History with SillyTavern `at_depth` injection
-  const historyLines = input.workingMessages.map((m) => {
-    const time = new Date(m.timestamp).toLocaleTimeString('zh-CN', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-    })
-    const speaker = m.isBot ? `${input.persona.name}(你)` : m.userName
-    const replyTag = m.replyToUser ? ` [回复 ${m.replyToUser}]` : ''
-    return `[${time}] ${speaker}${replyTag}：${m.content}`
-  })
+  // 7. Conversation Context
+  const conversation = formatConversationSection(input, macros, currentTime)
+  if (conversation.section) sections.push(conversation.section)
 
-  if (input.lore && input.lore.byPosition.at_depth.length > 0) {
-    // Insert from deepest to shallowest so indices stay accurate
-    const sortedDepth = [...input.lore.byPosition.at_depth].sort(
-      (a, b) => b.entry.depth - a.entry.depth,
-    )
-    for (const item of sortedDepth) {
-      const insertIdx = Math.max(0, historyLines.length - item.entry.depth)
-      const note = `[设定提醒·${item.entry.comment}] ${expandMacros(item.entry.content, macros)}`
-      historyLines.splice(insertIdx, 0, note)
-    }
-  }
-
-  const contextHeader = input.isDirect
-    ? `# 最近私聊记录（当前时间：${macros.currentTime}）`
-    : `# 最近群聊记录（${macros.groupName}，当前时间：${macros.currentTime}）`
-  if (historyLines.length > 0) {
-    sections.push(`${contextHeader}\n${historyLines.join('\n')}`)
-  }
-
-  // 7.5 Native Capabilities (Web Search, Reactions, Stickers, Poke)
+  // 7.5 Native Capabilities
   if (input.capabilities) {
-    const capLines: string[] = []
-    if (input.capabilities.webSearch) {
-      capLines.push(
-        '- **联网搜索**：当群友询问实时新闻、天气、价格、最新资讯或你不确定但需要核实的事实时，可直接调用 `search_web` 联网查询并自然地用角色口吻回答，不要向群友暴露工具调用细节。',
-      )
-    }
-    if (input.capabilities.allowReactions) {
-      capLines.push(
-        `- **给消息贴表情**：若你觉得当前消息很适合顺手贴个表情（例如点赞、笑哭、狗头、爱心），可在回复末尾附加 \`[[react:表情名或ID]]\`（如 \`[[react:狗头]]\` 或 \`[[react:76]]\`）。如果只贴表情不说话最自然，也可以只输出 \`[[react:...]]\`。不要每条都贴。${input.capabilities.reactionCatalogHint ? `\n  ${input.capabilities.reactionCatalogHint}` : ''}`,
-      )
-    }
-    if (input.capabilities.allowStickers && input.capabilities.stickerCatalog) {
-      capLines.push(
-        `- **表情包回复**：如果你觉得发一张表情包能让聊天更生动，可在回复末尾附带 \`[[sticker:表情包ID或标签]]\`（最多 1 个，切忌滥用）。可用表情包库：\n${input.capabilities.stickerCatalog}`,
-      )
-    }
-    if (input.capabilities.supportsNativeFace) {
-      capLines.push(
-        '- **行内 QQ 小黄脸**：需要时可在正文中穿插 `[[face:狗头]]`、`[[face:笑哭]]` 等标签，会自动渲染为原生 QQ 表情（切勿直接手写 `[狗头]` 纯文本）。',
-      )
-    } else {
-      capLines.push(
-        '- **行内表情**：当前聊天通道不支持 QQ 专用小黄脸标签，请直接使用标准 Unicode Emoji（如 🐶、😂、👍、😅），**绝对不要**手写 `[狗头]`、`[滑稽]` 这类方括号纯文本。',
-      )
-    }
-    if (input.capabilities.allowPoke) {
-      capLines.push('- **反戳一戳**：如果角色反应是反戳对方一下，可在回复中附带 `[[poke]]`。')
-    }
-    if (capLines.length > 0) {
-      sections.push(`# 可用互动与能力（按需自然使用）\n${capLines.join('\n')}`)
-    }
+    sections.push(formatCapabilitiesSection(input.capabilities))
   }
 
-  // 8. Current Trigger Message (with unpacked merged forward & staged multimodal media)
-  const replyNote = input.triggerMessage.replyToUser
-    ? `（回复 ${input.triggerMessage.replyToUser}）`
-    : ''
-  const triggerLines: string[] = [
-    '# 当前需要你回复的消息',
-    `${input.triggerMessage.userName}${replyNote}：${input.triggerMessage.content}`,
-  ]
-
-  if (input.triggerMessage.quoteText) {
-    const qWho = input.triggerMessage.replyToUser ? `${input.triggerMessage.replyToUser}：` : ''
-    triggerLines.push('', `## 被引用的原消息内容`, `${qWho}${input.triggerMessage.quoteText}`)
-  }
-
-  if (input.forwardTranscript) {
-    triggerLines.push('', '## 附带的合并转发聊天记录', input.forwardTranscript)
-  }
-
-  if (input.stagedMedia && input.stagedMedia.length > 0) {
-    triggerLines.push(
-      '',
-      '## 附带的多模态媒体文件（必须先调用 `view_file` 查看下列本地文件路径后再自然回应；回复群友时绝不要泄露本地路径或 `file://` 链接）',
-      ...input.stagedMedia.map((f, idx) => {
-        const src = f.source ? ` [来自:${f.source}]` : ''
-        const lbl = f.label ? ` (${f.label})` : ''
-        return `${idx + 1}. [${f.kind}]${src}${lbl} -> \`${f.localPath}\``
-      }),
-    )
-  }
-
-  triggerLines.push(
-    '',
-    `请直接以「${input.persona.name}」的身份回复上述发言，只输出要发送到聊天窗口的正文内容（可按需附带上述 [[react:...]] / [[sticker:...]] / [[face:...]] 指令）。`,
-  )
-
-  sections.push(triggerLines.join('\n'))
+  // 8. Directive Section
+  sections.push(formatDirectiveSection(input, currentTime))
 
   return {
-    prompt: sections.join('\n\n---\n\n'),
+    prompt: sections.join(SECTION_DIVIDER),
     meta: {
       loreCount: input.lore?.activated.length ?? 0,
       vividMemoryCount: input.memory?.vivid.length ?? 0,
       hazyMemoryCount: input.memory?.hazy.length ?? 0,
       reactivatedMemoryCount: input.memory?.reactivated.length ?? 0,
       profileCount: input.memory?.profiles.length ?? 0,
-      workingMessageCount: input.workingMessages.length,
+      workingMessageCount: conversation.workingMessageCount,
     },
   }
-}
-
-/**
- * Utility for converting OpenAI / `@luckylillia/plugin-aiprovider` `ChatMessage[]`
- * into a clean prompt string for native `agy-cli` execution.
- */
-export function formatChatMessagesForAgy(
-  input: string | Array<{ role: 'system' | 'user' | 'assistant'; content: string | Array<{ type: string; text?: string; url?: string }> }>,
-): string {
-  if (typeof input === 'string') return input
-  if (input.length === 1 && input[0].role === 'user' && typeof input[0].content === 'string') {
-    return input[0].content
-  }
-  const blocks: string[] = []
-  for (const msg of input) {
-    const content =
-      typeof msg.content === 'string'
-        ? msg.content
-        : msg.content
-            .map((part) => {
-              if (part.type === 'text' && typeof part.text === 'string') return part.text
-              if (part.type === 'image') return part.url ? `[Image: ${part.url}]` : '[Image]'
-              return ''
-            })
-            .filter(Boolean)
-            .join('\n')
-    const label =
-      msg.role === 'system' ? '[System]' : msg.role === 'assistant' ? '[Assistant]' : '[User]'
-    blocks.push(`${label}\n${content}`)
-  }
-  return blocks.join('\n\n')
 }

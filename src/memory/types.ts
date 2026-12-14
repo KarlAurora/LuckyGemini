@@ -1,28 +1,92 @@
-export type MemoryType =
-  | 'episode'
-  | 'fact'
-  | 'preference'
-  | 'inside_joke'
-  | 'relationship'
-  | 'event'
-  | 'commitment'
-  | 'reflection'
+export const GLOBAL_MEMORY_SCOPE = '__global__'
+
+export type MemoryScope = 'group' | 'global'
+
+export type PromotionReason = 'ai_essential' | 'long_term_strong' | 'manual'
+
+export const MEMORY_TYPES = [
+  'episode',
+  'fact',
+  'preference',
+  'inside_joke',
+  'relationship',
+  'event',
+  'commitment',
+  'reflection',
+] as const
+
+export type MemoryType = (typeof MEMORY_TYPES)[number]
+
+/** Shared capacity and retention caps across memory consolidation, promotion, and workspace merge. */
+export const MEMORY_LIMITS = {
+  maxArchivedMemories: 100,
+  maxProfileAliases: 12,
+  maxProfileTraits: 12,
+  maxProfileInterests: 12,
+  maxProfileFacts: 15,
+  maxGroupCultureNotes: 20,
+  maxMemoryEntities: 10,
+  maxMemoryParticipants: 8,
+  maxMemoryRelatedIds: 8,
+  globalDuplicateSimilarity: 0.72,
+  globalPromotionMinStabilityHours: 336,
+} as const
+
+export const VALID_MEMORY_TYPES: ReadonlySet<MemoryType> = new Set<MemoryType>(MEMORY_TYPES)
 
 export type MemoryClarity = 'vivid' | 'hazy' | 'dormant' | 'forgotten'
 
+/**
+ * Triple identity preserved on every incoming message whenever available:
+ * QQ号 (`userId`) - 用户昵称 (`userNick`) - 群昵称 (`groupNick`).
+ * Any field that cannot be obtained (e.g. inside merged forward logs or private chat) stays empty `""`.
+ */
+export interface UserIdentity {
+  /** QQ号 / canonical user ID (immutable primary identifier) */
+  userId: string
+  /** 用户昵称 / QQ昵称 */
+  userNick: string
+  /** 群昵称 / 群名片 */
+  groupNick: string
+}
+
 export interface WorkingMessage {
   id: string
+  /** QQ号 / canonical user ID */
   userId: string
+  /** Effective display name (groupNick || userNick || userId) for backward compatibility */
   userName: string
+  /** 用户昵称 / QQ昵称 (empty string if unavailable) */
+  userNick?: string
+  /** 群昵称 / 群名片 (empty string if unavailable or private chat) */
+  groupNick?: string
   content: string
   timestamp: number
   isBot?: boolean
   replyToUser?: string
+  /** Triple identity of the quoted message author, if known */
+  replyToIdentity?: UserIdentity
+  /** Triple identities extracted from unpacked merged forward logs */
+  forwardIdentities?: UserIdentity[]
+  /** Triple identities of `@`-mentioned users in this message */
+  mentionedIdentities?: UserIdentity[]
 }
 
 export interface MemoryNode {
   id: string
   groupId: string
+  /** Workspace scope: isolated `'group'` memory or promoted `'global'` memory */
+  scope?: MemoryScope
+  /** Original group workspace ID when this node was promoted to global memory */
+  sourceGroupId?: string
+  /** Original group memory ID when this node was promoted to global memory */
+  sourceMemoryId?: string
+  /** Why this memory ascended to the global memory workspace */
+  promotionReason?: PromotionReason
+  /** Timestamp when this memory was promoted to global memory */
+  promotedAt?: number
+  /** On a group memory node: ID of the corresponding promoted global memory node */
+  promotedToGlobalId?: string
   type: MemoryType
   /** Full clear recollection */
   summary: string
@@ -42,7 +106,7 @@ export interface MemoryNode {
   createdAt: number
   lastRecalledAt: number
   recallCount: number
-  pinned: boolean
+  isPinned: boolean
   /** ID of a newer memory that contradicts/replaces this one */
   supersededBy?: string
   /** IDs of associatively linked memories for spreading activation */
@@ -59,8 +123,15 @@ export interface ArchivedMemory {
 }
 
 export interface MemberProfile {
+  /** Primary immutable identifier: QQ号 / canonical userId */
   userId: string
+  /** Current display name (groupNick || userNick || userId), for display only — never an identifier */
   displayName: string
+  /** Latest observed QQ用户昵称 */
+  userNick?: string
+  /** Latest observed 群昵称 / 群名片 */
+  groupNick?: string
+  /** Previously observed nicknames / group cards */
   aliases: string[]
   traits: string[]
   interests: string[]
@@ -115,6 +186,26 @@ export interface MemorySystemConfig {
   memoryPromptCharBudget: number
   /** Periodic maintenance / forgetting sweep interval in minutes */
   sweepIntervalMinutes: number
+  /** Allow high-value / long-term strong group memories & impressions to ascend to global memory */
+  globalPromotionEnabled: boolean
+  /** Max active memories stored in the global memory workspace */
+  maxGlobalMemories: number
+  /** Max global memories injected alongside group memories per turn */
+  maxRecalledGlobalMemories: number
+  /** Minimum importance (1..10) required for automatic long-term promotion to global memory */
+  promotionMinImportance: number
+  /** Minimum emotional intensity (max(arousal, |valence|), 0..1) for automatic long-term promotion */
+  promotionMinEmotionalIntensity: number
+  /** Minimum recall count required for automatic long-term promotion */
+  promotionMinRecalls: number
+  /** Minimum age (hours) required for automatic long-term promotion */
+  promotionMinAgeHours: number
+  /** Minimum stability (hours) required for automatic long-term promotion */
+  promotionMinStabilityHours: number
+  /** Minimum familiarity (0..100) for a group member profile to ascend to global impression */
+  promotionMinFamiliarity: number
+  /** Minimum interactions required for a group member profile to ascend to global impression */
+  promotionMinInteractions: number
 }
 
 export interface RecalledMemoryItem {
@@ -123,7 +214,7 @@ export interface RecalledMemoryItem {
   retrievability: number
   score: number
   /** True when a dormant memory was woken up by a strong direct cue */
-  cueReactivated: boolean
+  isCueReactivated: boolean
 }
 
 export interface MemoryRecallResult {
@@ -132,6 +223,12 @@ export interface MemoryRecallResult {
   reactivated: RecalledMemoryItem[]
   profiles: MemberProfile[]
   groupCulture: string[]
+  /** Promoted global vivid memories recalled across workspaces (strictly separate from other groups' private memories) */
+  globalVivid?: RecalledMemoryItem[]
+  /** Promoted global hazy memories */
+  globalHazy?: RecalledMemoryItem[]
+  /** Promoted cross-group member impressions for active speakers */
+  globalProfiles?: MemberProfile[]
 }
 
 export interface ForgettingSweepReport {

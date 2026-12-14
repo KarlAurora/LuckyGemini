@@ -1,3 +1,4 @@
+import { clamp } from '../utils/math.js'
 import { classifyClarity, computeRetrievability } from './forgetting.js'
 import type {
   GroupMemoryState,
@@ -8,6 +9,34 @@ import type {
   RecalledMemoryItem,
 } from './types.js'
 
+const LATIN_TOKEN_RE = /[a-z0-9_+#.-]{2,}/g
+const CJK_RUN_RE = /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g
+const MAX_CJK_FULL_RUN_LENGTH = 4
+const MIN_SUBSTRING_MATCH_LENGTH = 2
+const DEFAULT_TOKEN_IDF = 1.5
+const ENTITY_SUBSTRING_BONUS = 0.2
+const PARTICIPANT_ID_BONUS = 0.25
+const MAX_ENTITY_BONUS = 0.4
+const DORMANT_CUE_THRESHOLD = 0.32
+const MIN_LEXICAL_RELEVANCE = 0.06
+const PARTICIPANT_FALLBACK_IMPORTANCE = 7
+const PARTICIPANT_FALLBACK_RETRIEVABILITY = 0.5
+const IMPORTANCE_SCALE = 10
+const SALIENCE_AROUSAL_WEIGHT = 0.7
+const SALIENCE_VALENCE_WEIGHT = 0.3
+const WEIGHT_LEXICAL = 0.44
+const WEIGHT_PARTICIPANT = 0.22
+const WEIGHT_RETRIEVABILITY = 0.16
+const WEIGHT_IMPORTANCE = 0.12
+const WEIGHT_SALIENCE = 0.06
+const PINNED_SCORE_BONUS = 0.15
+const SPREADING_SEED_COUNT = 3
+const SPREADING_EXISTING_BONUS = 0.12
+const SPREADING_DISCOVERY_DECAY = 0.65
+const MIN_CHAR_BUDGET = 200
+const MAX_RECALLED_PROFILES = 6
+const MAX_GROUP_CULTURE_NOTES = 6
+
 const STOP_WORDS = new Set([
   'the', 'is', 'at', 'which', 'on', 'and', 'or', 'for', 'to', 'of', 'in', 'a', 'an', 'it', 'that', 'this',
   '的', '了', '在', '是', '我', '你', '他', '她', '它', '们', '就', '都', '也', '和', '与', '吗', '呢', '吧', '啊', '呀', '哦', '嗯',
@@ -16,29 +45,26 @@ const STOP_WORDS = new Set([
 /**
  * Lightweight bilingual tokenizer (Latin words + CJK bigrams/unigrams) requiring zero native deps.
  */
-export function tokenizeText(text: string): string[] {
+function tokenizeText(text: string): string[] {
   const normalized = text.toLowerCase().trim()
   if (!normalized) return []
   const tokens: string[] = []
 
-  // Extract ASCII/alphanumeric words
-  const latinMatches = normalized.match(/[a-z0-9_+#.-]{2,}/g) ?? []
-  for (const w of latinMatches) {
-    if (!STOP_WORDS.has(w)) tokens.push(w)
+  const latinMatches = normalized.match(LATIN_TOKEN_RE) ?? []
+  for (const word of latinMatches) {
+    if (!STOP_WORDS.has(word)) tokens.push(word)
   }
 
-  // Extract CJK contiguous runs and emit bigrams (plus single chars for short runs)
-  const cjkRuns = normalized.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+/g) ?? []
+  const cjkRuns = normalized.match(CJK_RUN_RE) ?? []
   for (const run of cjkRuns) {
     if (run.length === 1) {
       if (!STOP_WORDS.has(run)) tokens.push(run)
       continue
     }
-    for (let i = 0; i < run.length - 1; i++) {
-      const bigram = run.slice(i, i + 2)
-      tokens.push(bigram)
+    for (let index = 0; index < run.length - 1; index++) {
+      tokens.push(run.slice(index, index + 2))
     }
-    if (run.length <= 4) {
+    if (run.length <= MAX_CJK_FULL_RUN_LENGTH) {
       tokens.push(run)
     }
   }
@@ -46,71 +72,275 @@ export function tokenizeText(text: string): string[] {
   return tokens
 }
 
-export function computeTokenOverlapSimilarity(a: string, b: string): number {
-  const setA = new Set(tokenizeText(a))
-  const setB = new Set(tokenizeText(b))
-  if (setA.size === 0 || setB.size === 0) return 0
-  let intersection = 0
-  for (const token of setA) {
-    if (setB.has(token)) intersection++
+/**
+ * Computes Jaccard token-overlap similarity in `[0, 1]` between two bilingual strings.
+ */
+export function computeTokenOverlapSimilarity(firstText: string, secondText: string): number {
+  const firstTokens = new Set(tokenizeText(firstText))
+  const secondTokens = new Set(tokenizeText(secondText))
+  if (firstTokens.size === 0 || secondTokens.size === 0) return 0
+  let intersectionCount = 0
+  for (const token of firstTokens) {
+    if (secondTokens.has(token)) intersectionCount++
   }
-  const union = setA.size + setB.size - intersection
-  return union > 0 ? intersection / union : 0
+  const unionCount = firstTokens.size + secondTokens.size - intersectionCount
+  return intersectionCount / unionCount
+}
+
+function buildMemorySearchableText(
+  memory: MemoryNode,
+  profiles: Record<string, MemberProfile>,
+): string {
+  const identityTokens: string[] = []
+  for (const userId of memory.participants) {
+    if (!userId) continue
+    identityTokens.push(userId)
+    const profile = profiles[userId]
+    if (profile) {
+      if (profile.displayName) identityTokens.push(profile.displayName)
+      if (profile.userNick) identityTokens.push(profile.userNick)
+      if (profile.groupNick) identityTokens.push(profile.groupNick)
+      if (profile.aliases.length > 0) identityTokens.push(...profile.aliases)
+    }
+  }
+  return `${memory.summary} ${memory.gist} ${memory.entities.join(' ')} ${memory.participantNames.join(' ')} ${identityTokens.join(' ')}`
 }
 
 function scoreLexicalMatch(
   queryTokens: Set<string>,
+  normalizedQueryText: string,
   memory: MemoryNode,
+  profiles: Record<string, MemberProfile>,
   idfMap: Map<string, number>,
 ): number {
   if (queryTokens.size === 0) return 0
-  const memText = `${memory.summary} ${memory.gist} ${memory.entities.join(' ')} ${memory.participantNames.join(' ')}`
-  const memTokens = new Set(tokenizeText(memText))
-  if (memTokens.size === 0) return 0
+  const memoryTokens = new Set(tokenizeText(buildMemorySearchableText(memory, profiles)))
+  if (memoryTokens.size === 0) return 0
 
   let matchedWeight = 0
   let totalQueryWeight = 0
 
   for (const token of queryTokens) {
-    const idf = idfMap.get(token) ?? 1.5
+    const idf = idfMap.get(token) ?? DEFAULT_TOKEN_IDF
     totalQueryWeight += idf
-    if (memTokens.has(token)) {
+    if (memoryTokens.has(token)) {
       matchedWeight += idf
     }
   }
 
-  // Direct entity exact substring boost
-  const queryJoined = [...queryTokens].join(' ')
+  // Direct entity or QQ participant ID exact substring boost against the raw lowercase query
   let entityBonus = 0
   for (const entity of memory.entities) {
-    const lower = entity.toLowerCase().trim()
-    if (lower.length >= 2 && queryJoined.includes(lower)) {
-      entityBonus += 0.2
+    const lowerEntity = entity.toLowerCase().trim()
+    if (lowerEntity.length >= MIN_SUBSTRING_MATCH_LENGTH && normalizedQueryText.includes(lowerEntity)) {
+      entityBonus += ENTITY_SUBSTRING_BONUS
+    }
+  }
+  for (const userId of memory.participants) {
+    const lowerUserId = userId.toLowerCase().trim()
+    if (lowerUserId.length >= MIN_SUBSTRING_MATCH_LENGTH && queryTokens.has(lowerUserId)) {
+      entityBonus += PARTICIPANT_ID_BONUS
     }
   }
 
-  const base = totalQueryWeight > 0 ? matchedWeight / totalQueryWeight : 0
-  return Math.min(1, base + Math.min(0.4, entityBonus))
+  const baseScore = matchedWeight / totalQueryWeight
+  return Math.min(1, baseScore + Math.min(MAX_ENTITY_BONUS, entityBonus))
 }
 
-function buildIdfMap(memories: MemoryNode[]): Map<string, number> {
-  const df = new Map<string, number>()
-  const total = Math.max(1, memories.length)
-  for (const mem of memories) {
-    const seen = new Set(
-      tokenizeText(`${mem.summary} ${mem.entities.join(' ')} ${mem.participantNames.join(' ')}`),
+function buildIdfMap(
+  memories: MemoryNode[],
+  profiles: Record<string, MemberProfile>,
+): Map<string, number> {
+  const docFreq = new Map<string, number>()
+  const totalDocs = Math.max(1, memories.length)
+  for (const memory of memories) {
+    const uniqueTokens = new Set(tokenizeText(buildMemorySearchableText(memory, profiles)))
+    for (const token of uniqueTokens) {
+      docFreq.set(token, (docFreq.get(token) ?? 0) + 1)
+    }
+  }
+  const idfMap = new Map<string, number>()
+  for (const [token, count] of docFreq) {
+    idfMap.set(token, Math.log((totalDocs + 1) / (count + 1)) + 1)
+  }
+  return idfMap
+}
+
+function scoreCandidateMemories(params: {
+  candidates: MemoryNode[]
+  profiles: Record<string, MemberProfile>
+  queryTokens: Set<string>
+  normalizedQueryText: string
+  activeUserSet: Set<string>
+  idfMap: Map<string, number>
+  config: MemorySystemConfig
+  nowMs: number
+}): { scored: RecalledMemoryItem[]; byId: Map<string, RecalledMemoryItem> } {
+  const scored: RecalledMemoryItem[] = []
+  const byId = new Map<string, RecalledMemoryItem>()
+
+  for (const memory of params.candidates) {
+    const retrievability = computeRetrievability(
+      memory,
+      params.nowMs,
+      params.config.forgettingRateMultiplier,
     )
-    for (const token of seen) {
-      df.set(token, (df.get(token) ?? 0) + 1)
+    const clarity = classifyClarity(retrievability, params.config)
+    if (clarity === 'forgotten') continue
+
+    const lexical = scoreLexicalMatch(
+      params.queryTokens,
+      params.normalizedQueryText,
+      memory,
+      params.profiles,
+      params.idfMap,
+    )
+    const isCueReactivated = clarity === 'dormant'
+    if (isCueReactivated && lexical < DORMANT_CUE_THRESHOLD) continue
+
+    const participantHit = memory.participants.some((userId) => params.activeUserSet.has(userId)) ? 1 : 0
+    const hasHighImportanceParticipantMatch =
+      participantHit > 0 &&
+      memory.importance >= PARTICIPANT_FALLBACK_IMPORTANCE &&
+      retrievability >= PARTICIPANT_FALLBACK_RETRIEVABILITY
+
+    if (
+      !memory.isPinned &&
+      !isCueReactivated &&
+      params.queryTokens.size > 0 &&
+      lexical < MIN_LEXICAL_RELEVANCE &&
+      !hasHighImportanceParticipantMatch
+    ) {
+      continue
     }
+
+    const importanceNorm = clamp(memory.importance / IMPORTANCE_SCALE, 0, 1)
+    const salienceNorm = Math.min(
+      1,
+      memory.emotionalArousal * SALIENCE_AROUSAL_WEIGHT +
+        Math.abs(memory.emotionalValence) * SALIENCE_VALENCE_WEIGHT,
+    )
+
+    const score =
+      lexical * WEIGHT_LEXICAL +
+      participantHit * WEIGHT_PARTICIPANT +
+      retrievability * WEIGHT_RETRIEVABILITY +
+      importanceNorm * WEIGHT_IMPORTANCE +
+      salienceNorm * WEIGHT_SALIENCE +
+      (memory.isPinned ? PINNED_SCORE_BONUS : 0)
+
+    const recalledItem: RecalledMemoryItem = {
+      memory,
+      clarity,
+      retrievability,
+      score,
+      isCueReactivated,
+    }
+    scored.push(recalledItem)
+    byId.set(memory.id, recalledItem)
   }
-  const idf = new Map<string, number>()
-  for (const [token, count] of df) {
-    idf.set(token, Math.log((total + 1) / (count + 1)) + 1)
-  }
-  return idf
+
+  return { scored, byId }
 }
 
+function applySpreadingActivation(params: {
+  scored: RecalledMemoryItem[]
+  byId: Map<string, RecalledMemoryItem>
+  candidateById: Map<string, MemoryNode>
+  config: MemorySystemConfig
+  nowMs: number
+}): void {
+  params.scored.sort((a, b) => b.score - a.score)
+  const topSeeds = params.scored.slice(0, SPREADING_SEED_COUNT)
+
+  for (const seed of topSeeds) {
+    for (const relatedId of seed.memory.relatedIds) {
+      const existing = params.byId.get(relatedId)
+      if (existing) {
+        existing.score += SPREADING_EXISTING_BONUS
+        continue
+      }
+      const target = params.candidateById.get(relatedId)
+      if (!target) continue
+      const retrievability = computeRetrievability(
+        target,
+        params.nowMs,
+        params.config.forgettingRateMultiplier,
+      )
+      const clarity = classifyClarity(retrievability, params.config)
+      if (clarity === 'forgotten' || clarity === 'dormant') continue
+
+      const spreadItem: RecalledMemoryItem = {
+        memory: target,
+        clarity,
+        retrievability,
+        score: seed.score * SPREADING_DISCOVERY_DECAY,
+        isCueReactivated: false,
+      }
+      params.scored.push(spreadItem)
+      params.byId.set(relatedId, spreadItem)
+    }
+  }
+}
+
+function selectWithinBudget(
+  scored: RecalledMemoryItem[],
+  config: MemorySystemConfig,
+): {
+  vivid: RecalledMemoryItem[]
+  hazy: RecalledMemoryItem[]
+  reactivated: RecalledMemoryItem[]
+} {
+  const vivid: RecalledMemoryItem[] = []
+  const hazy: RecalledMemoryItem[] = []
+  const reactivated: RecalledMemoryItem[] = []
+
+  let usedChars = 0
+  let totalSelected = 0
+  const maxItems = Math.max(1, config.maxRecalledMemories)
+  const charBudget = Math.max(MIN_CHAR_BUDGET, config.memoryPromptCharBudget)
+
+  for (const recalledItem of scored) {
+    if (totalSelected >= maxItems) break
+    const text = recalledItem.clarity === 'hazy' ? recalledItem.memory.gist : recalledItem.memory.summary
+    if (usedChars + text.length > charBudget && totalSelected > 0) continue
+
+    usedChars += text.length
+    totalSelected++
+
+    if (recalledItem.isCueReactivated) {
+      reactivated.push(recalledItem)
+    } else if (recalledItem.clarity === 'vivid') {
+      vivid.push(recalledItem)
+    } else {
+      hazy.push(recalledItem)
+    }
+  }
+
+  return { vivid, hazy, reactivated }
+}
+
+function selectActiveProfiles(
+  profilesById: Record<string, MemberProfile>,
+  activeUserIds: string[],
+): MemberProfile[] {
+  const profiles: MemberProfile[] = []
+  const seenUsers = new Set<string>()
+  for (const userId of activeUserIds) {
+    if (seenUsers.has(userId)) continue
+    seenUsers.add(userId)
+    const profile = profilesById[userId]
+    if (profile) profiles.push(profile)
+  }
+  profiles.sort((a, b) => b.lastSeenAt - a.lastSeenAt || b.familiarity - a.familiarity)
+  return profiles.slice(0, MAX_RECALLED_PROFILES)
+}
+
+/**
+ * Retrieves relevant vivid, hazy, and cue-reactivated dormant memories plus active member
+ * profiles from a single group workspace using TF-IDF lexical matching, participant overlap,
+ * Ebbinghaus retrievability, and 1-hop spreading activation.
+ */
 export function retrieveGroupMemories(params: {
   state: GroupMemoryState
   queryText: string
@@ -122,129 +352,34 @@ export function retrieveGroupMemories(params: {
   const { state, queryText, activeUserIds, config } = params
   const activeUserSet = new Set(activeUserIds)
 
-  const candidates = state.memories.filter((m) => !m.supersededBy)
+  const candidates = state.memories.filter((memory) => !memory.supersededBy)
+  const candidateById = new Map<string, MemoryNode>(candidates.map((memory) => [memory.id, memory]))
+  const normalizedQueryText = queryText.toLowerCase().trim()
   const queryTokens = new Set(tokenizeText(queryText))
-  const idfMap = buildIdfMap(candidates)
+  const idfMap = buildIdfMap(candidates, state.profiles)
 
-  const scored: RecalledMemoryItem[] = []
-  const byId = new Map<string, RecalledMemoryItem>()
+  const { scored, byId } = scoreCandidateMemories({
+    candidates,
+    profiles: state.profiles,
+    queryTokens,
+    normalizedQueryText,
+    activeUserSet,
+    idfMap,
+    config,
+    nowMs,
+  })
 
-  for (const memory of candidates) {
-    const retrievability = computeRetrievability(memory, nowMs, config.forgettingRateMultiplier)
-    const clarity = classifyClarity(retrievability, config)
-    if (clarity === 'forgotten') continue
-
-    const lexical = scoreLexicalMatch(queryTokens, memory, idfMap)
-    const participantHit = memory.participants.some((uid) => activeUserSet.has(uid)) ? 1 : 0
-    const importanceNorm = Math.max(0, Math.min(1, memory.importance / 10))
-    const salienceNorm = Math.min(1, memory.emotionalArousal * 0.7 + Math.abs(memory.emotionalValence) * 0.3)
-
-    // Dormant memories require a strong direct cue to be reactivated (recognition memory)
-    const cueReactivated = clarity === 'dormant'
-    if (cueReactivated && lexical < 0.32) {
-      continue
-    }
-
-    // For vivid/hazy memories, require at least some relevance OR pinned OR active participant with high importance
-    if (
-      !memory.pinned &&
-      !cueReactivated &&
-      queryTokens.size > 0 &&
-      lexical < 0.06 &&
-      !(participantHit > 0 && memory.importance >= 7 && retrievability >= 0.5)
-    ) {
-      continue
-    }
-
-    const score =
-      lexical * 0.44 +
-      participantHit * 0.22 +
-      retrievability * 0.16 +
-      importanceNorm * 0.12 +
-      salienceNorm * 0.06 +
-      (memory.pinned ? 0.15 : 0)
-
-    const item: RecalledMemoryItem = {
-      memory,
-      clarity,
-      retrievability,
-      score,
-      cueReactivated,
-    }
-    scored.push(item)
-    byId.set(memory.id, item)
-  }
-
-  // 1-hop spreading activation across relatedIds
-  scored.sort((a, b) => b.score - a.score)
-  const topSeeds = scored.slice(0, 3)
-  for (const seed of topSeeds) {
-    for (const relId of seed.memory.relatedIds) {
-      const existing = byId.get(relId)
-      if (existing) {
-        existing.score += 0.12
-      } else {
-        const target = candidates.find((m) => m.id === relId)
-        if (!target) continue
-        const r = computeRetrievability(target, nowMs, config.forgettingRateMultiplier)
-        const clarity = classifyClarity(r, config)
-        if (clarity === 'forgotten' || clarity === 'dormant') continue
-        const spreadItem: RecalledMemoryItem = {
-          memory: target,
-          clarity,
-          retrievability: r,
-          score: seed.score * 0.65,
-          cueReactivated: false,
-        }
-        scored.push(spreadItem)
-        byId.set(relId, spreadItem)
-      }
-    }
-  }
-
+  applySpreadingActivation({ scored, byId, candidateById, config, nowMs })
   scored.sort((a, b) => b.score - a.score)
 
-  const vivid: RecalledMemoryItem[] = []
-  const hazy: RecalledMemoryItem[] = []
-  const reactivated: RecalledMemoryItem[] = []
-
-  let usedChars = 0
-  let totalSelected = 0
-  const maxItems = Math.max(1, config.maxRecalledMemories)
-  const charBudget = Math.max(200, config.memoryPromptCharBudget)
-
-  for (const item of scored) {
-    if (totalSelected >= maxItems) break
-    const text = item.clarity === 'hazy' ? item.memory.gist : item.memory.summary
-    if (usedChars + text.length > charBudget && totalSelected > 0) continue
-
-    usedChars += text.length
-    totalSelected++
-
-    if (item.cueReactivated) {
-      reactivated.push(item)
-    } else if (item.clarity === 'vivid') {
-      vivid.push(item)
-    } else {
-      hazy.push(item)
-    }
-  }
-
-  // Select member profiles for active speakers (sorted by recency & familiarity)
-  const profiles: MemberProfile[] = []
-  const seenUsers = new Set<string>()
-  for (const uid of activeUserIds) {
-    if (seenUsers.has(uid)) continue
-    seenUsers.add(uid)
-    const profile = state.profiles[uid]
-    if (profile) profiles.push(profile)
-  }
+  const { vivid, hazy, reactivated } = selectWithinBudget(scored, config)
+  const profiles = selectActiveProfiles(state.profiles, activeUserIds)
 
   return {
     vivid,
     hazy,
     reactivated,
-    profiles: profiles.slice(0, 6),
-    groupCulture: state.groupCulture.slice(-6),
+    profiles,
+    groupCulture: state.groupCulture.slice(-MAX_GROUP_CULTURE_NOTES),
   }
 }

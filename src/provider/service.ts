@@ -8,10 +8,54 @@ import type {
   ChatOptions,
   ChatResult,
 } from '@luckylillia/plugin-aiprovider'
+import { formatChatMessagesForAgy } from '../agy/message-format.js'
 import { AgyDriverError, type AgyExecutor } from '../agy/types.js'
-import type { IncomingMediaRef, MediaStager } from '../media/staging.js'
-import { formatChatMessagesForAgy } from '../prompt/assembler.js'
+import type { Config } from '../config.js'
+import type { LorebookEngine } from '../lorebook/engine.js'
+import type { IncomingMediaRef, MediaStager, StagedMediaBundle } from '../media/staging.js'
+import {
+  compileExampleDialogues,
+  compilePersonaBlock,
+  compileStyleBlock,
+  expandMacros,
+} from '../persona/compiler.js'
+import type { WorkspaceConfigManager } from '../workspace/config.js'
 
+const DEFAULT_SERVICE_NAME = 'agy-cli'
+const DEFAULT_PROVIDER_OWNER = 'antigravity-cli'
+const IMAGE_ATTACHMENT_FALLBACK_TEXT = '图片附件'
+const MS_PER_SECOND = 1000
+
+/**
+ * Options accepted by `ctx.ai.resolvePersonaContext()` so downstream LLBot plugins
+ * (such as LuckySealDice) can fetch LuckyGemini's effective per-group persona, style,
+ * examples, and dry-run lorebook context.
+ */
+export interface LLBotAiPersonaResolveOptions {
+  scopeId?: string
+  groupId?: string
+  groupName?: string
+  userId?: string
+  userName?: string
+  scanMessages?: string[]
+  shouldIncludeExamples?: boolean
+  shouldIncludeLorebook?: boolean
+}
+
+/**
+ * Compiled persona, style, and lorebook prompt payload returned by `resolvePersonaContext()`.
+ */
+export interface ResolvedPersonaContext {
+  source: 'lucky-gemini-runtime' | 'lucky-gemini-files' | 'custom'
+  personaName: string
+  styleName?: string
+  systemPrompt: string
+  postHistoryInstructions?: string
+  multiBubbleDelimiter?: string
+  hasGroupOverride?: boolean
+}
+
+/** Runtime call counters and latency metrics tracked per provider service name. */
 export interface AgyProviderStats {
   calls: number
   failures: number
@@ -19,12 +63,14 @@ export interface AgyProviderStats {
   lastError?: { at: number; message: string }
 }
 
+/** Mutable service identity and configured model catalog shared with `AgyAiProviderService`. */
 export interface AgyProviderState {
   serviceName: string
   defaultModel: string
   models: string[]
 }
 
+/** Standardized AI provider error compatible with `@luckylillia/plugin-aiprovider`. */
 export class LuckyAiError extends Error implements AiErrorShape {
   readonly name = 'AiError' as const
   readonly ai?: string
@@ -43,17 +89,31 @@ export class LuckyAiError extends Error implements AiErrorShape {
   }
 }
 
+/** Dependency configuration passed when registering `AgyAiProviderService` on Cordis. */
 export interface AgyProviderPluginConfig {
   driver: AgyExecutor
   state: AgyProviderState
   mediaStager?: MediaStager
+  workspaces?: WorkspaceConfigManager
+  lorebook?: LorebookEngine
+  getConfig?: () => Config
+  resolvePersonaContext?: (
+    options?: LLBotAiPersonaResolveOptions,
+  ) => Promise<ResolvedPersonaContext | null> | ResolvedPersonaContext | null
+}
+
+interface PreparedTurn {
+  prompt: string
+  model?: string
+  staged?: StagedMediaBundle
 }
 
 /**
  * Native LuckyLilliaBot `ctx.ai` Service implementation backed directly by `agy-cli`.
  * Drop-in compatible with `@luckylillia/plugin-aiprovider` so any LLBot plugin
  * declaring `inject = ['ai']` automatically uses native `agy-cli`, including
- * native multimodal image staging via `--add-dir` + `view_file`.
+ * native multimodal image staging via `--add-dir` + `view_file` and shared
+ * `resolvePersonaContext()` ecosystem integration.
  */
 export class AgyAiProviderService extends Service implements AiProvider {
   readonly stats = new Map<string, AgyProviderStats>()
@@ -61,49 +121,92 @@ export class AgyAiProviderService extends Service implements AiProvider {
   private readonly driver: AgyExecutor
   private readonly state: AgyProviderState
   private readonly mediaStager?: MediaStager
+  private readonly workspaces?: WorkspaceConfigManager
+  private readonly lorebook?: LorebookEngine
+  private readonly getConfig?: () => Config
+  private readonly customPersonaResolver?: (
+    options?: LLBotAiPersonaResolveOptions,
+  ) => Promise<ResolvedPersonaContext | null> | ResolvedPersonaContext | null
 
   constructor(ctx: Context, config: AgyProviderPluginConfig) {
     super(ctx, 'ai')
     this.driver = config.driver
     this.state = config.state
     this.mediaStager = config.mediaStager
+    this.workspaces = config.workspaces
+    this.lorebook = config.lorebook
+    this.getConfig = config.getConfig
+    this.customPersonaResolver = config.resolvePersonaContext
   }
 
   private extractMediaFromInput(input: string | ChatMessage[]): IncomingMediaRef[] {
     if (typeof input === 'string') return []
     const refs: IncomingMediaRef[] = []
-    for (const msg of input) {
-      if (typeof msg.content === 'string') continue
-      for (const part of msg.content) {
-        if (part.type === 'image') {
-          if ('url' in part) {
-            refs.push({ kind: 'image', url: part.url, label: '图片附件' })
-          } else {
-            refs.push({ kind: 'image', data: part.data, mime: part.mime, label: '图片附件' })
-          }
+    for (const message of input) {
+      if (typeof message.content === 'string') continue
+      for (const part of message.content) {
+        if (part.type !== 'image') continue
+        if ('url' in part) {
+          refs.push({ kind: 'image', url: part.url, label: IMAGE_ATTACHMENT_FALLBACK_TEXT })
+        } else {
+          refs.push({
+            kind: 'image',
+            data: part.data,
+            mime: part.mime,
+            label: IMAGE_ATTACHMENT_FALLBACK_TEXT,
+          })
         }
       }
     }
     return refs
   }
 
-  private effectiveModels(): string[] {
+  private getEffectiveModels(): string[] {
     const merged = [
       ...(this.state.defaultModel ? [this.state.defaultModel] : []),
       ...this.state.models,
       ...this.discoveredModels,
     ]
-      .map((m) => m.trim())
+      .map((modelId) => modelId.trim())
       .filter(Boolean)
     return [...new Set(merged)]
   }
 
-  defaultName(): string {
-    return this.state.serviceName || 'agy-cli'
+  private async prepareTurn(
+    input: string | ChatMessage[],
+    options: ChatOptions,
+  ): Promise<PreparedTurn> {
+    const mediaRefs = this.extractMediaFromInput(input)
+    const staged =
+      mediaRefs.length > 0 && this.mediaStager
+        ? await this.mediaStager.stage(mediaRefs)
+        : undefined
+
+    let prompt = formatChatMessagesForAgy(input)
+    if (staged && staged.files.length > 0) {
+      const attachmentHint = staged.files
+        .map((file, index) => `${index + 1}. [${file.kind}] \`${file.localPath}\``)
+        .join('\n')
+      prompt = `${prompt}\n\n[本地暂存的图片附件，请调用 view_file 查看后作答]\n${attachmentHint}`
+    }
+
+    const model =
+      options.model?.trim() ||
+      this.state.defaultModel.trim() ||
+      this.getEffectiveModels()[0] ||
+      undefined
+
+    return { prompt, model, staged }
   }
 
+  /** Returns the configured service name registered under `ctx.ai`. */
+  defaultName(): string {
+    return this.state.serviceName || DEFAULT_SERVICE_NAME
+  }
+
+  /** Lists available AI service descriptors exposed to downstream LLBot plugins. */
   list(): AiInfo[] {
-    const models = this.effectiveModels()
+    const models = this.getEffectiveModels()
     return [
       {
         name: this.defaultName(),
@@ -114,46 +217,111 @@ export class AgyAiProviderService extends Service implements AiProvider {
     ]
   }
 
+  /** Retrieves the service descriptor matching `name`, or the default service if omitted. */
   get(name?: string): AiInfo | undefined {
     const serviceName = this.defaultName()
     if (name && name.trim() !== serviceName) return undefined
     return this.list()[0]
   }
 
+  /** Queries `agy-cli` for live available models and merges them into the cached catalog. */
   async discoverModels(forceRefresh = false): Promise<string[]> {
     const models = await this.driver.listModels({ forceRefresh })
-    this.discoveredModels = models.map((m) => m.id)
-    return this.effectiveModels()
+    this.discoveredModels = models.map((modelInfo) => modelInfo.id)
+    return this.getEffectiveModels()
   }
 
+  /**
+   * Resolves LuckyGemini's active persona, language style, optional example dialogues,
+   * and optional dry-run lorebook context for the requested scope/group.
+   */
+  async resolvePersonaContext(
+    options: LLBotAiPersonaResolveOptions = {},
+  ): Promise<ResolvedPersonaContext | null> {
+    if (this.customPersonaResolver) {
+      return await this.customPersonaResolver(options)
+    }
+    if (!this.workspaces) return null
+
+    const rawScopeId =
+      options.scopeId?.trim() ||
+      (options.groupId?.trim() ? `group:${options.groupId.trim()}` : undefined)
+    const resolvedWorkspace = this.workspaces.resolve(rawScopeId)
+    const { persona, style } = resolvedWorkspace
+    const macroContext = {
+      charName: persona.name,
+      userName: options.userName?.trim() || undefined,
+      groupName: options.groupName?.trim() || undefined,
+    }
+
+    const sections: string[] = [
+      compilePersonaBlock(persona, macroContext),
+      compileStyleBlock(style, macroContext),
+    ]
+
+    if (options.shouldIncludeExamples !== false) {
+      const examplesBlock = compileExampleDialogues(persona, macroContext)
+      if (examplesBlock) sections.push(examplesBlock)
+    }
+
+    const isLorebookEnabled = this.getConfig ? this.getConfig().lorebook.enabled : true
+    const scanMessages =
+      options.scanMessages?.filter((msg) => typeof msg === 'string' && msg.trim().length > 0) ?? []
+
+    if (
+      options.shouldIncludeLorebook !== false &&
+      isLorebookEnabled &&
+      this.lorebook &&
+      scanMessages.length > 0
+    ) {
+      const loreScan = this.lorebook.scan({
+        messages: scanMessages,
+        scopeId: resolvedWorkspace.scopeId ?? rawScopeId,
+        dryRun: true,
+      })
+      const loreBlocks = loreScan.activated
+        .map((match) => expandMacros(match.entry.content.trim(), macroContext))
+        .filter(Boolean)
+      if (loreBlocks.length > 0) {
+        sections.push(`# 世界知识\n${loreBlocks.join('\n\n')}`)
+      }
+    }
+
+    const postHistoryInstructions = persona.postHistoryInstructions.trim()
+      ? expandMacros(persona.postHistoryInstructions.trim(), macroContext)
+      : undefined
+    const multiBubbleDelimiter = style.multiBubbleDelimiter?.trim() || undefined
+
+    return {
+      source: 'lucky-gemini-runtime',
+      personaName: persona.name,
+      ...(style.name ? { styleName: style.name } : {}),
+      systemPrompt: sections.join('\n\n'),
+      ...(postHistoryInstructions ? { postHistoryInstructions } : {}),
+      ...(multiBubbleDelimiter ? { multiBubbleDelimiter } : {}),
+      hasGroupOverride: resolvedWorkspace.hasOverride,
+    }
+  }
+
+  /** Executes a non-streaming completion turn against `agy-cli` with optional media staging. */
   async chat(input: string | ChatMessage[], options: ChatOptions = {}): Promise<ChatResult> {
     const serviceName = this.requireServiceName(options.ai)
-    const stats = this.statsOf(serviceName)
+    const stats = this.getOrCreateStats(serviceName)
     stats.calls++
-    const started = Date.now()
-    const mediaRefs = this.extractMediaFromInput(input)
-    const staged =
-      mediaRefs.length > 0 && this.mediaStager
-        ? await this.mediaStager.stage(mediaRefs)
-        : undefined
+    const startedAtMs = Date.now()
+    let staged: StagedMediaBundle | undefined
 
     try {
-      let prompt = formatChatMessagesForAgy(input)
-      if (staged && staged.files.length > 0) {
-        const attachmentHint = staged.files
-          .map((f, idx) => `${idx + 1}. [${f.kind}] \`${f.localPath}\``)
-          .join('\n')
-        prompt = `${prompt}\n\n[本地暂存的图片附件，请调用 view_file 查看后作答]\n${attachmentHint}`
-      }
-      const model = options.model?.trim() || this.state.defaultModel.trim() || this.effectiveModels()[0] || undefined
+      const prepared = await this.prepareTurn(input, options)
+      staged = prepared.staged
       const result = await this.driver.run({
-        prompt,
-        model,
+        prompt: prepared.prompt,
+        model: prepared.model,
         timeoutMs: options.timeout,
         signal: options.signal,
         ...(staged?.dir ? { addDirs: [staged.dir] } : {}),
       })
-      stats.latency = Date.now() - started
+      stats.latency = Date.now() - startedAtMs
       return {
         text: result.text,
         ai: serviceName,
@@ -165,53 +333,46 @@ export class AgyAiProviderService extends Service implements AiProvider {
       }
     } catch (error) {
       this.recordFailure(serviceName, error, options.signal)
-      throw this.toAiError(error, serviceName)
+      throw this.wrapAsAiError(error, serviceName)
     } finally {
       await staged?.cleanup()
     }
   }
 
+  /** Executes a streaming completion turn against `agy-cli` and yields text deltas. */
   async *stream(input: string | ChatMessage[], options: ChatOptions = {}): AsyncIterable<string> {
     const serviceName = this.requireServiceName(options.ai)
-    const stats = this.statsOf(serviceName)
+    const stats = this.getOrCreateStats(serviceName)
     stats.calls++
-    const started = Date.now()
-    let recordedLatency = false
-    const mediaRefs = this.extractMediaFromInput(input)
-    const staged =
-      mediaRefs.length > 0 && this.mediaStager
-        ? await this.mediaStager.stage(mediaRefs)
-        : undefined
+    const startedAtMs = Date.now()
+    let hasRecordedLatency = false
+    let staged: StagedMediaBundle | undefined
+
     try {
-      let prompt = formatChatMessagesForAgy(input)
-      if (staged && staged.files.length > 0) {
-        const attachmentHint = staged.files
-          .map((f, idx) => `${idx + 1}. [${f.kind}] \`${f.localPath}\``)
-          .join('\n')
-        prompt = `${prompt}\n\n[本地暂存的图片附件，请调用 view_file 查看后作答]\n${attachmentHint}`
-      }
-      const model = options.model?.trim() || this.state.defaultModel.trim() || this.effectiveModels()[0] || undefined
+      const prepared = await this.prepareTurn(input, options)
+      staged = prepared.staged
       for await (const chunk of this.driver.stream({
-        prompt,
-        model,
+        prompt: prepared.prompt,
+        model: prepared.model,
         timeoutMs: options.timeout,
         signal: options.signal,
         ...(staged?.dir ? { addDirs: [staged.dir] } : {}),
       })) {
-        if (!recordedLatency) {
-          stats.latency = Date.now() - started
-          recordedLatency = true
+        if (!hasRecordedLatency) {
+          stats.latency = Date.now() - startedAtMs
+          hasRecordedLatency = true
         }
         yield chunk
       }
     } catch (error) {
       this.recordFailure(serviceName, error, options.signal)
-      throw this.toAiError(error, serviceName)
+      throw this.wrapAsAiError(error, serviceName)
     } finally {
       await staged?.cleanup()
     }
   }
 
+  /** Handles lightweight OpenAI-compatible provider requests (`GET /models`, `POST /chat/completions`). */
   async request(
     ai: string | undefined,
     path: string,
@@ -221,17 +382,27 @@ export class AgyAiProviderService extends Service implements AiProvider {
     const normalized = path.replace(/^\/+/, '')
 
     if (normalized === 'models' && (!init.method || init.method.toUpperCase() === 'GET')) {
-      const ids = await this.discoverModels(false).catch(() => this.effectiveModels())
+      const modelIds = await this.discoverModels(false).catch(() => this.getEffectiveModels())
       return Response.json({
         object: 'list',
-        data: ids.map((id) => ({ id, object: 'model', owned_by: 'antigravity-cli' })),
+        data: modelIds.map((id) => ({ id, object: 'model', owned_by: DEFAULT_PROVIDER_OWNER })),
       })
     }
 
     if (normalized === 'chat/completions' && init.method?.toUpperCase() === 'POST') {
-      const payload = typeof init.body === 'string' ? JSON.parse(init.body) : {}
-      const messages = Array.isArray(payload.messages) ? payload.messages : []
-      const res = await this.chat(messages, {
+      let payload: Record<string, unknown> = {}
+      if (typeof init.body === 'string') {
+        try {
+          payload = JSON.parse(init.body) as Record<string, unknown>
+        } catch {
+          throw new LuckyAiError('Invalid JSON request body', 'request', {
+            ai: serviceName,
+            status: 400,
+          })
+        }
+      }
+      const messages = Array.isArray(payload.messages) ? (payload.messages as ChatMessage[]) : []
+      const chatResult = await this.chat(messages, {
         ai: serviceName,
         model: typeof payload.model === 'string' ? payload.model : undefined,
         timeout: init.timeout,
@@ -240,20 +411,20 @@ export class AgyAiProviderService extends Service implements AiProvider {
       return Response.json({
         id: `agy-${Date.now()}`,
         object: 'chat.completion',
-        created: Math.floor(Date.now() / 1000),
-        model: res.model,
+        created: Math.floor(Date.now() / MS_PER_SECOND),
+        model: chatResult.model,
         choices: [
           {
             index: 0,
-            message: { role: 'assistant', content: res.text },
-            finish_reason: res.finishReason ?? 'stop',
+            message: { role: 'assistant', content: chatResult.text },
+            finish_reason: 'stop',
           },
         ],
-        usage: res.usage
+        usage: chatResult.usage
           ? {
-              prompt_tokens: res.usage.input,
-              completion_tokens: res.usage.output,
-              total_tokens: res.usage.input + res.usage.output,
+              prompt_tokens: chatResult.usage.input,
+              completion_tokens: chatResult.usage.output,
+              total_tokens: chatResult.usage.input + chatResult.usage.output,
             }
           : undefined,
       })
@@ -274,18 +445,18 @@ export class AgyAiProviderService extends Service implements AiProvider {
     return serviceName
   }
 
-  private statsOf(name: string): AgyProviderStats {
-    let s = this.stats.get(name)
-    if (!s) {
-      s = { calls: 0, failures: 0 }
-      this.stats.set(name, s)
+  private getOrCreateStats(name: string): AgyProviderStats {
+    let entry = this.stats.get(name)
+    if (!entry) {
+      entry = { calls: 0, failures: 0 }
+      this.stats.set(name, entry)
     }
-    return s
+    return entry
   }
 
   private recordFailure(name: string, error: unknown, signal?: AbortSignal) {
     if (signal?.aborted) return
-    const stats = this.statsOf(name)
+    const stats = this.getOrCreateStats(name)
     stats.failures++
     stats.lastError = {
       at: Date.now(),
@@ -293,7 +464,7 @@ export class AgyAiProviderService extends Service implements AiProvider {
     }
   }
 
-  private toAiError(error: unknown, ai: string): LuckyAiError {
+  private wrapAsAiError(error: unknown, ai: string): LuckyAiError {
     if (error instanceof LuckyAiError) return error
     if (error instanceof AgyDriverError) {
       return new LuckyAiError(error.message, error.kind, { ai, code: error.code })

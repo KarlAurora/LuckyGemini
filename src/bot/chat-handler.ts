@@ -1,42 +1,127 @@
 import { readFile } from 'node:fs/promises'
-import { h, internalOf, type Context, type Session } from '@luckylillia/plugin-sdk'
+import { h, type Context, type Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
 import type { IncomingMediaRef, MediaStager } from '../media/staging.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
-import { BUILTIN_PERSONA_PRESETS, BUILTIN_STYLE_PRESETS } from '../persona/presets.js'
-import type { GroupPersonaOverride, LanguageStyleConfig, PersonaConfig, PersonaPreset } from '../persona/types.js'
-import { assembleChatPrompt } from '../prompt/assembler.js'
-import { executeBotReaction, parseModelActions, renderTextWithFaces } from './actions.js'
-import { formatReactionCatalogHint } from './emoji-catalog.js'
-import { extractRichMessageContent } from './forward.js'
+import type { UserIdentity, WorkingMessage } from '../memory/types.js'
+import { resolvePersonaAndStyleLayers } from '../persona/presets.js'
+import type {
+  LanguageStyleConfig,
+  PersonaConfig,
+  PersonaPreset,
+} from '../persona/types.js'
+import type { ResolvedWorkspaceConfig, WorkspaceConfigManager } from '../workspace/config.js'
+import type { AffectManager, MemoryReflectionResult } from './affect.js'
+import { isGroupAllowedByConfig } from './chat-delivery.js'
+import {
+  buildMediaResolveFileId,
+  createSkippedScanOutcome,
+  executeActiveScanTurn,
+  executeDirectReplyTurn,
+  executeLurkScanTurn,
+  type ChatScanPipelineDeps,
+  type ScanOutcome,
+} from './chat-scan-pipeline.js'
+import { extractRichMessageContent, type ExtractedMessageContent } from './forward.js'
+import { getPreferredDisplayName, resolveSessionIdentity } from './identity.js'
+import { GroupPresenceManager, type GroupPresenceRecord } from './presence.js'
 import type { StickerManager } from './stickers.js'
 
+export type { ScanOutcome }
+
+const DEFAULT_SPEAKER_NAME = '群友'
+const QQ_OPENID_HEX_REGEX = /^[0-9A-F]{32}$/i
+const LG_COMMAND_PREFIX_REGEX = /^[!/／]?\s*lg(?:\s|$)/i
+const IMAGE_REF_PATTERN =
+  /图|截图|照片|表情包|画|转发|聊天记录|记录|总结|分析|看.{0,4}(?:这|那|上|刚)|评价|什么意思|怎么看/
+const COLLAPSE_WHITESPACE_REGEX = /\s+/g
+const BRACKET_WRAPPER_REGEX = /^\[|\]$/g
+const INLINE_BRACKET_TAG_REGEX = /\[[^\]]+\]/g
+
+const MEDIA_RECOVERY_WINDOW_MS = 5 * 60_000
+const MAX_RECENT_MEDIA_PER_SCOPE = 12
+const MAX_RECENT_FORWARDS_PER_SCOPE = 6
+const MAX_COLLECTED_FORWARDS_PER_SCAN = 2
+const MAX_CACHED_SCOPES = 200
+const QUOTE_PREVIEW_MAX_CHARS = 80
+const FORWARD_SUMMARY_MAX_CHARS = 400
+const MIN_PASSIVE_REPLY_CHARS = 4
+const MIN_ACTIVE_DEBOUNCE_MS = 50
+const CROSS_BOT_DEDUPE_TTL_MS = 8_000
+const CROSS_BOT_DEDUPE_PRUNE_THRESHOLD = 120
+const FINGERPRINT_TEXT_MAX_CHARS = 120
+const FINGERPRINT_FORWARD_MAX_CHARS = 60
+const STICKER_MAX_COLLECT_BYTES = 4 * 1024 * 1024
+const STICKER_CONTEXT_TAG_MAX_CHARS = 10
+const ERROR_PREVIEW_MAX_CHARS = 140
+
+/**
+ * Shared mutable plugin runtime state referenced by chat, event, and command handlers.
+ */
 export interface ChatRuntimeState {
   config: Config
   filePresets: Map<string, PersonaPreset>
-  groupOverrides: Map<string, GroupPersonaOverride>
+  workspaces?: WorkspaceConfigManager
 }
 
-export function extractReadableText(elements: h[], selfId?: string): string {
+interface RecentGroupMedia {
+  messageId?: string
+  timestamp: number
+  media: IncomingMediaRef[]
+}
+
+interface RecentGroupForward {
+  messageId?: string
+  timestamp: number
+  transcript: string
+}
+
+interface PendingActiveBatch {
+  timer: ReturnType<typeof setTimeout>
+  firstQueuedAt: number
+  latestMessageId?: string
+  latestUserId?: string
+}
+
+interface ExplicitTriggerMatch {
+  isMatched: boolean
+  reason?: string
+  cleanInput: string
+  note?: string
+}
+
+function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
+  if (!map.has(key) && map.size >= maxSize) {
+    const oldestKey = map.keys().next().value
+    if (oldestKey !== undefined) map.delete(oldestKey)
+  }
+  map.set(key, value)
+}
+
+function getPersonaNames(persona: Pick<PersonaConfig, 'name' | 'aliases'>): string[] {
+  return [persona.name, ...persona.aliases].map((name) => name.trim()).filter(Boolean)
+}
+
+function extractReadableText(elements: h[], selfId?: string): string {
   const parts: string[] = []
-  const visit = (nodes: h[]) => {
+  const visitNodes = (nodes: h[]) => {
     for (const node of nodes) {
       if (node.type === 'text') {
         parts.push(String(node.attrs?.content ?? ''))
       } else if (node.type === 'at') {
-        const id = String(node.attrs?.id ?? '')
-        if (id && id === selfId) continue
-        const name = node.attrs?.name ? String(node.attrs.name) : id
-        if (name) parts.push(`@${name}`)
+        const mentionId = String(node.attrs?.id ?? '')
+        if (mentionId && mentionId === selfId) continue
+        const mentionName = node.attrs?.name ? String(node.attrs.name) : mentionId
+        if (mentionName) parts.push(`@${mentionName}`)
       } else if (node.type === 'img' || node.type === 'image') {
         parts.push('[图片]')
       } else if (node.type === 'mface' || node.type === 'marketface') {
         parts.push('[表情包]')
       } else if (node.type === 'face') {
-        const name = node.attrs?.name ? String(node.attrs.name) : ''
-        parts.push(name ? `[表情:${name}]` : '[表情]')
+        const faceName = node.attrs?.name ? String(node.attrs.name) : ''
+        parts.push(faceName ? `[表情:${faceName}]` : '[表情]')
       } else if (node.type === 'audio' || node.type === 'voice') {
         parts.push('[语音]')
       } else if (node.type === 'video') {
@@ -46,109 +131,195 @@ export function extractReadableText(elements: h[], selfId?: string): string {
       } else if (node.type === 'forward') {
         parts.push('[合并转发聊天记录]')
       } else if (node.children?.length) {
-        visit(node.children)
+        visitNodes(node.children)
       }
     }
   }
-  visit(elements)
-  return parts.join('').replace(/\s+/g, ' ').trim()
+  visitNodes(elements)
+  return parts.join('').replace(COLLAPSE_WHITESPACE_REGEX, ' ').trim()
 }
 
+/**
+ * Resolves the effective persona and language style for `scopeId`, delegating to
+ * `WorkspaceConfigManager` when present or `resolvePersonaAndStyleLayers` otherwise.
+ */
 export function resolveEffectivePersonaAndStyle(
   runtime: ChatRuntimeState,
   scopeId?: string,
 ): { persona: PersonaConfig; style: LanguageStyleConfig } {
-  const { config, filePresets, groupOverrides } = runtime
-
-  let persona: PersonaConfig = {
-    name: config.persona.name,
-    aliases: [...config.persona.aliases],
-    description: config.persona.description,
-    personality: config.persona.personality,
-    scenario: config.persona.scenario,
-    systemPrompt: config.persona.systemPrompt,
-    postHistoryInstructions: config.persona.postHistoryInstructions,
-    exampleDialogues: [...config.persona.exampleDialogues],
+  if (runtime.workspaces) {
+    return runtime.workspaces.resolvePersonaAndStyle(scopeId)
   }
-
-  let style: LanguageStyleConfig = {
-    name: config.style.name,
-    tone: config.style.tone,
-    verbosity: config.style.verbosity,
-    maxCharsHint: config.style.maxCharsHint,
-    catchphrases: [...config.style.catchphrases],
-    avoidPhrases: [...config.style.avoidPhrases],
-    formattingRules: config.style.formattingRules,
-    antiAiCliché: config.style.antiAiCliché,
-    multiBubbleDelimiter: config.style.multiBubbleDelimiter || undefined,
-  }
-
-  const applyPresetById = (presetId?: string) => {
-    if (!presetId || presetId === 'custom') return
-    const preset = filePresets.get(presetId) ?? BUILTIN_PERSONA_PRESETS[presetId]
-    if (!preset) return
-    persona = { ...persona, ...preset.persona }
-    if (preset.style) style = { ...style, ...preset.style }
-  }
-
-  const applyStylePresetById = (stylePresetId?: string) => {
-    if (!stylePresetId || stylePresetId === 'custom') return
-    const preset = BUILTIN_STYLE_PRESETS[stylePresetId]
-    if (preset) style = { ...style, ...preset }
-  }
-
-  applyPresetById(config.persona.preset)
-  applyStylePresetById(config.style.preset)
-
-  const override = scopeId ? groupOverrides.get(scopeId) : undefined
-  if (override) {
-    applyPresetById(override.presetId)
-    if (override.persona) persona = { ...persona, ...override.persona }
-    if (override.style) style = { ...style, ...override.style }
-  }
-
-  return { persona, style }
+  return resolvePersonaAndStyleLayers({
+    basePersona: runtime.config.persona,
+    baseStyle: runtime.config.style,
+    globalPersonaPresetId: runtime.config.persona.preset,
+    globalStylePresetId: runtime.config.style.preset,
+    filePresets: runtime.filePresets,
+  })
 }
 
-function getScopeId(session: Session): string {
-  if (!session.isDirect && session.guildId) return `group:${session.guildId}`
-  if (!session.isDirect && session.channelId) return `channel:${session.channelId}`
-  return `direct:${session.userId ?? session.channelId ?? 'unknown'}`
+/**
+ * Checks whether the current bot platform and bot account ID are permitted by chat allow/block lists.
+ */
+export function isBotAllowedByConfig(
+  session: Pick<Session, 'platform' | 'selfId' | 'bot'>,
+  chatConfig: Pick<Config['chat'], 'allowPlatforms' | 'blockPlatforms' | 'allowBots' | 'blockBots'>,
+): boolean {
+  const platform = String(session.platform || session.bot?.platform || '').trim().toLowerCase()
+  const selfId = String(session.selfId || session.bot?.selfId || '').trim()
+  const sid = String(session.bot?.sid || (platform && selfId ? `${platform}:${selfId}` : '')).trim()
+
+  const blockPlatforms = chatConfig.blockPlatforms
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+  if (platform && blockPlatforms.includes(platform)) return false
+
+  const allowPlatforms = chatConfig.allowPlatforms
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean)
+  if (allowPlatforms.length > 0 && (!platform || !allowPlatforms.includes(platform))) return false
+
+  const blockBots = chatConfig.blockBots.map((entry) => entry.trim()).filter(Boolean)
+  if (blockBots.length > 0 && (blockBots.includes(sid) || blockBots.includes(selfId))) return false
+
+  const allowBots = chatConfig.allowBots.map((entry) => entry.trim()).filter(Boolean)
+  if (allowBots.length > 0 && !allowBots.includes(sid) && !allowBots.includes(selfId)) return false
+
+  return true
 }
 
-function getSpeakerName(session: Session): string {
+/**
+ * Resolves the canonical workspace scope ID (`group:...`, `channel:...`, or `direct:...`) for a session.
+ */
+export function resolveSessionScopeId(
+  session: Pick<Session, 'isDirect' | 'guildId' | 'channelId' | 'userId'>,
+  runtime?: ChatRuntimeState,
+): string {
+  const rawScopeId =
+    !session.isDirect && session.guildId
+      ? `group:${session.guildId}`
+      : !session.isDirect && session.channelId
+        ? `channel:${session.channelId}`
+        : `direct:${session.userId ?? session.channelId ?? 'unknown'}`
+  return runtime?.workspaces ? runtime.workspaces.resolveCanonicalScopeId(rawScopeId) : rawScopeId
+}
+
+/**
+ * Resolves a raw user ID (such as a QQ Official OpenID) to its canonical user ID via workspace aliases.
+ */
+export function resolveSessionUserId(userId: string, runtime?: ChatRuntimeState): string {
+  return runtime?.workspaces ? runtime.workspaces.resolveCanonicalUserId(userId) : userId
+}
+
+function getFallbackSpeakerName(session: Session): string {
   return (
     session.event.member?.nick?.trim() ||
     session.event.user?.nick?.trim() ||
     session.event.user?.name?.trim() ||
     session.userId ||
-    '群友'
+    DEFAULT_SPEAKER_NAME
   )
 }
 
-function cleanModelReply(rawText: string, charName: string): string {
-  let text = rawText.trim()
-  const escaped = charName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  text = text.replace(new RegExp(`^${escaped}(?:\\(你\\))?\\s*[:：]\\s*`), '')
-  // Strip accidental local file markdown links like `[image_1.png](file:///C:/...)`
-  text = text.replace(/\[([^\]]+)\]\(file:\/\/\/[^)]+\)/gi, '$1')
-  return text.trim()
+function resolveDisplayGroupName(
+  session: Session,
+  canonicalGroupId?: string,
+): string | undefined {
+  if (session.event.guild?.name) return session.event.guild.name
+  // Suppress raw 32-character hex QQ Official OpenIDs from display names so prompts stay readable.
+  if (canonicalGroupId && !QQ_OPENID_HEX_REGEX.test(canonicalGroupId)) {
+    return `群 ${canonicalGroupId}`
+  }
+  const rawGroupId = session.guildId
+  if (rawGroupId && !QQ_OPENID_HEX_REGEX.test(rawGroupId)) {
+    return `群 ${rawGroupId}`
+  }
+  return undefined
 }
 
-interface RecentGroupMedia {
-  messageId?: string
-  userId: string
-  userName: string
-  timestamp: number
-  media: IncomingMediaRef[]
+function buildObservedMessageContent(
+  richContent: ExtractedMessageContent,
+  quoteAuthor?: string,
+): string {
+  const observedParts: string[] = []
+  if (richContent.quoteText) {
+    const authorPrefix = quoteAuthor ? `${quoteAuthor}：` : ''
+    observedParts.push(
+      `[引用 ${authorPrefix}${richContent.quoteText.slice(0, QUOTE_PREVIEW_MAX_CHARS)}]`,
+    )
+  }
+  if (richContent.text) {
+    observedParts.push(richContent.text)
+  } else if (richContent.media.length > 0) {
+    observedParts.push('[媒体消息]')
+  }
+  if (richContent.forwardTranscript) {
+    observedParts.push(
+      `[合并转发摘要(${richContent.forwardMessageCount}条)]\n${richContent.forwardTranscript.slice(0, FORWARD_SUMMARY_MAX_CHARS)}`,
+    )
+  }
+  return observedParts.join(' ').trim() || '[媒体消息]'
 }
 
-const IMAGE_REF_PATTERN = /图|截图|照片|表情包|画|看.{0,4}(?:这|那|上|刚)|评价|什么意思|怎么看/
+function buildCrossBotFingerprint(
+  rawText: string,
+  media: IncomingMediaRef[],
+  forwardTranscript?: string,
+): string {
+  const normalizedText = rawText
+    .replace(COLLAPSE_WHITESPACE_REGEX, ' ')
+    .trim()
+    .slice(0, FINGERPRINT_TEXT_MAX_CHARS)
+  if (normalizedText) return `text:${normalizedText}`
 
+  // When a message has no text (e.g. image-only or merged-forward-only), fingerprint its media/forward
+  // so two bots sharing the same canonical workspace do not double-process the same attachment.
+  if (forwardTranscript) {
+    return `fwd:${forwardTranscript.length}:${forwardTranscript.slice(0, FINGERPRINT_FORWARD_MAX_CHARS)}`
+  }
+  if (media.length > 0) {
+    const mediaKey = media
+      .slice(0, 3)
+      .map((item) => `${item.kind}:${item.fileId ?? item.url ?? item.label ?? ''}`)
+      .join(',')
+    return `media:${mediaKey}`
+  }
+  return ''
+}
+
+function collectCachedEntriesForMessages<T extends { messageId?: string; timestamp: number }>(
+  cached: T[] | undefined,
+  messages: WorkingMessage[],
+): T[] {
+  if (!cached || cached.length === 0 || messages.length === 0) return []
+  const messageIdSet = new Set(messages.map((message) => message.id).filter(Boolean))
+  const earliestTimestamp = messages.reduce(
+    (minTimestamp, message) => Math.min(minTimestamp, message.timestamp),
+    Infinity,
+  )
+  return cached.filter(
+    (entry) =>
+      (entry.messageId && messageIdSet.has(entry.messageId)) ||
+      entry.timestamp >= earliestTimestamp,
+  )
+}
+
+/**
+ * Coordinates incoming chat messages, working-memory observation, media/forward caching,
+ * presence state transitions (Lurking <-> Active), and delegated LLM scan/reply turns.
+ */
 export class GroupChatHandler {
+  readonly presence: GroupPresenceManager
+
   private readonly lastReplyAt = new Map<string, number>()
   private readonly busyScopes = new Set<string>()
+  private readonly hasUnreadInActive = new Set<string>()
+  private readonly pendingActiveBatches = new Map<string, PendingActiveBatch>()
   private readonly recentMediaCache = new Map<string, RecentGroupMedia[]>()
+  private readonly recentForwardCache = new Map<string, RecentGroupForward[]>()
+  private readonly recentIngressFingerprints = new Map<string, { at: number; botSid: string }>()
+  private readonly pipelineDeps: ChatScanPipelineDeps
 
   constructor(
     private readonly ctx: Context,
@@ -159,462 +330,999 @@ export class GroupChatHandler {
     private readonly mediaStager?: MediaStager,
     private readonly stickers?: StickerManager,
     private readonly rng: () => number = Math.random,
-  ) {}
-
-  register() {
-    this.ctx.on('bot/message', async (session, next) => {
-      if (!this.runtime.config.chat.enabled) return next()
-      const userId = session.userId
-      if (!userId || userId === session.selfId) return next()
-
-      const groupId = session.guildId
-      if (!session.isDirect && groupId && !this.isGroupAllowed(groupId)) {
-        return next()
-      }
-
-      const rich = await extractRichMessageContent({
-        elements: session.elements,
-        bot: session.bot,
-        selfId: session.selfId,
-        channelId: session.channelId ?? session.guildId,
-        quote: session.event.message?.quote,
-        readForwardMessages: this.runtime.config.chat.readForwardMessages,
-        maxForwardDepth: this.runtime.config.chat.maxForwardDepth,
-        maxForwardMessages: this.runtime.config.chat.maxForwardMessages,
-      })
-
-      const rawText = rich.text
-      if (!rawText && rich.media.length === 0 && !rich.forwardTranscript && !rich.quoteText) return next()
-
-      const scopeId = getScopeId(session)
-      const speakerName = getSpeakerName(session)
-      const groupName = session.event.guild?.name ?? (groupId ? `群 ${groupId}` : undefined)
-      const quoteAuthor = rich.quoteAuthor
-
-      // Cache incoming media references per group so follow-up replies ("评价上面那张图") can also see them!
-      const msgTimestamp = session.timestamp || Date.now()
-      if (rich.media.length > 0) {
-        const list = this.recentMediaCache.get(scopeId) ?? []
-        list.push({
-          messageId: session.messageId,
-          userId,
-          userName: speakerName,
-          timestamp: msgTimestamp,
-          media: rich.media.map((m) => ({
-            ...m,
-            source: m.source ?? `近期群聊·${speakerName}`,
-          })),
-        })
-        this.recentMediaCache.set(scopeId, list.slice(-8))
-      }
-
-      // If user quoted a message whose ID is in our recentMediaCache and quote didn't include inline URLs, recover its media!
-      const quoteId =
-        typeof session.event.message?.quote?.id === 'string'
-          ? session.event.message.quote.id
-          : session.elements.find((e) => e.type === 'quote')?.attrs?.id
-            ? String(session.elements.find((e) => e.type === 'quote')!.attrs!.id)
-            : undefined
-
-      const effectiveMedia: IncomingMediaRef[] = [...rich.media]
-      if (effectiveMedia.length === 0) {
-        const cached = this.recentMediaCache.get(scopeId) ?? []
-        const now = Date.now()
-        const matchedQuoted = quoteId ? cached.find((c) => c.messageId === quoteId) : undefined
-        if (matchedQuoted) {
-          effectiveMedia.push(...matchedQuoted.media)
-        } else if (IMAGE_REF_PATTERN.test(rawText)) {
-          // Recover the most recent image posted in the last 3 minutes when the user refers to it
-          const recent = [...cached].reverse().find((c) => now - c.timestamp <= 3 * 60_000)
-          if (recent) {
-            effectiveMedia.push(...recent.media.slice(0, 2))
-          }
-        }
-      }
-
-      const observedContent = rich.forwardTranscript
-        ? `${rawText}\n[合并转发摘要(${rich.forwardMessageCount}条)]\n${rich.forwardTranscript.slice(0, 400)}`
-        : rawText || '[媒体消息]'
-
-      // Observe every message into working memory so the bot tracks group context even when silent
-      await this.memory.observeMessage(
-        scopeId,
-        {
-          id: session.messageId,
-          userId,
-          userName: speakerName,
-          content: observedContent,
-          timestamp: session.timestamp || Date.now(),
-          replyToUser: quoteAuthor,
-        },
-        { groupName },
+    presenceManager?: GroupPresenceManager,
+    private readonly affect?: AffectManager,
+  ) {
+    this.presence =
+      presenceManager ??
+      new GroupPresenceManager(
+        runtime.config.presence,
+        runtime.workspaces ? (scopeId) => runtime.workspaces!.resolvePresence(scopeId) : undefined,
       )
 
-      // Optional auto-collection of incoming group stickers into the local sticker library
-      if (this.runtime.config.chat.autoCollectStickers && rich.hasSticker && this.mediaStager && this.stickers) {
-        const incomingStickers = rich.media.filter((m) => m.kind === 'sticker').slice(0, 1)
-        if (incomingStickers.length > 0) {
-          void this.collectIncomingSticker(session, incomingStickers[0], rawText).catch(() => {})
-        }
-      }
-
-      // Let slash commands pass through untouched to the commands service
-      const stripped = session.stripped.content.trim()
-      if (/^[!/／]?\s*lg(?:\s|$)/i.test(stripped)) {
-        return next()
-      }
-
-      const { persona, style } = resolveEffectivePersonaAndStyle(this.runtime, scopeId)
-      const trigger = this.shouldReply(session, rawText, persona, rich.forwardMessageCount > 0)
-      if (!trigger.shouldReply) {
-        return next()
-      }
-
-      const now = Date.now()
-      const last = this.lastReplyAt.get(scopeId) ?? 0
-      if (
-        !session.isDirect &&
-        !trigger.explicit &&
-        now - last < this.runtime.config.chat.cooldownMs
-      ) {
-        return next()
-      }
-      if (this.busyScopes.has(scopeId)) {
-        return next()
-      }
-
-      this.busyScopes.add(scopeId)
-      try {
-        await this.generateAndSendReply({
-          session,
-          scopeId,
-          groupName,
-          userId,
-          speakerName,
-          cleanInput: trigger.cleanInput || rawText || '[发送了媒体/表情包]',
-          replyToUser: quoteAuthor,
-          quoteText: rich.quoteText,
-          persona,
-          style,
-          media: effectiveMedia,
-          forwardTranscript: rich.forwardTranscript,
-        })
-        this.lastReplyAt.set(scopeId, Date.now())
-      } catch (error) {
-        this.ctx.logger('lucky-gemini').error('Failed to generate reply:', error)
-        if (trigger.explicit) {
-          const msg = error instanceof Error ? error.message : String(error)
-          await session.reply(h.text(`（agy-cli 暂时开小差了：${msg.slice(0, 140)}）`))
-        }
-      } finally {
-        this.busyScopes.delete(scopeId)
-      }
-    })
-  }
-
-  private async collectIncomingSticker(
-    session: Session,
-    ref: IncomingMediaRef,
-    contextText: string,
-  ) {
-    if (!this.mediaStager || !this.stickers) return
-    const internal = internalOf(session.bot, 'luckylillia')
-    const staged = await this.mediaStager.stage([ref], {
-      maxFiles: 1,
-      maxBytesPerFile: 4 * 1024 * 1024,
-      resolveFileId: internal?.getImage
-        ? async (fileId) => (await internal.getImage({ file: fileId }).catch(() => undefined))
-        : undefined,
-    })
-    try {
-      const first = staged.files[0]
-      if (!first) return
-      const bytes = new Uint8Array(await readFile(first.localPath))
-      const label = ref.label && ref.label !== '表情包' ? ref.label.replace(/^\[|\]$/g, '') : ''
-      const tags = [label, contextText.replace(/\[[^\]]+\]/g, '').trim().slice(0, 10)].filter(Boolean)
-      await this.stickers.addFromBytes({
-        bytes,
-        name: label || '群友表情包',
-        tags: tags.length > 0 ? tags : ['群聊收录'],
-        emotion: '通用',
-        description: label ? `从群聊收录：${label}` : '从群聊自动收录的表情包',
-        mime: first.mime,
-        source: 'collected',
-        maxStickers: this.runtime.config.chat.maxCollectedStickers,
-      })
-    } finally {
-      await staged.cleanup()
+    this.pipelineDeps = {
+      ctx: this.ctx,
+      runtime: this.runtime,
+      driver: this.driver,
+      lorebook: this.lorebook,
+      memory: this.memory,
+      presence: this.presence,
+      mediaStager: this.mediaStager,
+      stickers: this.stickers,
+      affect: this.affect,
+      busyScopes: this.busyScopes,
+      hasUnreadInActive: this.hasUnreadInActive,
+      resolveScopeConfig: (scopeId) => this.resolveScopeConfig(scopeId),
+      collectMediaForMessages: (scopeId, messages) => this.collectMediaForMessages(scopeId, messages),
+      collectForwardForMessages: (scopeId, messages) =>
+        this.collectForwardForMessages(scopeId, messages),
+      mergeMediaRefs: (primary, secondary) => this.mergeMediaRefs(primary, secondary),
+      recordLastReplyAt: (scopeId, nowMs) => this.recordLastReplyAt(scopeId, nowMs),
+      cancelPendingActiveBatch: (scopeId) => this.cancelPendingActiveBatch(scopeId),
+      drainUnreadActiveScan: (scopeId) => this.drainUnreadActiveScan(scopeId),
     }
   }
 
-  private isGroupAllowed(groupId: string): boolean {
-    const { allowGroups, blockGroups } = this.runtime.config.chat
-    if (blockGroups.includes(groupId)) return false
-    if (allowGroups.length > 0 && !allowGroups.includes(groupId)) return false
+  private resolveScopeConfig(scopeId?: string): ResolvedWorkspaceConfig {
+    if (this.runtime.workspaces) {
+      return this.runtime.workspaces.resolve(scopeId)
+    }
+    const { persona, style } = resolveEffectivePersonaAndStyle(this.runtime, scopeId)
+    return {
+      scopeId,
+      hasOverride: false,
+      overrideKeys: [],
+      chat: this.runtime.config.chat,
+      presence: this.runtime.config.presence,
+      affect: this.runtime.config.affect,
+      memory: this.runtime.config.memory,
+      persona,
+      style,
+    }
+  }
+
+  /**
+   * Registers the `bot/message` middleware and lifecycle disposal hook on the Cordis context.
+   */
+  register(): void {
+    this.ctx.effect(() => () => {
+      this.dispose()
+    })
+
+    this.ctx.on('bot/message', async (session, next) => {
+      const wasHandled = await this.handleIncomingMessage(session)
+      if (!wasHandled) return next()
+    })
+  }
+
+  /**
+   * Cancels all pending active batch timers and clears transient unread flags.
+   */
+  dispose(): void {
+    for (const batch of this.pendingActiveBatches.values()) {
+      clearTimeout(batch.timer)
+    }
+    this.pendingActiveBatches.clear()
+    this.hasUnreadInActive.clear()
+  }
+
+  /**
+   * Evicts all per-scope transient caches (media, forward, cooldown, pending batch) for `scopeId`.
+   */
+  clearScopeCaches(scopeId: string): void {
+    this.cancelPendingActiveBatch(scopeId)
+    this.hasUnreadInActive.delete(scopeId)
+    this.lastReplyAt.delete(scopeId)
+    this.recentMediaCache.delete(scopeId)
+    this.recentForwardCache.delete(scopeId)
+  }
+
+  /**
+   * Checks all active groups for idle timeout and transitions expired ones back to lurking.
+   */
+  checkActiveIdleTimeouts(nowMs = Date.now()): string[] {
+    // Capture which active groups had unanswered cold revives before transitioning them.
+    const pendingColdReviveScopes = new Set<string>()
+    for (const record of this.presence.listRecords()) {
+      if (
+        record.mode === 'active' &&
+        record.consecutiveColdRevives > 0 &&
+        record.lastBotReplyAt >= record.lastHumanMessageAt
+      ) {
+        pendingColdReviveScopes.add(record.scopeId)
+      }
+    }
+
+    const expiredScopes = this.presence.checkActiveIdleTimeouts(nowMs)
+    for (const scopeId of expiredScopes) {
+      this.cancelPendingActiveBatch(scopeId)
+      this.hasUnreadInActive.delete(scopeId)
+      const scopeAffectConfig = this.resolveScopeConfig(scopeId).affect
+      if (pendingColdReviveScopes.has(scopeId) && this.affect && scopeAffectConfig.enabled) {
+        const record = this.presence.get(scopeId)
+        void this.affect
+          .recordInteractionEvent({
+            scopeId,
+            groupName: record?.groupName,
+            kind: 'ignored_cold_revive',
+            thought: '刚才主动出来开了个话题但好像没人搭理，稍微有点小尴尬',
+            nowMs,
+          })
+          .catch(() => {})
+      }
+      this.ctx
+        .logger('lucky-gemini')
+        .info(`Group ${scopeId} idle timeout reached -> transitioned active -> lurking`)
+    }
+    return expiredScopes
+  }
+
+  /**
+   * Runs one periodic lurking tick:
+   * 1. Transitions any idle active groups back to lurking.
+   * 2. Rolls circadian + weekly + boredom + mood/interest scan probability for every lurking group.
+   * 3. Executes short-context lurking scans for selected groups.
+   */
+  async runLurkTick(
+    nowMs = Date.now(),
+    options: { shouldRespectGroupInterval?: boolean } = {},
+  ): Promise<Array<{ scopeId: string; outcome: ScanOutcome }>> {
+    this.checkActiveIdleTimeouts(nowMs)
+
+    // Warm up per-group affect frequency multipliers for lurking groups whose chat + presence are enabled.
+    const affectMultipliers = new Map<string, number>()
+    for (const record of this.presence.listRecords()) {
+      if (record.mode !== 'lurking') continue
+      const scopeCfg = this.resolveScopeConfig(record.scopeId)
+      if (!scopeCfg.chat.enabled || !scopeCfg.presence.enabled) continue
+      if (this.affect && scopeCfg.affect.enabled) {
+        const view = await this.affect.getEffectiveView(record.scopeId, nowMs)
+        affectMultipliers.set(record.scopeId, view.frequencyMultiplier)
+      }
+    }
+
+    const candidates = this.presence.evaluateLurkTick(
+      nowMs,
+      this.rng,
+      (scopeId) => this.busyScopes.has(scopeId) || !this.resolveScopeConfig(scopeId).chat.enabled,
+      (scopeId) => affectMultipliers.get(scopeId) ?? 1.0,
+      { shouldRespectGroupInterval: options.shouldRespectGroupInterval },
+    )
+
+    const results: Array<{ scopeId: string; outcome: ScanOutcome }> = []
+    for (const { record } of candidates) {
+      const outcome = await executeLurkScanTurn(this.pipelineDeps, record, nowMs)
+      results.push({ scopeId: record.scopeId, outcome })
+    }
+    return results
+  }
+
+  /**
+   * Triggers an out-of-chat memory reminiscence cycle that naturally evolves mood & interest over time.
+   */
+  async runMemoryReflection(scopeId?: string, nowMs = Date.now()): Promise<MemoryReflectionResult> {
+    if (!this.affect) {
+      return {
+        hasReflected: false,
+        memoryIds: [],
+        groupMoodDelta: 0,
+        groupInterestDelta: 0,
+        globalMoodDelta: 0,
+        globalInterestDelta: 0,
+        modeUsed: 'heuristic',
+      }
+    }
+    const { persona } = resolveEffectivePersonaAndStyle(this.runtime, scopeId)
+    return this.affect.runMemoryReflectionCycle({
+      memory: this.memory,
+      scopeId,
+      persona,
+      nowMs,
+      rng: this.rng,
+    })
+  }
+
+  /**
+   * Manually triggers a lurking short-context scan for a specific group (used by `/lg mode scan` & tests).
+   */
+  async triggerLurkScanForGroup(scopeId: string, nowMs = Date.now()): Promise<ScanOutcome> {
+    const record = this.presence.get(scopeId)
+    if (!record) {
+      return createSkippedScanOutcome('lurking', 'group_not_observed')
+    }
+    return executeLurkScanTurn(this.pipelineDeps, record, nowMs)
+  }
+
+  private async handleIncomingMessage(session: Session): Promise<boolean> {
+    if (!this.shouldAcceptSessionMessage(session)) return false
+
+    const scopeId = resolveSessionScopeId(session, this.runtime)
+    const canonicalUserId = resolveSessionUserId(session.userId!, this.runtime)
+    const canonicalGroupId = scopeId.startsWith('group:')
+      ? scopeId.slice('group:'.length)
+      : session.guildId
+
+    if (!session.isDirect && !this.isGroupAllowedForSession(canonicalGroupId, session.guildId)) {
+      return false
+    }
+
+    const scopeCfg = this.resolveScopeConfig(scopeId)
+    if (!scopeCfg.chat.enabled || (session.isDirect && !scopeCfg.chat.replyInPrivate)) {
+      return false
+    }
+
+    const richContent = await extractRichMessageContent({
+      elements: session.elements,
+      bot: session.bot,
+      selfId: session.selfId,
+      channelId: session.channelId ?? session.guildId,
+      messageId: session.messageId,
+      quote: session.event.message?.quote,
+      readForwardMessages: this.runtime.config.chat.readForwardMessages,
+      maxForwardDepth: this.runtime.config.chat.maxForwardDepth,
+      maxForwardMessages: this.runtime.config.chat.maxForwardMessages,
+    })
+
+    if (
+      !richContent.text &&
+      richContent.media.length === 0 &&
+      !richContent.forwardTranscript &&
+      !richContent.quoteText
+    ) {
+      return false
+    }
+
+    const senderIdentity = await resolveSessionIdentity(session, canonicalUserId)
+    const speakerName = getPreferredDisplayName(senderIdentity, getFallbackSpeakerName(session))
+    const groupName = resolveDisplayGroupName(session, canonicalGroupId)
+    const messageTimestamp = session.timestamp || Date.now()
+
+    // Deduplicate identical messages delivered concurrently by two bots mapped to the same canonical scope.
+    if (
+      this.isCrossBotDuplicate(
+        scopeId,
+        canonicalUserId,
+        richContent,
+        session.bot.sid,
+        messageTimestamp,
+      )
+    ) {
+      return false
+    }
+
+    const quoteElement = session.elements.find((element) => element.type === 'quote')
+    const quoteId =
+      typeof session.event.message?.quote?.id === 'string'
+        ? session.event.message.quote.id
+        : quoteElement?.attrs?.id
+          ? String(quoteElement.attrs.id)
+          : undefined
+
+    const { effectiveMedia, effectiveForwardTranscript } = this.cacheAndRecoverRichContext({
+      scopeId,
+      messageId: session.messageId,
+      speakerName,
+      messageTimestamp,
+      richContent,
+      quoteId,
+    })
+
+    const observedContent = buildObservedMessageContent(richContent, richContent.quoteAuthor)
+    await this.observeIncomingMessage({
+      session,
+      scopeId,
+      groupName,
+      senderIdentity,
+      speakerName,
+      observedContent,
+      messageTimestamp,
+      richContent,
+      scopeCfg,
+    })
+
+    // Branch A: Private / Direct Chat OR Legacy Mode (`presence.enabled === false`)
+    if (session.isDirect || !scopeCfg.presence.enabled) {
+      return this.handleDirectOrLegacyMessage({
+        session,
+        scopeId,
+        groupName,
+        canonicalUserId,
+        senderIdentity,
+        speakerName,
+        richContent,
+        effectiveMedia,
+        effectiveForwardTranscript,
+        scopeCfg,
+      })
+    }
+
+    // Branch B: Human-Like Dual-State Group Chat (Lurking <-> Active)
+    return this.handleDualStateGroupMessage({
+      session,
+      scopeId,
+      groupName,
+      canonicalUserId,
+      speakerName,
+      richContent,
+      quoteId,
+      messageTimestamp,
+      effectiveMedia,
+      effectiveForwardTranscript,
+      scopeCfg,
+    })
+  }
+
+  private shouldAcceptSessionMessage(session: Session): boolean {
+    if (!this.runtime.config.chat.enabled || !isBotAllowedByConfig(session, this.runtime.config.chat)) {
+      return false
+    }
+    const rawUserId = session.userId
+    if (!rawUserId || rawUserId === session.selfId || session.event.user?.is_bot) {
+      return false
+    }
+    // Ignore messages sent by ANY other bot account on this LLBot instance to prevent cross-bot echo loops.
+    if (this.ctx.bots) {
+      for (const registeredBot of this.ctx.bots) {
+        if (registeredBot.selfId && registeredBot.selfId === rawUserId) return false
+      }
+    }
+    // Let `/lg` commands pass through BEFORE observing into memory so commands never create ghost workspaces.
+    if (LG_COMMAND_PREFIX_REGEX.test(session.stripped.content.trim())) {
+      return false
+    }
     return true
   }
 
-  private shouldReply(
+  private isGroupAllowedForSession(canonicalGroupId?: string, rawGroupId?: string): boolean {
+    const primaryGroupId = canonicalGroupId ?? rawGroupId
+    if (!primaryGroupId) return true
+    if (isGroupAllowedByConfig(primaryGroupId, this.runtime.config.chat)) return true
+    return Boolean(rawGroupId && isGroupAllowedByConfig(rawGroupId, this.runtime.config.chat))
+  }
+
+  private cacheAndRecoverRichContext(params: {
+    scopeId: string
+    messageId?: string
+    speakerName: string
+    messageTimestamp: number
+    richContent: ExtractedMessageContent
+    quoteId?: string
+  }): { effectiveMedia: IncomingMediaRef[]; effectiveForwardTranscript?: string } {
+    const { scopeId, messageId, speakerName, messageTimestamp, richContent, quoteId } = params
+
+    if (richContent.media.length > 0) {
+      const existingMedia = this.recentMediaCache.get(scopeId) ?? []
+      const nextMedia = [
+        ...existingMedia,
+        {
+          messageId,
+          timestamp: messageTimestamp,
+          media: richContent.media.map((mediaRef) => ({
+            ...mediaRef,
+            source: mediaRef.source ?? `近期群聊·${speakerName}`,
+          })),
+        },
+      ].slice(-MAX_RECENT_MEDIA_PER_SCOPE)
+      setBoundedMapEntry(this.recentMediaCache, scopeId, nextMedia, MAX_CACHED_SCOPES)
+    }
+
+    if (richContent.forwardTranscript) {
+      const existingForwards = this.recentForwardCache.get(scopeId) ?? []
+      const nextForwards = [
+        ...existingForwards,
+        {
+          messageId,
+          timestamp: messageTimestamp,
+          transcript: richContent.forwardTranscript,
+        },
+      ].slice(-MAX_RECENT_FORWARDS_PER_SCOPE)
+      setBoundedMapEntry(this.recentForwardCache, scopeId, nextForwards, MAX_CACHED_SCOPES)
+    }
+
+    const effectiveMedia: IncomingMediaRef[] = [...richContent.media]
+    let effectiveForwardTranscript = richContent.forwardTranscript
+    const recoveryNowMs = Date.now()
+    const isReferencingRecentMedia = IMAGE_REF_PATTERN.test(richContent.text)
+
+    if (effectiveMedia.length === 0) {
+      const cachedMedia = this.recentMediaCache.get(scopeId) ?? []
+      const quotedMedia = quoteId
+        ? cachedMedia.find((entry) => entry.messageId === quoteId)
+        : undefined
+      if (quotedMedia) {
+        effectiveMedia.push(...quotedMedia.media)
+      } else if (isReferencingRecentMedia) {
+        const recentEntry = [...cachedMedia]
+          .reverse()
+          .find((entry) => recoveryNowMs - entry.timestamp <= MEDIA_RECOVERY_WINDOW_MS)
+        if (recentEntry) {
+          effectiveMedia.push(...recentEntry.media.slice(0, this.runtime.config.agy.maxMediaPerTurn))
+        }
+      }
+    }
+
+    if (!effectiveForwardTranscript) {
+      const cachedForwards = this.recentForwardCache.get(scopeId) ?? []
+      const quotedForward = quoteId
+        ? cachedForwards.find((entry) => entry.messageId === quoteId)
+        : undefined
+      if (quotedForward) {
+        effectiveForwardTranscript = quotedForward.transcript
+      } else if (isReferencingRecentMedia) {
+        const recentForward = [...cachedForwards]
+          .reverse()
+          .find((entry) => recoveryNowMs - entry.timestamp <= MEDIA_RECOVERY_WINDOW_MS)
+        if (recentForward) {
+          effectiveForwardTranscript = recentForward.transcript
+        }
+      }
+    }
+
+    return { effectiveMedia, effectiveForwardTranscript }
+  }
+
+  private async observeIncomingMessage(params: {
+    session: Session
+    scopeId: string
+    groupName?: string
+    senderIdentity: UserIdentity
+    speakerName: string
+    observedContent: string
+    messageTimestamp: number
+    richContent: ExtractedMessageContent
+    scopeCfg: ResolvedWorkspaceConfig
+  }): Promise<void> {
+    const {
+      session,
+      scopeId,
+      groupName,
+      senderIdentity,
+      speakerName,
+      observedContent,
+      messageTimestamp,
+      richContent,
+      scopeCfg,
+    } = params
+
+    // Observe every message into working memory so the bot tracks group context even when lurking.
+    await this.memory.observeMessage(
+      scopeId,
+      {
+        id: session.messageId,
+        userId: senderIdentity.userId,
+        userName: speakerName,
+        userNick: senderIdentity.userNick,
+        groupNick: senderIdentity.groupNick,
+        content: observedContent,
+        timestamp: messageTimestamp,
+        replyToUser: richContent.quoteAuthor,
+        ...(richContent.quoteIdentity ? { replyToIdentity: richContent.quoteIdentity } : {}),
+        ...(richContent.forwardIdentities.length > 0
+          ? { forwardIdentities: richContent.forwardIdentities }
+          : {}),
+        ...(richContent.mentionedIdentities.length > 0
+          ? { mentionedIdentities: richContent.mentionedIdentities }
+          : {}),
+      },
+      { groupName },
+    )
+
+    // Optional auto-collection of incoming group stickers into the local sticker library.
+    if (
+      this.runtime.config.chat.autoCollectStickers &&
+      richContent.hasSticker &&
+      this.mediaStager &&
+      this.stickers
+    ) {
+      const incomingSticker = richContent.media.find((mediaRef) => mediaRef.kind === 'sticker')
+      if (incomingSticker) {
+        void this.collectIncomingSticker(
+          session,
+          incomingSticker,
+          richContent.text,
+          this.mediaStager,
+          this.stickers,
+        ).catch(() => {})
+      }
+    }
+
+    // Passively sense group atmosphere & update per-group + global mood/interest.
+    if (!session.isDirect && this.affect && scopeCfg.affect.enabled) {
+      const personaNames = getPersonaNames(scopeCfg.persona)
+      const lowerContent = observedContent.toLowerCase()
+      const hasPersonaMention =
+        Boolean(session.stripped.atSelf) ||
+        personaNames.some((name) => lowerContent.includes(name.toLowerCase()))
+      await this.affect.observeGroupMessage({
+        scopeId,
+        groupName,
+        content: observedContent,
+        mentionsPersona: hasPersonaMention,
+        personaKeywords: personaNames,
+        nowMs: messageTimestamp,
+      })
+    }
+  }
+
+  private async handleDirectOrLegacyMessage(params: {
+    session: Session
+    scopeId: string
+    groupName?: string
+    canonicalUserId: string
+    senderIdentity: UserIdentity
+    speakerName: string
+    richContent: ExtractedMessageContent
+    effectiveMedia: IncomingMediaRef[]
+    effectiveForwardTranscript?: string
+    scopeCfg: ResolvedWorkspaceConfig
+  }): Promise<boolean> {
+    const {
+      session,
+      scopeId,
+      groupName,
+      canonicalUserId,
+      senderIdentity,
+      speakerName,
+      richContent,
+      effectiveMedia,
+      effectiveForwardTranscript,
+      scopeCfg,
+    } = params
+
+    const trigger = this.evaluateLegacyReplyTrigger(
+      session,
+      richContent.text,
+      scopeCfg.persona,
+      richContent.forwardMessageCount > 0,
+      scopeCfg.chat,
+    )
+    if (!trigger.shouldReply) return false
+
+    const nowMs = Date.now()
+    const lastRepliedAt = this.lastReplyAt.get(scopeId) ?? 0
+    const isCooldownBlocked =
+      !session.isDirect && !trigger.isExplicit && nowMs - lastRepliedAt < scopeCfg.chat.cooldownMs
+    if (isCooldownBlocked || this.busyScopes.has(scopeId)) return false
+
+    this.busyScopes.add(scopeId)
+    try {
+      await executeDirectReplyTurn(this.pipelineDeps, {
+        session,
+        scopeId,
+        groupName,
+        userId: canonicalUserId,
+        identity: senderIdentity,
+        speakerName,
+        cleanInput: trigger.cleanInput || richContent.text || '[发送了媒体/表情包]',
+        replyToUser: richContent.quoteAuthor,
+        replyToIdentity: richContent.quoteIdentity,
+        quoteText: richContent.quoteText,
+        persona: scopeCfg.persona,
+        style: scopeCfg.style,
+        media: effectiveMedia,
+        forwardTranscript: effectiveForwardTranscript,
+        forwardIdentities: richContent.forwardIdentities,
+        mentionedIdentities: richContent.mentionedIdentities,
+      })
+      this.recordLastReplyAt(scopeId, Date.now())
+    } catch (error) {
+      this.ctx.logger('lucky-gemini').error('Failed to generate reply:', error)
+      if (trigger.isExplicit) {
+        const errorMessage = error instanceof Error ? error.message : String(error)
+        await session.reply(
+          h.text(`（agy-cli 暂时开小差了：${errorMessage.slice(0, ERROR_PREVIEW_MAX_CHARS)}）`),
+        )
+      }
+    } finally {
+      this.busyScopes.delete(scopeId)
+    }
+    return true
+  }
+
+  private async handleDualStateGroupMessage(params: {
+    session: Session
+    scopeId: string
+    groupName?: string
+    canonicalUserId: string
+    speakerName: string
+    richContent: ExtractedMessageContent
+    quoteId?: string
+    messageTimestamp: number
+    effectiveMedia: IncomingMediaRef[]
+    effectiveForwardTranscript?: string
+    scopeCfg: ResolvedWorkspaceConfig
+  }): Promise<boolean> {
+    const {
+      session,
+      scopeId,
+      groupName,
+      canonicalUserId,
+      speakerName,
+      richContent,
+      quoteId,
+      messageTimestamp,
+      effectiveMedia,
+      effectiveForwardTranscript,
+      scopeCfg,
+    } = params
+
+    const channelId = session.channelId ?? session.guildId ?? ''
+    if (!channelId) return false
+
+    const nowMs = Date.now()
+    // Expire an idle active session BEFORE observing this brand-new message.
+    if (this.presence.expireIfIdle(scopeId, nowMs)) {
+      this.cancelPendingActiveBatch(scopeId)
+    }
+
+    const record = this.presence.observeGroupMessage({
+      scopeId,
+      groupId: session.guildId,
+      channelId,
+      groupName,
+      selfId: session.selfId,
+      bot: session.bot,
+      timestamp: messageTimestamp,
+    })
+
+    const explicitMatch = await this.detectExplicitWakeup({
+      session,
+      scopeId,
+      rawText: richContent.text,
+      speakerName,
+      persona: scopeCfg.persona,
+      chatCfg: scopeCfg.chat,
+      quoteId,
+      quoteAuthor: richContent.quoteAuthor,
+    })
+
+    if (record.mode === 'lurking') {
+      if (!explicitMatch.isMatched) return false
+      // Explicitly @-mentioned / called / quoted -> enter active immediately and run full-context scan.
+      this.presence.enterActive(scopeId, explicitMatch.reason ?? 'mention', nowMs)
+      await executeActiveScanTurn(this.pipelineDeps, record, {
+        nowMs,
+        explicitTriggerNote: explicitMatch.note,
+        triggerMessageId: session.messageId,
+        triggerUserId: canonicalUserId,
+        extraMedia: effectiveMedia,
+        extraForwardTranscript: effectiveForwardTranscript,
+        notifyErrorOnExplicit: true,
+      })
+      return true
+    }
+
+    // Already in `active` mode.
+    if (explicitMatch.isMatched) {
+      this.cancelPendingActiveBatch(scopeId)
+      await executeActiveScanTurn(this.pipelineDeps, record, {
+        nowMs,
+        explicitTriggerNote: explicitMatch.note,
+        triggerMessageId: session.messageId,
+        triggerUserId: canonicalUserId,
+        extraMedia: effectiveMedia,
+        extraForwardTranscript: effectiveForwardTranscript,
+        notifyErrorOnExplicit: true,
+      })
+      return true
+    }
+
+    const debounceMs = Math.max(0, scopeCfg.presence.activeDebounceMs)
+    if (debounceMs === 0) {
+      await executeActiveScanTurn(this.pipelineDeps, record, {
+        nowMs,
+        triggerMessageId: session.messageId,
+        triggerUserId: canonicalUserId,
+        extraMedia: effectiveMedia,
+        extraForwardTranscript: effectiveForwardTranscript,
+      })
+      return true
+    }
+
+    if (this.busyScopes.has(scopeId)) {
+      this.hasUnreadInActive.add(scopeId)
+      return true
+    }
+
+    this.scheduleActiveBatchScan(record, {
+      messageId: session.messageId,
+      userId: canonicalUserId,
+    })
+    return true
+  }
+
+  private recordLastReplyAt(scopeId: string, nowMs: number): void {
+    setBoundedMapEntry(this.lastReplyAt, scopeId, nowMs, MAX_CACHED_SCOPES)
+  }
+
+  private cancelPendingActiveBatch(scopeId: string): void {
+    const batch = this.pendingActiveBatches.get(scopeId)
+    if (batch) {
+      clearTimeout(batch.timer)
+      this.pendingActiveBatches.delete(scopeId)
+    }
+  }
+
+  /**
+   * Schedules a follow-up active scan whenever unread messages (including explicit `@` wakeups)
+   * arrived while another lurking or active scan was holding `busyScopes`.
+   */
+  private drainUnreadActiveScan(scopeId: string): void {
+    if (!this.hasUnreadInActive.delete(scopeId)) return
+    const latestRecord = this.presence.get(scopeId)
+    if (latestRecord?.mode === 'active') {
+      this.scheduleActiveBatchScan(latestRecord)
+    }
+  }
+
+  private scheduleActiveBatchScan(
+    record: GroupPresenceRecord,
+    hint: { messageId?: string; userId?: string } = {},
+  ): void {
+    const nowMs = Date.now()
+    const presenceConfig = this.resolveScopeConfig(record.scopeId).presence
+    const debounceMs = Math.max(MIN_ACTIVE_DEBOUNCE_MS, presenceConfig.activeDebounceMs)
+    const maxBatchWaitMs = Math.max(debounceMs, presenceConfig.activeMaxBatchWaitMs)
+
+    const existing = this.pendingActiveBatches.get(record.scopeId)
+    const firstQueuedAt = existing?.firstQueuedAt ?? nowMs
+    if (existing) {
+      clearTimeout(existing.timer)
+    }
+
+    const remainingCapMs = Math.max(0, maxBatchWaitMs - (nowMs - firstQueuedAt))
+    const waitMs = Math.min(debounceMs, remainingCapMs)
+
+    const timer = setTimeout(() => {
+      const pending = this.pendingActiveBatches.get(record.scopeId)
+      this.pendingActiveBatches.delete(record.scopeId)
+      const latestRecord = this.presence.get(record.scopeId)
+      if (!latestRecord || latestRecord.mode !== 'active') return
+      void executeActiveScanTurn(this.pipelineDeps, latestRecord, {
+        nowMs: Date.now(),
+        triggerMessageId: pending?.latestMessageId,
+        triggerUserId: pending?.latestUserId,
+      }).catch((err) => {
+        this.ctx.logger('lucky-gemini').error('Failed during active batch scan:', err)
+      })
+    }, waitMs)
+
+    this.pendingActiveBatches.set(record.scopeId, {
+      timer,
+      firstQueuedAt,
+      latestMessageId: hint.messageId ?? existing?.latestMessageId,
+      latestUserId: hint.userId ?? existing?.latestUserId,
+    })
+  }
+
+  private async detectExplicitWakeup(params: {
+    session: Session
+    scopeId: string
+    rawText: string
+    speakerName: string
+    persona: PersonaConfig
+    chatCfg: Config['chat']
+    quoteId?: string
+    quoteAuthor?: string
+  }): Promise<ExplicitTriggerMatch> {
+    const { chatCfg, persona, rawText } = params
+
+    if (chatCfg.replyOnMention && params.session.stripped.atSelf) {
+      const cleaned =
+        extractReadableText(h.parse(params.session.stripped.content), params.session.selfId) ||
+        rawText
+      return {
+        isMatched: true,
+        reason: 'mention',
+        cleanInput: cleaned,
+        note: `${params.speakerName} 刚刚直接 @了你`,
+      }
+    }
+
+    if (chatCfg.replyOnQuoteSelf) {
+      const quoteUserId = String(params.session.event.message?.quote?.user?.id ?? '').trim()
+      let isQuotingBot = Boolean(quoteUserId && quoteUserId === params.session.selfId)
+      if (!isQuotingBot && params.quoteId) {
+        const recentMessages = await this.memory.getRecentWorkingMessages(params.scopeId)
+        isQuotingBot = Boolean(recentMessages.find((message) => message.id === params.quoteId)?.isBot)
+      }
+      if (!isQuotingBot && params.quoteAuthor) {
+        const lowerNames = getPersonaNames(persona).map((name) => name.toLowerCase())
+        isQuotingBot = lowerNames.includes(params.quoteAuthor.trim().toLowerCase())
+      }
+      if (isQuotingBot) {
+        return {
+          isMatched: true,
+          reason: 'quote_self',
+          cleanInput: rawText,
+          note: `${params.speakerName} 刚刚引用回复了你的消息`,
+        }
+      }
+    }
+
+    for (const prefix of chatCfg.triggerPrefixes) {
+      if (prefix && rawText.startsWith(prefix)) {
+        return {
+          isMatched: true,
+          reason: 'prefix',
+          cleanInput: rawText.slice(prefix.length).trim() || rawText,
+          note: `${params.speakerName} 使用触发前缀向你发言`,
+        }
+      }
+    }
+
+    if (chatCfg.replyOnNameMention) {
+      const lowerText = rawText.toLowerCase()
+      for (const name of getPersonaNames(persona)) {
+        if (lowerText.includes(name.toLowerCase())) {
+          return {
+            isMatched: true,
+            reason: 'name_mention',
+            cleanInput: rawText,
+            note: `${params.speakerName} 在消息中提到了你的名字「${name}」`,
+          }
+        }
+      }
+    }
+
+    return { isMatched: false, cleanInput: rawText }
+  }
+
+  private evaluateLegacyReplyTrigger(
     session: Session,
     rawText: string,
     persona: PersonaConfig,
     hasForward: boolean,
-  ): { shouldReply: boolean; explicit: boolean; cleanInput: string } {
-    const cfg = this.runtime.config.chat
-
+    chatCfg: Config['chat'],
+  ): { shouldReply: boolean; isExplicit: boolean; cleanInput: string } {
     if (session.isDirect) {
-      return { shouldReply: cfg.replyInPrivate, explicit: true, cleanInput: rawText }
+      return { shouldReply: chatCfg.replyInPrivate, isExplicit: true, cleanInput: rawText }
     }
 
-    if (cfg.replyOnMention && session.stripped.atSelf) {
+    if (chatCfg.replyOnMention && session.stripped.atSelf) {
       const cleaned = extractReadableText(h.parse(session.stripped.content), session.selfId) || rawText
-      return { shouldReply: true, explicit: true, cleanInput: cleaned }
+      return { shouldReply: true, isExplicit: true, cleanInput: cleaned }
     }
 
-    for (const prefix of cfg.triggerPrefixes) {
+    for (const prefix of chatCfg.triggerPrefixes) {
       if (prefix && rawText.startsWith(prefix)) {
         return {
           shouldReply: true,
-          explicit: true,
+          isExplicit: true,
           cleanInput: rawText.slice(prefix.length).trim() || rawText,
         }
       }
     }
 
-    if (cfg.replyOnNameMention) {
-      const names = [persona.name, ...persona.aliases].map((n) => n.trim()).filter(Boolean)
-      const lower = rawText.toLowerCase()
-      for (const name of names) {
-        if (lower.includes(name.toLowerCase())) {
-          return { shouldReply: true, explicit: true, cleanInput: rawText }
+    const lowerText = rawText.toLowerCase()
+    if (chatCfg.replyOnNameMention) {
+      for (const name of getPersonaNames(persona)) {
+        if (lowerText.includes(name.toLowerCase())) {
+          return { shouldReply: true, isExplicit: true, cleanInput: rawText }
         }
       }
     }
 
-    for (const kw of cfg.triggerKeywords) {
-      if (kw && rawText.toLowerCase().includes(kw.toLowerCase())) {
-        return { shouldReply: true, explicit: false, cleanInput: rawText }
+    for (const keyword of chatCfg.triggerKeywords) {
+      if (keyword && lowerText.includes(keyword.toLowerCase())) {
+        return { shouldReply: true, isExplicit: false, cleanInput: rawText }
       }
     }
 
     if (
-      cfg.passiveReplyProbability > 0 &&
-      (rawText.length >= 4 || hasForward) &&
-      this.rng() < cfg.passiveReplyProbability
+      chatCfg.passiveReplyProbability > 0 &&
+      (rawText.length >= MIN_PASSIVE_REPLY_CHARS || hasForward) &&
+      this.rng() < chatCfg.passiveReplyProbability
     ) {
-      return { shouldReply: true, explicit: false, cleanInput: rawText }
+      return { shouldReply: true, isExplicit: false, cleanInput: rawText }
     }
 
-    return { shouldReply: false, explicit: false, cleanInput: rawText }
+    return { shouldReply: false, isExplicit: false, cleanInput: rawText }
   }
 
-  private async generateAndSendReply(params: {
-    session: Session
-    scopeId: string
-    groupName?: string
-    userId: string
-    speakerName: string
-    cleanInput: string
-    replyToUser?: string
-    quoteText?: string
-    persona: PersonaConfig
-    style: LanguageStyleConfig
-    media: IncomingMediaRef[]
-    forwardTranscript?: string
-  }) {
-    const nowMs = Date.now()
-    const recentMessages = await this.memory.getRecentWorkingMessages(params.scopeId)
-    const historyWithoutLast =
-      recentMessages.length > 0 && recentMessages[recentMessages.length - 1].userId === params.userId
-        ? recentMessages.slice(0, -1)
-        : recentMessages
+  private collectMediaForMessages(scopeId: string, messages: WorkingMessage[]): IncomingMediaRef[] {
+    const matchedEntries = collectCachedEntriesForMessages(this.recentMediaCache.get(scopeId), messages)
+    const collected: IncomingMediaRef[] = []
+    for (const entry of matchedEntries) {
+      collected.push(...entry.media)
+    }
+    return collected.slice(-this.runtime.config.agy.maxMediaPerTurn)
+  }
 
-    // 1. Scan SillyTavern World Info / Lorebooks (including forward transcript text!)
-    const scanTexts = [
-      ...recentMessages.map((m) => m.content),
-      params.cleanInput,
-      ...(params.forwardTranscript ? [params.forwardTranscript] : []),
-    ]
-    const lore = this.runtime.config.lorebook.enabled
-      ? this.lorebook.scan({
-          messages: scanTexts,
-          scopeId: params.scopeId,
-          conversationLength: recentMessages.length,
-        })
-      : undefined
+  private collectForwardForMessages(scopeId: string, messages: WorkingMessage[]): string | undefined {
+    const matchedEntries = collectCachedEntriesForMessages(
+      this.recentForwardCache.get(scopeId),
+      messages,
+    )
+    if (matchedEntries.length === 0) return undefined
+    return matchedEntries
+      .slice(-MAX_COLLECTED_FORWARDS_PER_SCAN)
+      .map((entry) => entry.transcript)
+      .join('\n\n')
+  }
 
-    // 2. Recall dynamic group memories
-    const activeUserIds = [
-      params.userId,
-      ...recentMessages
-        .slice(-6)
-        .filter((m) => !m.isBot)
-        .map((m) => m.userId),
-    ]
-    const queryText = [
-      ...recentMessages.slice(-4).map((m) => m.content),
-      params.cleanInput,
-      ...(params.forwardTranscript ? [params.forwardTranscript.slice(0, 300)] : []),
-    ].join(' ')
-    const recalled = await this.memory.recallForContext({
-      groupId: params.scopeId,
-      queryText,
-      activeUserIds,
-      nowMs,
+  private mergeMediaRefs(
+    primary: IncomingMediaRef[],
+    secondary: IncomingMediaRef[],
+  ): IncomingMediaRef[] {
+    const merged: IncomingMediaRef[] = []
+    const seenKeys = new Set<string>()
+    for (const mediaRef of [...primary, ...secondary]) {
+      const key = `${mediaRef.kind}|${mediaRef.url ?? ''}|${mediaRef.fileId ?? ''}|${mediaRef.label ?? ''}`
+      if (seenKeys.has(key)) continue
+      seenKeys.add(key)
+      merged.push(mediaRef)
+    }
+    return merged.slice(0, this.runtime.config.agy.maxMediaPerTurn)
+  }
+
+  private async collectIncomingSticker(
+    session: Session,
+    mediaRef: IncomingMediaRef,
+    contextText: string,
+    mediaStager: MediaStager,
+    stickers: StickerManager,
+  ): Promise<void> {
+    const stagedMedia = await mediaStager.stage([mediaRef], {
+      maxFiles: 1,
+      maxBytesPerFile: STICKER_MAX_COLLECT_BYTES,
+      resolveFileId: buildMediaResolveFileId(session.bot),
     })
-
-    // 3. Stage multimodal attachments for native agy-cli `--add-dir` + `view_file`
-    const internal = internalOf(params.session.bot, 'luckylillia')
-    const staged =
-      this.runtime.config.agy.enableMultimodal && params.media.length > 0 && this.mediaStager
-        ? await this.mediaStager.stage(params.media, {
-            maxFiles: this.runtime.config.agy.maxMediaPerTurn,
-            maxBytesPerFile: this.runtime.config.agy.maxMediaSizeMb * 1024 * 1024,
-            resolveFileId: internal?.getImage
-              ? async (fileId) => (await internal.getImage({ file: fileId }).catch(() => undefined))
-              : undefined,
-          })
-        : undefined
-
-    if (params.media.length > 0) {
-      this.ctx
-        .logger('lucky-gemini')
-        .info(
-          `Multimodal media detected: ${params.media.length}, staged for agy-cli: ${staged?.files.length ?? 0}`,
-        )
-    }
-
-    const supportsNativeFace = Boolean(params.session.bot.features?.includes('message.face'))
-    const stickerCatalog =
-      this.runtime.config.chat.allowModelStickers && this.stickers
-        ? await this.stickers.buildCatalogPrompt(20)
-        : ''
-
     try {
-      // 4. Assemble layered prompt
-      const assembled = assembleChatPrompt({
-        persona: params.persona,
-        style: params.style,
-        lore,
-        memory: recalled,
-        workingMessages: historyWithoutLast,
-        triggerMessage: {
-          userId: params.userId,
-          userName: params.speakerName,
-          content: params.cleanInput,
-          timestamp: nowMs,
-          replyToUser: params.replyToUser,
-          quoteText: params.quoteText,
-        },
-        stagedMedia: staged?.files,
-        forwardTranscript: params.forwardTranscript,
-        capabilities: {
-          webSearch: this.runtime.config.agy.enableWebSearch,
-          allowReactions: this.runtime.config.chat.allowModelReactions,
-          reactionCatalogHint: formatReactionCatalogHint(),
-          allowStickers: this.runtime.config.chat.allowModelStickers,
-          stickerCatalog,
-          supportsNativeFace,
-        },
-        groupName: params.groupName,
-        isDirect: params.session.isDirect,
-        nowMs,
+      const firstFile = stagedMedia.files[0]
+      if (!firstFile) return
+      const bytes = new Uint8Array(await readFile(firstFile.localPath))
+      const label =
+        mediaRef.label && mediaRef.label !== '表情包'
+          ? mediaRef.label.replace(BRACKET_WRAPPER_REGEX, '')
+          : ''
+      const tags = [
+        label,
+        contextText.replace(INLINE_BRACKET_TAG_REGEX, '').trim().slice(0, STICKER_CONTEXT_TAG_MAX_CHARS),
+      ].filter(Boolean)
+      await stickers.addFromBytes({
+        bytes,
+        name: label || '群友表情包',
+        tags: tags.length > 0 ? tags : ['群聊收录'],
+        emotion: '通用',
+        description: label ? `从群聊收录：${label}` : '从群聊自动收录的表情包',
+        mime: firstFile.mime,
+        source: 'collected',
+        maxStickers: this.runtime.config.chat.maxCollectedStickers,
       })
-
-      // 5. Invoke native agy-cli
-      const result = await this.driver.run({
-        prompt: assembled.prompt,
-        model: this.runtime.config.agy.defaultModel || undefined,
-        enableWebSearch: this.runtime.config.agy.enableWebSearch,
-        ...(staged?.dir ? { addDirs: [staged.dir] } : {}),
-      })
-
-      // 6. Parse & execute model-driven reactions, inline QQ faces, text bubbles, and stickers
-      const actions = parseModelActions(result.text)
-
-      if (this.runtime.config.chat.allowModelReactions && actions.reactions.length > 0) {
-        for (const emojiInput of actions.reactions) {
-          await executeBotReaction({
-            bot: params.session.bot,
-            channelId: params.session.channelId ?? params.session.guildId,
-            messageId: params.session.messageId,
-            emojiInput,
-          })
-        }
-      }
-
-      const replyText = cleanModelReply(actions.cleanText, params.persona.name)
-      let sentMsgId: string | undefined
-
-      if (replyText) {
-        const delimiter = params.style.multiBubbleDelimiter?.trim()
-        const bubbles =
-          delimiter && replyText.includes(delimiter)
-            ? replyText
-                .split(delimiter)
-                .map((s) => s.trim())
-                .filter(Boolean)
-                .slice(0, 4)
-            : [replyText]
-
-        if (bubbles.length === 1) {
-          const fragment = renderTextWithFaces(bubbles[0], supportsNativeFace)
-          const sent = this.runtime.config.chat.quoteReply
-            ? await params.session.reply(fragment)
-            : await params.session.send(fragment)
-          sentMsgId = sent?.[0]?.id ? String(sent[0].id) : undefined
-        } else {
-          const delay = this.runtime.config.chat.multiBubbleDelayMs
-          for (let i = 0; i < bubbles.length; i++) {
-            const fragment = renderTextWithFaces(bubbles[i], supportsNativeFace)
-            const sent =
-              i === 0 && this.runtime.config.chat.quoteReply
-                ? await params.session.reply(fragment)
-                : await params.session.sendQueued(fragment, delay)
-            if (!sentMsgId && sent?.[0]?.id) sentMsgId = String(sent[0].id)
-          }
-        }
-      }
-
-      if (this.runtime.config.chat.allowModelStickers && actions.stickers.length > 0 && this.stickers) {
-        for (const stickerQuery of actions.stickers) {
-          const match = await this.stickers.findBestMatch(stickerQuery)
-          if (!match) continue
-          const dataUrl = await this.stickers.readStickerDataUrl(match.id)
-          if (!dataUrl) continue
-          const sent = replyText
-            ? await params.session.sendQueued(h.image(dataUrl), 500)
-            : await params.session.send(h.image(dataUrl))
-          if (!sentMsgId && sent?.[0]?.id) sentMsgId = String(sent[0].id)
-          await this.stickers.recordUsage(match.id)
-        }
-      }
-
-      // 7. Record bot's own reply into working memory (with messageId for reaction tracking!)
-      const memorySummary = [
-        replyText,
-        ...actions.stickers.map((s) => `[发表情包:${s}]`),
-        ...actions.reactions.map((r) => `[贴表情:${r}]`),
-      ]
-        .filter(Boolean)
-        .join(' ')
-
-      if (memorySummary) {
-        await this.memory.observeMessage(
-          params.scopeId,
-          {
-            id: sentMsgId,
-            userId: params.session.selfId,
-            userName: params.persona.name,
-            content: memorySummary,
-            timestamp: Date.now(),
-            isBot: true,
-          },
-          { groupName: params.groupName, autoConsolidate: false },
-        )
-      }
     } finally {
-      await staged?.cleanup()
+      await stagedMedia.cleanup()
     }
+  }
+
+  private isCrossBotDuplicate(
+    scopeId: string,
+    userId: string,
+    richContent: ExtractedMessageContent,
+    botSid: string,
+    nowMs: number,
+  ): boolean {
+    const fingerprint = buildCrossBotFingerprint(
+      richContent.text,
+      richContent.media,
+      richContent.forwardTranscript,
+    )
+    if (!fingerprint) return false
+
+    const key = `${scopeId}|${userId}|${fingerprint}`
+    if (this.recentIngressFingerprints.size > CROSS_BOT_DEDUPE_PRUNE_THRESHOLD) {
+      for (const [entryKey, entry] of this.recentIngressFingerprints) {
+        if (nowMs - entry.at > CROSS_BOT_DEDUPE_TTL_MS) {
+          this.recentIngressFingerprints.delete(entryKey)
+        }
+      }
+    }
+
+    const previous = this.recentIngressFingerprints.get(key)
+    if (previous && previous.botSid !== botSid && Math.abs(nowMs - previous.at) <= CROSS_BOT_DEDUPE_TTL_MS) {
+      return true
+    }
+    this.recentIngressFingerprints.set(key, { at: nowMs, botSid })
+    return false
   }
 }

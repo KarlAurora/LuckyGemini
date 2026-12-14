@@ -3,15 +3,16 @@
   "version": "0.2.0",
   "description": "Use native agy-cli as a LuckyLilliaBot AI service provider & group chat bot with customizable persona, language style, SillyTavern lorebooks, and dynamic forgetting group memory",
   "type": "module",
-  "main": "lib/index.js",
-  "types": "lib/index.d.ts",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
   "bin": {
     "lucky-gemini-bridge": "lib/bridge/cli.js"
   },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
-      "import": "./lib/index.js"
+      "import": "./lib/index.js",
+      "default": "./lib/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -22,12 +23,18 @@
     "README.md",
     "LICENSE"
   ],
+  "engines": {
+    "node": ">=22.15.0"
+  },
   "scripts": {
     "build": "tsc -p .",
     "dev": "tsc -p . --watch",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "prepack": "npm run build",
+    "deploy:local": "node scripts/deploy-local-llbot.mjs",
+    "pack:plugin": "node scripts/pack-plugin.mjs",
     "bridge": "node lib/bridge/cli.js"
   },
   "keywords": [
@@ -78,6 +85,7 @@
         "ai": "AI 服务 (AGY CLI)"
       }
     },
-    "webui": "webui/index.js"
+    "webui": "webui/index.js",
+    "details": "README.md"
   }
 }

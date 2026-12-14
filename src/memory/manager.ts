@@ -1,6 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import type { AgyExecutor } from '../agy/types.js'
-import { extractMemoriesFromConversation } from './extractor.js'
+import {
+  cleanIdentityString,
+  extractWorkingMessageIdentity,
+  getPreferredDisplayName,
+} from '../bot/identity.js'
+import { clamp, roundTo } from '../utils/math.js'
+import {
+  extractMemoriesFromConversation,
+  type ExtractedMemoryDraft,
+  type ExtractedProfileUpdate,
+} from './extractor.js'
 import {
   classifyClarity,
   computeEffectiveFamiliarity,
@@ -9,20 +19,63 @@ import {
   createHazyGist,
   reinforceMemoryOnRecall,
 } from './forgetting.js'
+import {
+  cleanStringList,
+  evaluateGroupPromotionsOnState,
+  isEligibleForLongTermPromotion,
+  isProfileEligibleForGlobalPromotion,
+  mergeMemoryMetadata,
+  mergeUniqueCaseInsensitive,
+  promoteNodeToGlobalState,
+  promoteProfileToGlobalState,
+} from './promotion.js'
 import { computeTokenOverlapSimilarity, retrieveGroupMemories } from './retriever.js'
 import { MemoryStore } from './store.js'
-import type {
-  ForgettingSweepReport,
-  GroupMemoryState,
-  MemberProfile,
-  MemoryClarity,
-  MemoryNode,
-  MemoryRecallResult,
-  MemorySystemConfig,
-  MemoryType,
-  WorkingMessage,
+import {
+  GLOBAL_MEMORY_SCOPE,
+  MEMORY_LIMITS,
+  VALID_MEMORY_TYPES,
+  type ForgettingSweepReport,
+  type GroupMemoryState,
+  type MemberProfile,
+  type MemoryClarity,
+  type MemoryNode,
+  type MemoryRecallResult,
+  type MemorySystemConfig,
+  type MemoryType,
+  type PromotionReason,
+  type RecalledMemoryItem,
+  type WorkingMessage,
 } from './types.js'
+import { mergeGroupWorkspaceStates } from './workspace-merge.js'
 
+export { isEligibleForLongTermPromotion, isProfileEligibleForGlobalPromotion }
+
+const DEFAULT_FLUSH_DEBOUNCE_MS = 1500
+const CONSOLIDATE_DUPLICATE_SIMILARITY = 0.62
+const CONSOLIDATE_MERGE_STABILITY_BOOST = 1.25
+const AI_PROMOTE_MIN_IMPORTANCE = 7
+const MAX_ENTITY_RELATED_LINKS = 4
+const GLOBAL_RECALL_BUDGET_RATIO = 0.45
+const MIN_GLOBAL_RECALL_BUDGET = 200
+const CAPACITY_RETRIEVABILITY_WEIGHT = 0.65
+const CAPACITY_IMPORTANCE_WEIGHT = 0.35
+const IMPORTANCE_SCALE = 10
+const MIN_CAPACITY_FLOOR = 10
+const MAX_STABILITY_HOURS = 24 * 365
+const MIN_STABILITY_HOURS = 6
+const DEFAULT_TOUCH_FAMILIARITY = 5
+const DEFAULT_PROFILE_FAMILIARITY = 10
+const DEFAULT_PROFILE_WARMTH = 0.1
+const MIN_FAMILIARITY_GAIN = 0.25
+const FAMILIARITY_GROWTH_RATE = 0.03
+const DEFAULT_MANUAL_IMPORTANCE = 8
+const DEFAULT_GLOBAL_IMPORTANCE = 9
+const DEFAULT_RESTORED_IMPORTANCE = 7
+const DEFAULT_MANUAL_VALENCE = 0.1
+const DEFAULT_MANUAL_AROUSAL = 0.4
+
+/** Default configuration for `GroupMemoryManager`. */
 export const DEFAULT_MEMORY_CONFIG: MemorySystemConfig = {
   enabled: true,
   workingBufferSize: 24,
@@ -37,49 +90,129 @@ export const DEFAULT_MEMORY_CONFIG: MemorySystemConfig = {
   maxRecalledMemories: 8,
   memoryPromptCharBudget: 1200,
   sweepIntervalMinutes: 30,
+  globalPromotionEnabled: true,
+  maxGlobalMemories: 120,
+  maxRecalledGlobalMemories: 4,
+  promotionMinImportance: 8,
+  promotionMinEmotionalIntensity: 0.65,
+  promotionMinRecalls: 3,
+  promotionMinAgeHours: 72,
+  promotionMinStabilityHours: 240,
+  promotionMinFamiliarity: 75,
+  promotionMinInteractions: 25,
 }
 
-function mergeUniqueStrings(target: string[], additions: string[], maxLen = 12): string[] {
-  const seen = new Set(target.map((s) => s.toLowerCase()))
-  const next = [...target]
-  for (const item of additions) {
-    const trimmed = item.trim()
-    if (!trimmed) continue
-    const key = trimmed.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    next.push(trimmed)
+function createDefaultMemberProfile(params: {
+  userId: string
+  displayName: string
+  userNick?: string
+  groupNick?: string
+  familiarity: number
+  interactionCount: number
+  nowMs: number
+}): MemberProfile {
+  return {
+    userId: params.userId,
+    displayName: params.displayName,
+    ...(params.userNick ? { userNick: params.userNick } : {}),
+    ...(params.groupNick ? { groupNick: params.groupNick } : {}),
+    aliases: [],
+    traits: [],
+    interests: [],
+    notableFacts: [],
+    familiarity: params.familiarity,
+    warmth: DEFAULT_PROFILE_WARMTH,
+    lastSeenAt: params.nowMs,
+    interactionCount: params.interactionCount,
+    updatedAt: params.nowMs,
   }
-  return next.slice(-maxLen)
 }
 
+function archiveMemoryNodes(state: GroupMemoryState, nodes: MemoryNode[], nowMs: number): void {
+  if (nodes.length === 0) return
+  for (const node of nodes) {
+    state.archivedMemories.push({
+      id: node.id,
+      type: node.type,
+      summary: node.summary,
+      createdAt: node.createdAt,
+      forgottenAt: nowMs,
+      recallCount: node.recallCount,
+    })
+  }
+  state.archivedMemories = state.archivedMemories.slice(-MEMORY_LIMITS.maxArchivedMemories)
+}
+
+function findRelatedMemoryIds(
+  memories: MemoryNode[],
+  draftEntities: string[],
+  newMemoryId: string,
+): string[] {
+  const draftEntitySet = new Set(draftEntities.map((entity) => entity.toLowerCase()))
+  if (draftEntitySet.size === 0) return []
+
+  const relatedIds: string[] = []
+  for (const existing of memories) {
+    if (existing.supersededBy) continue
+    const hasSharedEntity = existing.entities.some((entity) => draftEntitySet.has(entity.toLowerCase()))
+    if (!hasSharedEntity) continue
+
+    relatedIds.push(existing.id)
+    existing.relatedIds = mergeUniqueCaseInsensitive(
+      existing.relatedIds,
+      [newMemoryId],
+      MEMORY_LIMITS.maxMemoryRelatedIds,
+    )
+    if (relatedIds.length >= MAX_ENTITY_RELATED_LINKS) break
+  }
+  return relatedIds
+}
+
+/**
+ * Coordinates isolated per-group working buffers, Ebbinghaus long-term memory consolidation,
+ * member profile tracking, forgetting sweeps, workspace merging, and selective global promotion.
+ */
 export class GroupMemoryManager {
   private readonly store: MemoryStore
   private config: MemorySystemConfig
   private readonly consolidating = new Set<string>()
   private readonly executor?: AgyExecutor
+  private readonly groupConfigResolver?: (scopeId: string) => MemorySystemConfig
 
   constructor(params: {
     dataDir: string | (() => Promise<string>)
     config?: Partial<MemorySystemConfig>
     executor?: AgyExecutor
     flushDebounceMs?: number
+    resolveGroupConfig?: (scopeId: string) => MemorySystemConfig
   }) {
     this.config = { ...DEFAULT_MEMORY_CONFIG, ...params.config }
-    this.store = new MemoryStore(params.dataDir, params.flushDebounceMs ?? 1500)
+    this.store = new MemoryStore(params.dataDir, params.flushDebounceMs ?? DEFAULT_FLUSH_DEBOUNCE_MS)
     this.executor = params.executor
+    this.groupConfigResolver = params.resolveGroupConfig
   }
 
-  updateConfig(next: Partial<MemorySystemConfig>) {
+  /** Merges updated global defaults into the memory manager configuration. */
+  updateConfig(next: Partial<MemorySystemConfig>): void {
     this.config = { ...this.config, ...next }
   }
 
-  getConfig(): Readonly<MemorySystemConfig> {
+  /** Resolves effective memory configuration for `scopeId` (respecting per-group overrides). */
+  getConfig(scopeId?: string): Readonly<MemorySystemConfig> {
+    if (scopeId && scopeId !== GLOBAL_MEMORY_SCOPE && this.groupConfigResolver) {
+      return this.groupConfigResolver(scopeId)
+    }
     return this.config
   }
 
+  /** Loads and returns the persisted memory state for `groupId`. */
   async getState(groupId: string, groupName?: string): Promise<GroupMemoryState> {
     return this.store.load(groupId, groupName)
+  }
+
+  /** Loads and returns the cross-group Global Memory Workspace state. */
+  async getGlobalState(): Promise<GroupMemoryState> {
+    return this.store.loadGlobal()
   }
 
   /**
@@ -93,37 +226,46 @@ export class GroupMemoryManager {
     message: Omit<WorkingMessage, 'id'> & { id?: string },
     options: { groupName?: string; autoConsolidate?: boolean; nowMs?: number } = {},
   ): Promise<{ triggeredConsolidation: boolean }> {
+    const trimmedContent = message.content.trim()
+    if (!trimmedContent) return { triggeredConsolidation: false }
+
+    const cfg = this.getConfig(groupId)
     const nowMs = options.nowMs ?? message.timestamp ?? Date.now()
     const state = await this.store.load(groupId, options.groupName)
+    const identity = extractWorkingMessageIdentity(message)
+
     const entry: WorkingMessage = {
       id: message.id ?? randomUUID().slice(0, 8),
-      userId: message.userId,
-      userName: message.userName || message.userId,
-      content: message.content.trim(),
+      userId: identity.userId,
+      userName: message.userName || getPreferredDisplayName(identity, identity.userId),
+      ...(message.userNick !== undefined ? { userNick: cleanIdentityString(message.userNick) } : {}),
+      ...(message.groupNick !== undefined ? { groupNick: cleanIdentityString(message.groupNick) } : {}),
+      content: trimmedContent,
       timestamp: message.timestamp ?? nowMs,
       ...(message.isBot ? { isBot: true } : {}),
       ...(message.replyToUser ? { replyToUser: message.replyToUser } : {}),
+      ...(message.replyToIdentity ? { replyToIdentity: message.replyToIdentity } : {}),
+      ...(message.forwardIdentities?.length ? { forwardIdentities: message.forwardIdentities } : {}),
+      ...(message.mentionedIdentities?.length ? { mentionedIdentities: message.mentionedIdentities } : {}),
     }
-
-    if (!entry.content) return { triggeredConsolidation: false }
 
     state.workingBuffer.push(entry)
-    if (state.workingBuffer.length > this.config.workingBufferSize) {
-      state.workingBuffer = state.workingBuffer.slice(-this.config.workingBufferSize)
+    if (state.workingBuffer.length > cfg.workingBufferSize) {
+      state.workingBuffer = state.workingBuffer.slice(-cfg.workingBufferSize)
     }
 
-    if (!entry.isBot) {
+    if (!entry.isBot && identity.userId) {
       state.unconsolidatedCount++
-      this.touchMemberProfile(state, entry.userId, entry.userName, nowMs)
+      this.touchMemberProfile(state, identity, entry.userName, nowMs)
     }
 
     this.store.markDirty(groupId)
 
     const shouldConsolidate =
-      this.config.enabled &&
+      cfg.enabled &&
       options.autoConsolidate !== false &&
-      state.unconsolidatedCount >= this.config.consolidateThreshold &&
-      nowMs - state.lastConsolidatedAt >= this.config.consolidateCooldownMs &&
+      state.unconsolidatedCount >= cfg.consolidateThreshold &&
+      nowMs - state.lastConsolidatedAt >= cfg.consolidateCooldownMs &&
       !this.consolidating.has(groupId)
 
     if (shouldConsolidate) {
@@ -136,46 +278,178 @@ export class GroupMemoryManager {
 
   private touchMemberProfile(
     state: GroupMemoryState,
-    userId: string,
-    displayName: string,
+    identity: { userId: string; userNick: string; groupNick: string },
+    fallbackDisplayName: string,
     nowMs: number,
-  ) {
-    let profile = state.profiles[userId]
+  ): void {
+    const userId = identity.userId
+    const displayName = getPreferredDisplayName(identity, fallbackDisplayName || userId)
+    const profile = state.profiles[userId]
     if (!profile) {
-      profile = {
+      state.profiles[userId] = createDefaultMemberProfile({
         userId,
         displayName,
-        aliases: [],
-        traits: [],
-        interests: [],
-        notableFacts: [],
-        familiarity: 5,
-        warmth: 0.1,
-        lastSeenAt: nowMs,
+        userNick: identity.userNick || undefined,
+        groupNick: identity.groupNick || undefined,
+        familiarity: DEFAULT_TOUCH_FAMILIARITY,
         interactionCount: 1,
-        updatedAt: nowMs,
-      }
-      state.profiles[userId] = profile
+        nowMs,
+      })
       return
     }
 
-    if (displayName && displayName !== profile.displayName) {
-      profile.aliases = mergeUniqueStrings(profile.aliases, [profile.displayName], 6)
-      profile.displayName = displayName
+    const retiredNames: string[] = []
+    if (identity.userNick && profile.userNick && identity.userNick !== profile.userNick) {
+      retiredNames.push(profile.userNick)
+    }
+    if (identity.groupNick && profile.groupNick && identity.groupNick !== profile.groupNick) {
+      retiredNames.push(profile.groupNick)
+    }
+    if (
+      displayName &&
+      profile.displayName &&
+      displayName !== profile.displayName &&
+      profile.displayName !== userId
+    ) {
+      retiredNames.push(profile.displayName)
+    }
+
+    if (identity.userNick) profile.userNick = identity.userNick
+    if (identity.groupNick) profile.groupNick = identity.groupNick
+    if (displayName) profile.displayName = displayName
+
+    if (retiredNames.length > 0) {
+      const activeNames = new Set(
+        [profile.userId, profile.displayName, profile.userNick, profile.groupNick]
+          .filter((name): name is string => Boolean(name))
+          .map((name) => name.toLowerCase()),
+      )
+      const toArchive = retiredNames.filter((name) => !activeNames.has(name.toLowerCase()))
+      if (toArchive.length > 0) {
+        profile.aliases = mergeUniqueCaseInsensitive(
+          profile.aliases,
+          toArchive,
+          MEMORY_LIMITS.maxProfileAliases,
+        )
+      }
     }
 
     const effective = computeEffectiveFamiliarity(profile.familiarity, profile.lastSeenAt, nowMs)
     // Logarithmic familiarity growth: quick initial bonding, saturates cleanly toward 100
-    const gain = Math.max(0.25, (100 - effective) * 0.03)
-    profile.familiarity = Math.min(100, Math.round((effective + gain) * 10) / 10)
+    const gain = Math.max(MIN_FAMILIARITY_GAIN, (100 - effective) * FAMILIARITY_GROWTH_RATE)
+    profile.familiarity = Math.min(100, roundTo(effective + gain, 1))
     profile.interactionCount++
     profile.lastSeenAt = nowMs
     profile.updatedAt = nowMs
   }
 
+  private reinforceMemoriesById(
+    state: GroupMemoryState,
+    groupId: string,
+    recalledIds: Set<string>,
+    nowMs: number,
+    rateMultiplier: number,
+  ): boolean {
+    if (recalledIds.size === 0) return false
+    state.memories = state.memories.map((memory) =>
+      recalledIds.has(memory.id) ? reinforceMemoryOnRecall(memory, nowMs, rateMultiplier) : memory,
+    )
+    this.store.markDirty(groupId)
+    return true
+  }
+
+  private async recallGlobalForContext(
+    params: {
+      groupId: string
+      queryText: string
+      activeUserIds: string[]
+      reinforce?: boolean
+    },
+    localResult: MemoryRecallResult,
+    cfg: Readonly<MemorySystemConfig>,
+    nowMs: number,
+  ): Promise<{
+    globalVivid: RecalledMemoryItem[]
+    globalHazy: RecalledMemoryItem[]
+    globalProfiles: MemberProfile[]
+  }> {
+    const globalState = await this.store.loadGlobal()
+    if (globalState.memories.length === 0 && Object.keys(globalState.profiles).length === 0) {
+      return { globalVivid: [], globalHazy: [], globalProfiles: [] }
+    }
+
+    const globalCfg: MemorySystemConfig = {
+      ...cfg,
+      maxRecalledMemories: Math.max(1, cfg.maxRecalledGlobalMemories),
+      memoryPromptCharBudget: Math.max(
+        MIN_GLOBAL_RECALL_BUDGET,
+        Math.round(cfg.memoryPromptCharBudget * GLOBAL_RECALL_BUDGET_RATIO),
+      ),
+    }
+
+    const globalRecalled = retrieveGroupMemories({
+      state: globalState,
+      queryText: params.queryText,
+      activeUserIds: params.activeUserIds,
+      config: globalCfg,
+      nowMs,
+    })
+
+    const localRecalledIds = new Set<string>([
+      ...localResult.vivid.map((item) => item.memory.id),
+      ...localResult.hazy.map((item) => item.memory.id),
+      ...localResult.reactivated.map((item) => item.memory.id),
+    ])
+    const localSummaries = [
+      ...localResult.vivid.map((item) => item.memory.summary),
+      ...localResult.hazy.map((item) => item.memory.summary),
+    ]
+
+    const isDuplicateOfLocal = (item: RecalledMemoryItem): boolean => {
+      if (
+        item.memory.sourceGroupId === params.groupId &&
+        item.memory.sourceMemoryId &&
+        localRecalledIds.has(item.memory.sourceMemoryId)
+      ) {
+        return true
+      }
+      return localSummaries.some(
+        (summary) =>
+          computeTokenOverlapSimilarity(summary, item.memory.summary) >=
+          MEMORY_LIMITS.globalDuplicateSimilarity,
+      )
+    }
+
+    const globalVivid = [...globalRecalled.vivid, ...globalRecalled.reactivated].filter(
+      (item) => !isDuplicateOfLocal(item),
+    )
+    const globalHazy = globalRecalled.hazy.filter((item) => !isDuplicateOfLocal(item))
+    const localProfileIds = new Set(localResult.profiles.map((profile) => profile.userId))
+    const globalProfiles = globalRecalled.profiles.filter(
+      (profile) => !localProfileIds.has(profile.userId),
+    )
+
+    if (params.reinforce !== false) {
+      const globalRecalledIds = new Set<string>([
+        ...globalVivid.map((item) => item.memory.id),
+        ...globalHazy.map((item) => item.memory.id),
+      ])
+      this.reinforceMemoriesById(
+        globalState,
+        GLOBAL_MEMORY_SCOPE,
+        globalRecalledIds,
+        nowMs,
+        cfg.forgettingRateMultiplier,
+      )
+    }
+
+    return { globalVivid, globalHazy, globalProfiles }
+  }
+
   /**
-   * Retrieves relevant vivid, hazy, and cue-reactivated dormant memories for a group turn,
-   * and applies spacing-effect reinforcement to recalled memories.
+   * Retrieves relevant vivid, hazy, and cue-reactivated dormant memories for a group turn
+   * STRICTLY from that group's isolated workspace, plus matching promoted memories from the
+   * Global Memory Workspace (never leaking memories from other groups).
    */
   async recallForContext(params: {
     groupId: string
@@ -183,38 +457,238 @@ export class GroupMemoryManager {
     activeUserIds: string[]
     nowMs?: number
     reinforce?: boolean
+    includeGlobal?: boolean
   }): Promise<MemoryRecallResult> {
-    if (!this.config.enabled) {
-      return { vivid: [], hazy: [], reactivated: [], profiles: [], groupCulture: [] }
+    const cfg = this.getConfig(params.groupId)
+    if (!cfg.enabled) {
+      return {
+        vivid: [],
+        hazy: [],
+        reactivated: [],
+        profiles: [],
+        groupCulture: [],
+        globalVivid: [],
+        globalHazy: [],
+        globalProfiles: [],
+      }
     }
 
     const nowMs = params.nowMs ?? Date.now()
     const state = await this.store.load(params.groupId)
-    const result = retrieveGroupMemories({
+    const localResult = retrieveGroupMemories({
       state,
       queryText: params.queryText,
       activeUserIds: params.activeUserIds,
-      config: this.config,
+      config: cfg,
       nowMs,
     })
 
     if (params.reinforce !== false) {
       const recalledIds = new Set<string>([
-        ...result.vivid.map((i) => i.memory.id),
-        ...result.hazy.map((i) => i.memory.id),
-        ...result.reactivated.map((i) => i.memory.id),
+        ...localResult.vivid.map((item) => item.memory.id),
+        ...localResult.hazy.map((item) => item.memory.id),
+        ...localResult.reactivated.map((item) => item.memory.id),
       ])
-      if (recalledIds.size > 0) {
-        state.memories = state.memories.map((m) =>
-          recalledIds.has(m.id)
-            ? reinforceMemoryOnRecall(m, nowMs, this.config.forgettingRateMultiplier)
-            : m,
-        )
-        this.store.markDirty(params.groupId)
+      const didReinforce = this.reinforceMemoriesById(
+        state,
+        params.groupId,
+        recalledIds,
+        nowMs,
+        cfg.forgettingRateMultiplier,
+      )
+      if (didReinforce && params.groupId !== GLOBAL_MEMORY_SCOPE && cfg.globalPromotionEnabled) {
+        await this.evaluateGlobalPromotions(params.groupId, nowMs)
       }
     }
 
-    return result
+    if (params.includeGlobal === false || params.groupId === GLOBAL_MEMORY_SCOPE) {
+      return {
+        ...localResult,
+        globalVivid: [],
+        globalHazy: [],
+        globalProfiles: [],
+      }
+    }
+
+    const globalSection = await this.recallGlobalForContext(params, localResult, cfg, nowMs)
+    return { ...localResult, ...globalSection }
+  }
+
+  private applyExtractedMemories(
+    state: GroupMemoryState,
+    groupId: string,
+    drafts: ExtractedMemoryDraft[],
+    cfg: Readonly<MemorySystemConfig>,
+    nowMs: number,
+  ): {
+    added: number
+    merged: number
+    superseded: number
+    aiPromoteCandidateIds: string[]
+  } {
+    let added = 0
+    let merged = 0
+    let superseded = 0
+    const newlyCreatedIds: string[] = []
+    const aiPromoteCandidateIds: string[] = []
+
+    for (const draft of drafts) {
+      const existingMatch = state.memories.find(
+        (memory) =>
+          !memory.supersededBy &&
+          computeTokenOverlapSimilarity(memory.summary, draft.summary) >= CONSOLIDATE_DUPLICATE_SIMILARITY,
+      )
+
+      if (existingMatch) {
+        const reinforced = reinforceMemoryOnRecall(existingMatch, nowMs, cfg.forgettingRateMultiplier)
+        existingMatch.stabilityHours = Math.max(
+          reinforced.stabilityHours,
+          existingMatch.stabilityHours * CONSOLIDATE_MERGE_STABILITY_BOOST,
+        )
+        existingMatch.lastRecalledAt = nowMs
+        existingMatch.recallCount = reinforced.recallCount
+        existingMatch.importance = Math.max(existingMatch.importance, draft.importance)
+        mergeMemoryMetadata(existingMatch, {
+          entities: draft.entities,
+          participants: draft.participantIds,
+          participantNames: draft.participantNames,
+        })
+        merged++
+        continue
+      }
+
+      const id = `mem_${randomUUID().slice(0, 8)}`
+      if (draft.supersedesMemoryId) {
+        const oldMemory = state.memories.find((memory) => memory.id === draft.supersedesMemoryId)
+        if (oldMemory && !oldMemory.supersededBy) {
+          oldMemory.supersededBy = id
+          superseded++
+        }
+      }
+
+      const relatedIds = findRelatedMemoryIds(state.memories, draft.entities, id)
+      const node: MemoryNode = {
+        id,
+        groupId,
+        scope: groupId === GLOBAL_MEMORY_SCOPE ? 'global' : 'group',
+        type: draft.type,
+        summary: draft.summary,
+        gist: draft.gist ?? createHazyGist(draft.summary, draft.entities, draft.participantNames),
+        participants: draft.participantIds,
+        participantNames: draft.participantNames,
+        entities: draft.entities,
+        importance: draft.importance,
+        emotionalValence: draft.emotionalValence,
+        emotionalArousal: draft.emotionalArousal,
+        stabilityHours: computeInitialStabilityHours({
+          type: draft.type,
+          importance: draft.importance,
+          emotionalArousal: draft.emotionalArousal,
+          emotionalValence: draft.emotionalValence,
+        }),
+        createdAt: nowMs,
+        lastRecalledAt: nowMs,
+        recallCount: 0,
+        isPinned: false,
+        relatedIds,
+      }
+      state.memories.push(node)
+      newlyCreatedIds.push(id)
+      if (draft.promoteToGlobal && draft.importance >= AI_PROMOTE_MIN_IMPORTANCE) {
+        aiPromoteCandidateIds.push(id)
+      }
+      added++
+    }
+
+    if (newlyCreatedIds.length > 1) {
+      const createdById = new Map(
+        state.memories
+          .filter((memory) => newlyCreatedIds.includes(memory.id))
+          .map((memory) => [memory.id, memory]),
+      )
+      for (const id of newlyCreatedIds) {
+        const node = createdById.get(id)
+        if (!node) continue
+        node.relatedIds = mergeUniqueCaseInsensitive(
+          node.relatedIds,
+          newlyCreatedIds.filter((otherId) => otherId !== id),
+          MEMORY_LIMITS.maxMemoryRelatedIds,
+        )
+      }
+    }
+
+    return { added, merged, superseded, aiPromoteCandidateIds }
+  }
+
+  private applyExtractedProfileUpdates(
+    state: GroupMemoryState,
+    updates: ExtractedProfileUpdate[],
+    nowMs: number,
+  ): number {
+    let profilesUpdated = 0
+    for (const update of updates) {
+      const userId = cleanIdentityString(update.userId)
+      if (!userId) continue
+
+      let profile = state.profiles[userId]
+      if (!profile) {
+        profile = createDefaultMemberProfile({
+          userId,
+          displayName: update.groupNick || update.userNick || update.displayName || userId,
+          userNick: update.userNick,
+          groupNick: update.groupNick,
+          familiarity: DEFAULT_PROFILE_FAMILIARITY,
+          interactionCount: 1,
+          nowMs,
+        })
+        state.profiles[userId] = profile
+      } else {
+        if (update.userNick && !profile.userNick) profile.userNick = update.userNick
+        if (update.groupNick && !profile.groupNick) profile.groupNick = update.groupNick
+      }
+
+      if (update.addTraits?.length) {
+        profile.traits = mergeUniqueCaseInsensitive(
+          profile.traits,
+          update.addTraits,
+          MEMORY_LIMITS.maxProfileTraits,
+        )
+      }
+      if (update.addInterests?.length) {
+        profile.interests = mergeUniqueCaseInsensitive(
+          profile.interests,
+          update.addInterests,
+          MEMORY_LIMITS.maxProfileInterests,
+        )
+      }
+      if (update.addFacts?.length) {
+        profile.notableFacts = mergeUniqueCaseInsensitive(
+          profile.notableFacts,
+          update.addFacts,
+          MEMORY_LIMITS.maxProfileFacts,
+        )
+      }
+      if (typeof update.warmthDelta === 'number' && update.warmthDelta !== 0) {
+        profile.warmth = clamp(roundTo(profile.warmth + update.warmthDelta, 2), -1, 1)
+      }
+      profile.updatedAt = nowMs
+      profilesUpdated++
+    }
+    return profilesUpdated
+  }
+
+  private async runPostConsolidationPromotions(
+    groupId: string,
+    aiPromoteCandidateIds: string[],
+    nowMs: number,
+  ): Promise<number> {
+    let promotedCount = 0
+    for (const memoryId of aiPromoteCandidateIds) {
+      const promoted = await this.promoteMemoryToGlobal(groupId, memoryId, 'ai_essential', nowMs)
+      if (promoted) promotedCount++
+    }
+    const autoPromoted = await this.evaluateGlobalPromotions(groupId, nowMs)
+    return promotedCount + autoPromoted.memoriesPromoted
   }
 
   /**
@@ -225,217 +699,91 @@ export class GroupMemoryManager {
   async consolidate(
     groupId: string,
     options: { nowMs?: number; forceMode?: 'llm' | 'heuristic' } = {},
-  ): Promise<{ added: number; merged: number; superseded: number; profilesUpdated: number }> {
+  ): Promise<{
+    added: number
+    merged: number
+    superseded: number
+    profilesUpdated: number
+    promotedToGlobal: number
+  }> {
     if (this.consolidating.has(groupId)) {
-      return { added: 0, merged: 0, superseded: 0, profilesUpdated: 0 }
+      return { added: 0, merged: 0, superseded: 0, profilesUpdated: 0, promotedToGlobal: 0 }
     }
     this.consolidating.add(groupId)
     const nowMs = options.nowMs ?? Date.now()
+    const cfg = this.getConfig(groupId)
 
     try {
       const state = await this.store.load(groupId)
       if (state.workingBuffer.length === 0) {
-        return { added: 0, merged: 0, superseded: 0, profilesUpdated: 0 }
+        return { added: 0, merged: 0, superseded: 0, profilesUpdated: 0, promotedToGlobal: 0 }
       }
 
       const extraction = await extractMemoriesFromConversation({
-        mode: options.forceMode ?? this.config.extractionMode,
+        mode: options.forceMode ?? cfg.extractionMode,
         executor: this.executor,
-        model: this.config.extractionModel,
+        model: cfg.extractionModel,
         messages: state.workingBuffer,
-        existingMemories: state.memories.filter((m) => !m.supersededBy),
+        existingMemories: state.memories.filter((memory) => !memory.supersededBy),
         profiles: state.profiles,
       })
 
-      let added = 0
-      let merged = 0
-      let superseded = 0
-      const newlyCreatedIds: string[] = []
-
-      for (const draft of extraction.memories) {
-        // Check for near-duplicate among active memories -> reinforce & merge instead of duplicating
-        const existingMatch = state.memories.find(
-          (m) =>
-            !m.supersededBy &&
-            computeTokenOverlapSimilarity(m.summary, draft.summary) >= 0.62,
-        )
-
-        if (existingMatch) {
-          const reinforced = reinforceMemoryOnRecall(
-            existingMatch,
-            nowMs,
-            this.config.forgettingRateMultiplier,
-          )
-          existingMatch.stabilityHours = Math.max(
-            reinforced.stabilityHours,
-            existingMatch.stabilityHours * 1.25,
-          )
-          existingMatch.lastRecalledAt = nowMs
-          existingMatch.recallCount = reinforced.recallCount
-          existingMatch.importance = Math.max(existingMatch.importance, draft.importance)
-          existingMatch.entities = mergeUniqueStrings(existingMatch.entities, draft.entities, 10)
-          existingMatch.participants = mergeUniqueStrings(
-            existingMatch.participants,
-            draft.participantIds,
-            8,
-          )
-          existingMatch.participantNames = mergeUniqueStrings(
-            existingMatch.participantNames,
-            draft.participantNames,
-            8,
-          )
-          merged++
-          continue
-        }
-
-        const id = `mem_${randomUUID().slice(0, 8)}`
-        const stabilityHours = computeInitialStabilityHours({
-          type: draft.type,
-          importance: draft.importance,
-          emotionalArousal: draft.emotionalArousal,
-          emotionalValence: draft.emotionalValence,
-        })
-
-        // Handle contradiction superseding
-        if (draft.supersedesMemoryId) {
-          const old = state.memories.find((m) => m.id === draft.supersedesMemoryId)
-          if (old && !old.supersededBy) {
-            old.supersededBy = id
-            superseded++
-          }
-        }
-
-        // Link associatively to existing memories sharing entities or participants
-        const relatedIds: string[] = []
-        for (const existing of state.memories) {
-          if (existing.supersededBy) continue
-          const sharedEntity = existing.entities.some((e) =>
-            draft.entities.some((de) => de.toLowerCase() === e.toLowerCase()),
-          )
-          if (sharedEntity) {
-            relatedIds.push(existing.id)
-            existing.relatedIds = mergeUniqueStrings(existing.relatedIds, [id], 8)
-            if (relatedIds.length >= 4) break
-          }
-        }
-
-        const node: MemoryNode = {
-          id,
-          groupId,
-          type: draft.type,
-          summary: draft.summary,
-          gist: draft.gist ?? createHazyGist(draft.summary, draft.entities, draft.participantNames),
-          participants: draft.participantIds,
-          participantNames: draft.participantNames,
-          entities: draft.entities,
-          importance: draft.importance,
-          emotionalValence: draft.emotionalValence,
-          emotionalArousal: draft.emotionalArousal,
-          stabilityHours,
-          createdAt: nowMs,
-          lastRecalledAt: nowMs,
-          recallCount: 0,
-          pinned: false,
-          relatedIds,
-        }
-        state.memories.push(node)
-        newlyCreatedIds.push(id)
-        added++
-      }
-
-      // Cross-link memories created from the same conversation batch
-      if (newlyCreatedIds.length > 1) {
-        for (const id of newlyCreatedIds) {
-          const node = state.memories.find((m) => m.id === id)
-          if (!node) continue
-          node.relatedIds = mergeUniqueStrings(
-            node.relatedIds,
-            newlyCreatedIds.filter((other) => other !== id),
-            8,
-          )
-        }
-      }
-
-      // Apply profile updates
-      let profilesUpdated = 0
-      for (const upd of extraction.profileUpdates) {
-        let profile = state.profiles[upd.userId]
-        if (!profile) {
-          profile = {
-            userId: upd.userId,
-            displayName: upd.displayName || upd.userId,
-            aliases: [],
-            traits: [],
-            interests: [],
-            notableFacts: [],
-            familiarity: 10,
-            warmth: 0.1,
-            lastSeenAt: nowMs,
-            interactionCount: 1,
-            updatedAt: nowMs,
-          }
-          state.profiles[upd.userId] = profile
-        }
-        if (upd.addTraits?.length) {
-          profile.traits = mergeUniqueStrings(profile.traits, upd.addTraits, 8)
-        }
-        if (upd.addInterests?.length) {
-          profile.interests = mergeUniqueStrings(profile.interests, upd.addInterests, 10)
-        }
-        if (upd.addFacts?.length) {
-          profile.notableFacts = mergeUniqueStrings(profile.notableFacts, upd.addFacts, 10)
-        }
-        if (typeof upd.warmthDelta === 'number' && upd.warmthDelta !== 0) {
-          profile.warmth = Math.max(-1, Math.min(1, Math.round((profile.warmth + upd.warmthDelta) * 100) / 100))
-        }
-        profile.updatedAt = nowMs
-        profilesUpdated++
-      }
+      const { added, merged, superseded, aiPromoteCandidateIds } = this.applyExtractedMemories(
+        state,
+        groupId,
+        extraction.memories,
+        cfg,
+        nowMs,
+      )
+      const profilesUpdated = this.applyExtractedProfileUpdates(state, extraction.profileUpdates, nowMs)
 
       if (extraction.groupCultureAdditions.length > 0) {
-        state.groupCulture = mergeUniqueStrings(state.groupCulture, extraction.groupCultureAdditions, 15)
+        state.groupCulture = mergeUniqueCaseInsensitive(
+          state.groupCulture,
+          extraction.groupCultureAdditions,
+          MEMORY_LIMITS.maxGroupCultureNotes,
+        )
       }
 
       state.unconsolidatedCount = 0
       state.lastConsolidatedAt = nowMs
 
-      // Enforce per-group active memory cap by archiving lowest retrievability/importance non-pinned nodes
       this.enforceCapacity(state, nowMs)
       this.store.markDirty(groupId)
 
-      return { added, merged, superseded, profilesUpdated }
+      const promotedToGlobal =
+        groupId !== GLOBAL_MEMORY_SCOPE && cfg.globalPromotionEnabled
+          ? await this.runPostConsolidationPromotions(groupId, aiPromoteCandidateIds, nowMs)
+          : 0
+
+      return { added, merged, superseded, profilesUpdated, promotedToGlobal }
     } finally {
       this.consolidating.delete(groupId)
     }
   }
 
-  private enforceCapacity(state: GroupMemoryState, nowMs: number) {
-    const cap = Math.max(10, this.config.maxActiveMemoriesPerGroup)
+  private enforceCapacity(state: GroupMemoryState, nowMs: number): void {
+    const cfg = this.getConfig(state.groupId)
+    const cap =
+      state.groupId === GLOBAL_MEMORY_SCOPE
+        ? Math.max(MIN_CAPACITY_FLOOR, this.config.maxGlobalMemories)
+        : Math.max(MIN_CAPACITY_FLOOR, cfg.maxActiveMemoriesPerGroup)
     if (state.memories.length <= cap) return
 
-    const scored = state.memories.map((m) => ({
-      m,
-      keepScore: m.pinned
+    const scored = state.memories.map((memory) => ({
+      memory,
+      keepScore: memory.isPinned
         ? Infinity
-        : computeRetrievability(m, nowMs, this.config.forgettingRateMultiplier) * 0.65 +
-          (m.importance / 10) * 0.35,
+        : computeRetrievability(memory, nowMs, cfg.forgettingRateMultiplier) *
+            CAPACITY_RETRIEVABILITY_WEIGHT +
+          (memory.importance / IMPORTANCE_SCALE) * CAPACITY_IMPORTANCE_WEIGHT,
     }))
     scored.sort((a, b) => b.keepScore - a.keepScore)
 
-    const kept = scored.slice(0, cap).map((s) => s.m)
-    const dropped = scored.slice(cap).map((s) => s.m)
+    const kept = scored.slice(0, cap).map((entry) => entry.memory)
+    const dropped = scored.slice(cap).map((entry) => entry.memory)
 
-    for (const d of dropped) {
-      state.archivedMemories.push({
-        id: d.id,
-        type: d.type,
-        summary: d.summary,
-        createdAt: d.createdAt,
-        forgottenAt: nowMs,
-        recallCount: d.recallCount,
-      })
-    }
-    state.archivedMemories = state.archivedMemories.slice(-100)
+    archiveMemoryNodes(state, dropped, nowMs)
     state.memories = kept
   }
 
@@ -444,26 +792,20 @@ export class GroupMemoryManager {
    * archives memories whose retrievability has decayed below `forgetThreshold`.
    */
   async runForgettingSweep(groupId: string, nowMs = Date.now()): Promise<ForgettingSweepReport> {
+    const cfg = this.getConfig(groupId)
     const state = await this.store.load(groupId)
     let vivid = 0
     let hazy = 0
     let dormant = 0
-    let newlyForgotten = 0
 
     const remaining: MemoryNode[] = []
+    const newlyForgottenNodes: MemoryNode[] = []
+
     for (const memory of state.memories) {
-      const r = computeRetrievability(memory, nowMs, this.config.forgettingRateMultiplier)
-      const clarity = classifyClarity(r, this.config)
-      if (clarity === 'forgotten' && !memory.pinned) {
-        newlyForgotten++
-        state.archivedMemories.push({
-          id: memory.id,
-          type: memory.type,
-          summary: memory.summary,
-          createdAt: memory.createdAt,
-          forgottenAt: nowMs,
-          recallCount: memory.recallCount,
-        })
+      const retrievability = computeRetrievability(memory, nowMs, cfg.forgettingRateMultiplier)
+      const clarity = classifyClarity(retrievability, cfg)
+      if (clarity === 'forgotten' && !memory.isPinned) {
+        newlyForgottenNodes.push(memory)
         continue
       }
       remaining.push(memory)
@@ -472,9 +814,9 @@ export class GroupMemoryManager {
       else dormant++
     }
 
-    if (newlyForgotten > 0) {
+    if (newlyForgottenNodes.length > 0) {
       state.memories = remaining
-      state.archivedMemories = state.archivedMemories.slice(-100)
+      archiveMemoryNodes(state, newlyForgottenNodes, nowMs)
       this.store.markDirty(groupId)
     }
 
@@ -483,117 +825,419 @@ export class GroupMemoryManager {
       vivid,
       hazy,
       dormant,
-      newlyForgotten,
+      newlyForgotten: newlyForgottenNodes.length,
       totalRemaining: remaining.length,
     }
   }
 
-  async runGlobalForgettingSweep(nowMs = Date.now()): Promise<ForgettingSweepReport[]> {
-    const groupIds = await this.store.listStoredGroupIds()
-    const reports: ForgettingSweepReport[] = []
-    for (const gid of groupIds) {
-      reports.push(await this.runForgettingSweep(gid, nowMs))
-    }
-    return reports
+  /**
+   * Promotes a specific memory node from a group workspace into the Global Memory Workspace.
+   * Deduplicates against existing global memories and marks provenance cleanly.
+   */
+  async promoteMemoryToGlobal(
+    sourceGroupId: string,
+    memoryId: string,
+    reason: PromotionReason = 'manual',
+    nowMs = Date.now(),
+  ): Promise<MemoryNode | undefined> {
+    if (sourceGroupId === GLOBAL_MEMORY_SCOPE) return undefined
+    const sourceState = await this.store.load(sourceGroupId)
+    const sourceNode = sourceState.memories.find(
+      (memory) => memory.id === memoryId && !memory.supersededBy,
+    )
+    if (!sourceNode) return undefined
+
+    const globalState = await this.store.loadGlobal()
+    const { promotedNode, wasCreated } = promoteNodeToGlobalState({
+      sourceGroupId,
+      sourceNode,
+      globalState,
+      reason,
+      nowMs,
+    })
+
+    if (wasCreated) this.enforceCapacity(globalState, nowMs)
+    this.store.markDirty(sourceGroupId)
+    this.store.markDirty(GLOBAL_MEMORY_SCOPE)
+    return promotedNode
   }
 
-  async addManualMemory(params: {
-    groupId: string
+  /**
+   * Promotes a deeply familiar group member's core impression into the Global Memory Workspace.
+   */
+  async promoteProfileToGlobal(
+    sourceGroupId: string,
+    userId: string,
+    nowMs = Date.now(),
+  ): Promise<MemberProfile | undefined> {
+    if (sourceGroupId === GLOBAL_MEMORY_SCOPE) return undefined
+    const sourceState = await this.store.load(sourceGroupId)
+    const sourceProfile = sourceState.profiles[userId]
+    if (!sourceProfile) return undefined
+
+    const globalState = await this.store.loadGlobal()
+    const promoted = promoteProfileToGlobalState(sourceProfile, globalState, nowMs)
+    this.store.markDirty(GLOBAL_MEMORY_SCOPE)
+    return promoted
+  }
+
+  /**
+   * Scans a group workspace for long-term very strong memories & member impressions
+   * that meet strict thresholds and automatically promotes them to the Global Memory Workspace.
+   */
+  async evaluateGlobalPromotions(
+    groupId: string,
+    nowMs = Date.now(),
+  ): Promise<{ memoriesPromoted: number; profilesPromoted: number }> {
+    const cfg = this.getConfig(groupId)
+    if (groupId === GLOBAL_MEMORY_SCOPE || !cfg.globalPromotionEnabled) {
+      return { memoriesPromoted: 0, profilesPromoted: 0 }
+    }
+
+    const [sourceState, globalState] = await Promise.all([
+      this.store.load(groupId),
+      this.store.loadGlobal(),
+    ])
+
+    const outcome = evaluateGroupPromotionsOnState({
+      sourceGroupId: groupId,
+      sourceState,
+      globalState,
+      config: cfg,
+      nowMs,
+    })
+
+    if (outcome.hasCreatedGlobalMemory) this.enforceCapacity(globalState, nowMs)
+    if (outcome.didTouchSource) this.store.markDirty(groupId)
+    if (outcome.didTouchGlobal) this.store.markDirty(GLOBAL_MEMORY_SCOPE)
+
+    return {
+      memoriesPromoted: outcome.memoriesPromoted,
+      profilesPromoted: outcome.profilesPromoted,
+    }
+  }
+
+  /** Directly inserts a memory into the Global Memory Workspace with durable initial stability. */
+  async addGlobalMemory(params: {
     summary: string
     type?: MemoryType
     importance?: number
-    pinned?: boolean
+    isPinned?: boolean
+    participants?: string[]
+    participantNames?: string[]
+    entities?: string[]
+    sourceGroupId?: string
+    promotionReason?: PromotionReason
+    nowMs?: number
+  }): Promise<MemoryNode> {
+    const node = await this.addManualMemory({
+      groupId: GLOBAL_MEMORY_SCOPE,
+      summary: params.summary,
+      type: params.type ?? 'fact',
+      importance: params.importance ?? DEFAULT_GLOBAL_IMPORTANCE,
+      isPinned: params.isPinned ?? false,
+      participants: params.participants,
+      participantNames: params.participantNames,
+      entities: params.entities,
+      nowMs: params.nowMs,
+    })
+    node.scope = 'global'
+    node.sourceGroupId = params.sourceGroupId
+    node.promotionReason = params.promotionReason ?? 'manual'
+    node.promotedAt = params.nowMs ?? Date.now()
+    node.stabilityHours = Math.max(node.stabilityHours, MEMORY_LIMITS.globalPromotionMinStabilityHours)
+    this.store.markDirty(GLOBAL_MEMORY_SCOPE)
+    return node
+  }
+
+  /** Lists all active memories in the Global Memory Workspace ordered by retrievability. */
+  async listGlobalMemories(nowMs = Date.now()) {
+    return this.listMemories(GLOBAL_MEMORY_SCOPE, nowMs)
+  }
+
+  /** Lists all member profiles stored in the Global Memory Workspace. */
+  async listGlobalProfiles(): Promise<MemberProfile[]> {
+    return this.listMemberProfiles(GLOBAL_MEMORY_SCOPE)
+  }
+
+  /** Pins or unpins a memory inside the Global Memory Workspace. */
+  async pinGlobalMemory(memoryId: string, isPinned = true): Promise<boolean> {
+    return this.pinMemory(GLOBAL_MEMORY_SCOPE, memoryId, isPinned)
+  }
+
+  /** Archives (forgets) a memory inside the Global Memory Workspace. */
+  async forgetGlobalMemory(memoryId: string, nowMs = Date.now()): Promise<boolean> {
+    return this.forgetMemory(GLOBAL_MEMORY_SCOPE, memoryId, nowMs)
+  }
+
+  /** Computes clarity and retention statistics for the Global Memory Workspace. */
+  async getGlobalStats(nowMs = Date.now()) {
+    return this.getStats(GLOBAL_MEMORY_SCOPE, nowMs)
+  }
+
+  /** Evaluates global promotions and executes forgetting sweeps across every stored workspace. */
+  async runGlobalForgettingSweep(nowMs = Date.now()): Promise<ForgettingSweepReport[]> {
+    const groupIds = await this.store.listStoredGroupIds()
+    const reports: ForgettingSweepReport[] = []
+    for (const groupId of groupIds) {
+      await this.evaluateGlobalPromotions(groupId, nowMs)
+      reports.push(await this.runForgettingSweep(groupId, nowMs))
+    }
+    reports.push(await this.runForgettingSweep(GLOBAL_MEMORY_SCOPE, nowMs))
+    return reports
+  }
+
+  /** Manually creates a memory node in `params.groupId` and enforces workspace capacity. */
+  async addManualMemory(params: {
+    groupId: string
+    summary: string
+    gist?: string
+    type?: MemoryType
+    importance?: number
+    isPinned?: boolean
     participants?: string[]
     participantNames?: string[]
     entities?: string[]
     nowMs?: number
   }): Promise<MemoryNode> {
+    const summary = params.summary.trim()
+    if (!summary) {
+      throw new Error('summary is required')
+    }
     const nowMs = params.nowMs ?? Date.now()
     const state = await this.store.load(params.groupId)
-    const type = params.type ?? 'fact'
-    const importance = Math.max(1, Math.min(10, params.importance ?? 8))
-    const entities = params.entities ?? []
-    const participantNames = params.participantNames ?? []
+    const type = params.type && VALID_MEMORY_TYPES.has(params.type) ? params.type : 'fact'
+    const importance = clamp(Math.round(params.importance ?? DEFAULT_MANUAL_IMPORTANCE), 1, 10)
+    const entities = cleanStringList(params.entities ?? [], MEMORY_LIMITS.maxMemoryEntities)
+    const participants = cleanStringList(params.participants ?? [], MEMORY_LIMITS.maxMemoryParticipants)
+    const participantNames = cleanStringList(
+      params.participantNames ?? [],
+      MEMORY_LIMITS.maxMemoryParticipants,
+    )
+    const customGist = params.gist?.trim()
     const node: MemoryNode = {
       id: `mem_${randomUUID().slice(0, 8)}`,
       groupId: params.groupId,
+      scope: params.groupId === GLOBAL_MEMORY_SCOPE ? 'global' : 'group',
       type,
-      summary: params.summary.trim(),
-      gist: createHazyGist(params.summary, entities, participantNames),
-      participants: params.participants ?? [],
+      summary,
+      gist: customGist || createHazyGist(summary, entities, participantNames),
+      participants,
       participantNames,
       entities,
       importance,
-      emotionalValence: 0.1,
-      emotionalArousal: 0.4,
+      emotionalValence: DEFAULT_MANUAL_VALENCE,
+      emotionalArousal: DEFAULT_MANUAL_AROUSAL,
       stabilityHours: computeInitialStabilityHours({
         type,
         importance,
-        emotionalArousal: 0.4,
-        emotionalValence: 0.1,
+        emotionalArousal: DEFAULT_MANUAL_AROUSAL,
+        emotionalValence: DEFAULT_MANUAL_VALENCE,
       }),
       createdAt: nowMs,
       lastRecalledAt: nowMs,
       recallCount: 0,
-      pinned: Boolean(params.pinned),
+      isPinned: Boolean(params.isPinned),
       relatedIds: [],
     }
     state.memories.push(node)
+    this.enforceCapacity(state, nowMs)
     this.store.markDirty(params.groupId)
     return node
   }
 
-  async pinMemory(groupId: string, memoryId: string, pinned = true): Promise<boolean> {
+  /** Updates mutable fields of an existing active memory node. */
+  async updateMemory(
+    groupId: string,
+    memoryId: string,
+    patch: {
+      type?: MemoryType
+      summary?: string
+      gist?: string
+      entities?: string[]
+      participants?: string[]
+      participantNames?: string[]
+      importance?: number
+      stabilityHours?: number
+      isPinned?: boolean
+      refreshRecall?: boolean
+    },
+    nowMs = Date.now(),
+  ): Promise<MemoryNode | undefined> {
     const state = await this.store.load(groupId)
-    const mem = state.memories.find((m) => m.id === memoryId)
-    if (!mem) return false
-    mem.pinned = pinned
+    const memory = state.memories.find((item) => item.id === memoryId)
+    if (!memory) return undefined
+
+    if (patch.type !== undefined && VALID_MEMORY_TYPES.has(patch.type)) {
+      memory.type = patch.type
+    }
+    if (patch.summary !== undefined) {
+      const trimmed = patch.summary.trim()
+      if (trimmed) memory.summary = trimmed
+    }
+    if (patch.entities !== undefined) {
+      memory.entities = cleanStringList(patch.entities, MEMORY_LIMITS.maxMemoryEntities)
+    }
+    if (patch.participants !== undefined) {
+      memory.participants = cleanStringList(patch.participants, MEMORY_LIMITS.maxMemoryParticipants)
+    }
+    if (patch.participantNames !== undefined) {
+      memory.participantNames = cleanStringList(
+        patch.participantNames,
+        MEMORY_LIMITS.maxMemoryParticipants,
+      )
+    }
+    if (patch.gist !== undefined) {
+      const trimmedGist = patch.gist.trim()
+      memory.gist = trimmedGist || createHazyGist(memory.summary, memory.entities, memory.participantNames)
+    }
+    if (typeof patch.importance === 'number' && Number.isFinite(patch.importance)) {
+      memory.importance = clamp(Math.round(patch.importance), 1, 10)
+    }
+    if (typeof patch.stabilityHours === 'number' && Number.isFinite(patch.stabilityHours)) {
+      memory.stabilityHours = clamp(roundTo(patch.stabilityHours, 1), MIN_STABILITY_HOURS, MAX_STABILITY_HOURS)
+    }
+    if (typeof patch.isPinned === 'boolean') {
+      memory.isPinned = patch.isPinned
+    }
+    if (patch.refreshRecall) {
+      memory.lastRecalledAt = nowMs
+    }
+
+    this.store.markDirty(groupId)
+    return memory
+  }
+
+  private removeDanglingMemoryLinks(memories: MemoryNode[], removedMemoryId: string): void {
+    for (const other of memories) {
+      if (other.relatedIds.includes(removedMemoryId)) {
+        other.relatedIds = other.relatedIds.filter((id) => id !== removedMemoryId)
+      }
+      if (other.supersededBy === removedMemoryId) {
+        delete other.supersededBy
+      }
+    }
+  }
+
+  /** Permanently deletes an active memory node and clears dangling links to it. */
+  async deleteMemory(groupId: string, memoryId: string): Promise<boolean> {
+    const state = await this.store.load(groupId)
+    const index = state.memories.findIndex((memory) => memory.id === memoryId)
+    if (index < 0) return false
+    state.memories.splice(index, 1)
+    this.removeDanglingMemoryLinks(state.memories, memoryId)
     this.store.markDirty(groupId)
     return true
   }
 
+  /** Restores an archived memory back into active memories with refreshed stability. */
+  async restoreArchivedMemory(
+    groupId: string,
+    memoryId: string,
+    nowMs = Date.now(),
+  ): Promise<MemoryNode | undefined> {
+    const state = await this.store.load(groupId)
+    const index = state.archivedMemories.findIndex((archived) => archived.id === memoryId)
+    if (index < 0) return undefined
+    const [archived] = state.archivedMemories.splice(index, 1)
+    const type = VALID_MEMORY_TYPES.has(archived.type) ? archived.type : 'fact'
+    const node: MemoryNode = {
+      id: archived.id,
+      groupId,
+      scope: groupId === GLOBAL_MEMORY_SCOPE ? 'global' : 'group',
+      type,
+      summary: archived.summary,
+      gist: createHazyGist(archived.summary, [], []),
+      participants: [],
+      participantNames: [],
+      entities: [],
+      importance: DEFAULT_RESTORED_IMPORTANCE,
+      emotionalValence: DEFAULT_MANUAL_VALENCE,
+      emotionalArousal: DEFAULT_MANUAL_AROUSAL,
+      stabilityHours: computeInitialStabilityHours({
+        type,
+        importance: DEFAULT_RESTORED_IMPORTANCE,
+        emotionalArousal: DEFAULT_MANUAL_AROUSAL,
+        emotionalValence: DEFAULT_MANUAL_VALENCE,
+      }),
+      createdAt: archived.createdAt,
+      lastRecalledAt: nowMs,
+      recallCount: archived.recallCount,
+      isPinned: false,
+      relatedIds: [],
+    }
+    state.memories.push(node)
+    this.enforceCapacity(state, nowMs)
+    this.store.markDirty(groupId)
+    return node
+  }
+
+  /** Permanently removes a single entry from `archivedMemories`. */
+  async deleteArchivedMemory(groupId: string, memoryId: string): Promise<boolean> {
+    const state = await this.store.load(groupId)
+    const index = state.archivedMemories.findIndex((archived) => archived.id === memoryId)
+    if (index < 0) return false
+    state.archivedMemories.splice(index, 1)
+    this.store.markDirty(groupId)
+    return true
+  }
+
+  /** Clears all archived memories for `groupId` and returns the count removed. */
+  async clearArchivedMemories(groupId: string): Promise<number> {
+    const state = await this.store.load(groupId)
+    const count = state.archivedMemories.length
+    if (count === 0) return 0
+    state.archivedMemories = []
+    this.store.markDirty(groupId)
+    return count
+  }
+
+  /** Pins or unpins an active memory so it never decays or gets pruned. */
+  async pinMemory(groupId: string, memoryId: string, isPinned = true): Promise<boolean> {
+    const state = await this.store.load(groupId)
+    const memory = state.memories.find((item) => item.id === memoryId)
+    if (!memory) return false
+    memory.isPinned = isPinned
+    this.store.markDirty(groupId)
+    return true
+  }
+
+  /** Moves an active memory node into `archivedMemories` and removes dangling links. */
   async forgetMemory(groupId: string, memoryId: string, nowMs = Date.now()): Promise<boolean> {
     const state = await this.store.load(groupId)
-    const idx = state.memories.findIndex((m) => m.id === memoryId)
-    if (idx < 0) return false
-    const [removed] = state.memories.splice(idx, 1)
-    state.archivedMemories.push({
-      id: removed.id,
-      type: removed.type,
-      summary: removed.summary,
-      createdAt: removed.createdAt,
-      forgottenAt: nowMs,
-      recallCount: removed.recallCount,
-    })
-    state.archivedMemories = state.archivedMemories.slice(-100)
+    const index = state.memories.findIndex((memory) => memory.id === memoryId)
+    if (index < 0) return false
+    const [removed] = state.memories.splice(index, 1)
+    this.removeDanglingMemoryLinks(state.memories, memoryId)
+    archiveMemoryNodes(state, [removed], nowMs)
     this.store.markDirty(groupId)
     return true
   }
 
+  /** Lists all active memories for `groupId` annotated with current retrievability and clarity. */
   async listMemories(
     groupId: string,
     nowMs = Date.now(),
   ): Promise<Array<{ memory: MemoryNode; retrievability: number; clarity: MemoryClarity }>> {
+    const cfg = this.getConfig(groupId)
     const state = await this.store.load(groupId)
     return state.memories
       .map((memory) => {
-        const retrievability = computeRetrievability(
-          memory,
-          nowMs,
-          this.config.forgettingRateMultiplier,
-        )
-        const clarity = classifyClarity(retrievability, this.config)
+        const retrievability = computeRetrievability(memory, nowMs, cfg.forgettingRateMultiplier)
+        const clarity = classifyClarity(retrievability, cfg)
         return { memory, retrievability, clarity }
       })
       .sort((a, b) => b.retrievability - a.retrievability)
   }
 
+  /** Returns up to `limit` most recent working buffer messages for `groupId`. */
   async getRecentWorkingMessages(groupId: string, limit?: number): Promise<WorkingMessage[]> {
     const state = await this.store.load(groupId)
     if (!limit || limit >= state.workingBuffer.length) return [...state.workingBuffer]
     return state.workingBuffer.slice(-limit)
   }
 
+  /** Clears the short-term working buffer and unconsolidated counter for `groupId`. */
   async clearWorkingBuffer(groupId: string): Promise<void> {
     const state = await this.store.load(groupId)
     state.workingBuffer = []
@@ -601,20 +1245,175 @@ export class GroupMemoryManager {
     this.store.markDirty(groupId)
   }
 
+  /** Retrieves a single member profile by `userId` from `groupId`. */
   async getMemberProfile(groupId: string, userId: string): Promise<MemberProfile | undefined> {
     const state = await this.store.load(groupId)
     return state.profiles[userId]
   }
 
+  /** Lists all member profiles in `groupId` sorted by familiarity and recency. */
   async listMemberProfiles(groupId: string): Promise<MemberProfile[]> {
     const state = await this.store.load(groupId)
-    return Object.values(state.profiles).sort((a, b) => b.familiarity - a.familiarity || b.lastSeenAt - a.lastSeenAt)
+    return Object.values(state.profiles).sort(
+      (a, b) => b.familiarity - a.familiarity || b.lastSeenAt - a.lastSeenAt,
+    )
   }
 
+  /** Creates or updates a member profile inside `groupId`. */
+  async upsertMemberProfile(
+    groupId: string,
+    userId: string,
+    patch: {
+      displayName?: string
+      userNick?: string
+      groupNick?: string
+      aliases?: string[]
+      traits?: string[]
+      interests?: string[]
+      notableFacts?: string[]
+      familiarity?: number
+      warmth?: number
+      interactionCount?: number
+    },
+    nowMs = Date.now(),
+  ): Promise<MemberProfile> {
+    const trimmedUserId = userId.trim()
+    if (!trimmedUserId) throw new Error('userId is required')
+    const state = await this.store.load(groupId)
+    let profile = state.profiles[trimmedUserId]
+    if (!profile) {
+      const initialUserNick = patch.userNick?.trim() || undefined
+      const initialGroupNick = patch.groupNick?.trim() || undefined
+      profile = createDefaultMemberProfile({
+        userId: trimmedUserId,
+        displayName: patch.displayName?.trim() || initialGroupNick || initialUserNick || trimmedUserId,
+        userNick: initialUserNick,
+        groupNick: initialGroupNick,
+        familiarity: DEFAULT_PROFILE_FAMILIARITY,
+        interactionCount: 0,
+        nowMs,
+      })
+      state.profiles[trimmedUserId] = profile
+    }
+
+    if (patch.userNick !== undefined) {
+      const trimmed = patch.userNick.trim()
+      if (trimmed) profile.userNick = trimmed
+      else delete profile.userNick
+    }
+    if (patch.groupNick !== undefined) {
+      const trimmed = patch.groupNick.trim()
+      if (trimmed) profile.groupNick = trimmed
+      else delete profile.groupNick
+    }
+    if (patch.displayName !== undefined) {
+      const trimmed = patch.displayName.trim()
+      if (trimmed) profile.displayName = trimmed
+      else profile.displayName = profile.groupNick || profile.userNick || trimmedUserId
+    }
+    if (patch.aliases !== undefined) {
+      profile.aliases = cleanStringList(patch.aliases, MEMORY_LIMITS.maxProfileAliases)
+    }
+    if (patch.traits !== undefined) {
+      profile.traits = cleanStringList(patch.traits, MEMORY_LIMITS.maxProfileTraits)
+    }
+    if (patch.interests !== undefined) {
+      profile.interests = cleanStringList(patch.interests, MEMORY_LIMITS.maxProfileInterests)
+    }
+    if (patch.notableFacts !== undefined) {
+      profile.notableFacts = cleanStringList(patch.notableFacts, MEMORY_LIMITS.maxProfileFacts)
+    }
+    if (typeof patch.familiarity === 'number' && Number.isFinite(patch.familiarity)) {
+      profile.familiarity = clamp(roundTo(patch.familiarity, 1), 0, 100)
+    }
+    if (typeof patch.warmth === 'number' && Number.isFinite(patch.warmth)) {
+      profile.warmth = clamp(roundTo(patch.warmth, 2), -1, 1)
+    }
+    if (typeof patch.interactionCount === 'number' && Number.isFinite(patch.interactionCount)) {
+      profile.interactionCount = Math.max(0, Math.round(patch.interactionCount))
+    }
+    profile.updatedAt = nowMs
+    this.store.markDirty(groupId)
+    return profile
+  }
+
+  /** Deletes a member profile from `groupId`. */
+  async deleteMemberProfile(groupId: string, userId: string): Promise<boolean> {
+    const trimmedUserId = userId.trim()
+    if (!trimmedUserId) return false
+    const state = await this.store.load(groupId)
+    if (!Object.prototype.hasOwnProperty.call(state.profiles, trimmedUserId)) return false
+    delete state.profiles[trimmedUserId]
+    this.store.markDirty(groupId)
+    return true
+  }
+
+  /** Replaces the group culture notes list with deduplicated entries. */
+  async setGroupCulture(groupId: string, items: string[]): Promise<string[]> {
+    const state = await this.store.load(groupId)
+    state.groupCulture = cleanStringList(items, MEMORY_LIMITS.maxGroupCultureNotes)
+    this.store.markDirty(groupId)
+    return state.groupCulture
+  }
+
+  /** Lists all non-global stored group workspace IDs. */
   async listGroupIds(): Promise<string[]> {
     return this.store.listStoredGroupIds()
   }
 
+  /**
+   * Deletes an isolated group/direct workspace from memory cache and disk.
+   * Refuses to delete the global memory workspace (`__global__`).
+   */
+  async deleteGroupWorkspace(groupId: string): Promise<boolean> {
+    return this.store.deleteGroup(groupId)
+  }
+
+  /**
+   * Merges all working messages, active memories, archived memories, member profiles,
+   * and group culture from `sourceGroupId` into `targetGroupId` (with deduplication),
+   * then deletes the duplicate `sourceGroupId` workspace file.
+   */
+  async mergeGroupWorkspaces(
+    sourceGroupId: string,
+    targetGroupId: string,
+    nowMs = Date.now(),
+  ): Promise<{
+    ok: boolean
+    mergedMemories: number
+    mergedProfiles: number
+    mergedWorkingMessages: number
+  }> {
+    if (
+      !sourceGroupId ||
+      !targetGroupId ||
+      sourceGroupId === targetGroupId ||
+      sourceGroupId === GLOBAL_MEMORY_SCOPE ||
+      targetGroupId === GLOBAL_MEMORY_SCOPE
+    ) {
+      return { ok: false, mergedMemories: 0, mergedProfiles: 0, mergedWorkingMessages: 0 }
+    }
+
+    const [sourceState, targetState] = await Promise.all([
+      this.store.load(sourceGroupId),
+      this.store.load(targetGroupId),
+    ])
+
+    const counts = mergeGroupWorkspaceStates(sourceState, targetState, {
+      targetGroupId,
+      maxWorkingSize: this.getConfig(targetGroupId).workingBufferSize,
+      nowMs,
+    })
+
+    this.enforceCapacity(targetState, nowMs)
+    this.store.markDirty(targetGroupId)
+    await this.store.flushGroup(targetGroupId)
+    await this.store.deleteGroup(sourceGroupId)
+
+    return { ok: true, ...counts }
+  }
+
+  /** Computes aggregate clarity and storage statistics for `groupId`. */
   async getStats(groupId: string, nowMs = Date.now()): Promise<{
     workingMessages: number
     unconsolidated: number
@@ -627,19 +1426,22 @@ export class GroupMemoryManager {
     profiles: number
     cultureNotes: number
   }> {
+    const cfg = this.getConfig(groupId)
     const state = await this.store.load(groupId)
     let vivid = 0
     let hazy = 0
     let dormant = 0
     let pinned = 0
-    for (const m of state.memories) {
-      if (m.pinned) pinned++
-      const r = computeRetrievability(m, nowMs, this.config.forgettingRateMultiplier)
-      const c = classifyClarity(r, this.config)
-      if (c === 'vivid') vivid++
-      else if (c === 'hazy') hazy++
-      else if (c === 'dormant') dormant++
+
+    for (const memory of state.memories) {
+      if (memory.isPinned) pinned++
+      const retrievability = computeRetrievability(memory, nowMs, cfg.forgettingRateMultiplier)
+      const clarity = classifyClarity(retrievability, cfg)
+      if (clarity === 'vivid') vivid++
+      else if (clarity === 'hazy') hazy++
+      else if (clarity === 'dormant') dormant++
     }
+
     return {
       workingMessages: state.workingBuffer.length,
       unconsolidated: state.unconsolidatedCount,
@@ -654,6 +1456,7 @@ export class GroupMemoryManager {
     }
   }
 
+  /** Flushes all pending memory store writes to disk. */
   async flushAll(): Promise<void> {
     await this.store.flushAll()
   }

@@ -1,6 +1,32 @@
+import { clamp, roundTo } from '../utils/math.js'
 import type { MemoryClarity, MemoryNode, MemorySystemConfig, MemoryType } from './types.js'
 
 const MS_PER_HOUR = 3_600_000
+const HOURS_PER_DAY = 24
+const DEFAULT_BASE_STABILITY_HOURS = 72
+const SUPERSEDED_STABILITY_FACTOR = 0.15
+const MIN_EFFECTIVE_RATE = 0.05
+const IMPORTANCE_BASE_FACTOR = 0.4
+const IMPORTANCE_SLOPE = 0.165
+const AROUSAL_WEIGHT = 0.9
+const VALENCE_WEIGHT = 0.25
+const IMMEDIATE_RECALL_INTERVAL_THRESHOLD = 0.05
+const IMMEDIATE_RECALL_GROWTH = 1.04
+const HIGH_RETRIEVABILITY_THRESHOLD = 0.75
+const HIGH_RETRIEVABILITY_GROWTH = 1.22
+const OPTIMAL_SPACING_THRESHOLD = 0.25
+const OPTIMAL_SPACING_BASE_GROWTH = 1.65
+const OPTIMAL_SPACING_BONUS = 0.45
+const DORMANT_REACTIVATION_GROWTH = 1.38
+const RECALL_DIMINISHING_RATE = 0.05
+const RECALL_DIMINISHING_FLOOR = 0.35
+const SHORT_SUMMARY_GIST_LEN = 28
+const FALLBACK_GIST_PARTICIPANTS = 2
+const FALLBACK_GIST_ENTITIES = 3
+const FALLBACK_GIST_SNIPPET_LEN = 24
+const FAMILIARITY_GRACE_DAYS = 30
+const FAMILIARITY_FLOOR_RATIO = 0.45
+const FAMILIARITY_DECAY_TAU_DAYS = 180
 
 /**
  * Baseline stability S0 (in hours) by memory type, reflecting cognitive differences
@@ -20,26 +46,27 @@ const BASE_STABILITY_HOURS: Record<MemoryType, number> = {
 const MAX_STABILITY_HOURS = 24 * 365 // 1 year cap for non-pinned memories
 const MIN_STABILITY_HOURS = 6
 
+/**
+ * Computes initial memory stability S0 (in hours) from memory type, importance,
+ * and emotional salience (arousal + valence magnitude).
+ */
 export function computeInitialStabilityHours(params: {
   type: MemoryType
   importance: number
   emotionalArousal: number
   emotionalValence: number
 }): number {
-  const base = BASE_STABILITY_HOURS[params.type] ?? 72
-  const clampedImportance = Math.max(1, Math.min(10, params.importance))
-  const clampedArousal = Math.max(0, Math.min(1, params.emotionalArousal))
-  const clampedValence = Math.max(-1, Math.min(1, params.emotionalValence))
+  const base = BASE_STABILITY_HOURS[params.type] ?? DEFAULT_BASE_STABILITY_HOURS
+  const clampedImportance = clamp(params.importance, 1, 10)
+  const clampedArousal = clamp(params.emotionalArousal, 0, 1)
+  const clampedValence = clamp(params.emotionalValence, -1, 1)
 
-  // Importance spans 0.55x (importance=1) up to 2.05x (importance=10)
-  const importanceFactor = 0.4 + clampedImportance * 0.165
+  // Importance spans 0.565x (importance=1) up to 2.05x (importance=10)
+  const importanceFactor = IMPORTANCE_BASE_FACTOR + clampedImportance * IMPORTANCE_SLOPE
   // Emotionally vivid or strongly valenced memories consolidate deeper (amygdala modulation)
-  const emotionFactor = 1 + clampedArousal * 0.9 + Math.abs(clampedValence) * 0.25
+  const emotionFactor = 1 + clampedArousal * AROUSAL_WEIGHT + Math.abs(clampedValence) * VALENCE_WEIGHT
 
-  return Math.max(
-    MIN_STABILITY_HOURS,
-    Math.min(MAX_STABILITY_HOURS, base * importanceFactor * emotionFactor),
-  )
+  return clamp(base * importanceFactor * emotionFactor, MIN_STABILITY_HOURS, MAX_STABILITY_HOURS)
 }
 
 /**
@@ -51,20 +78,23 @@ export function computeRetrievability(
   nowMs: number,
   rateMultiplier = 1.0,
 ): number {
-  if (memory.pinned) return 1.0
+  if (memory.isPinned) return 1.0
   const elapsedMs = Math.max(0, nowMs - memory.lastRecalledAt)
   const elapsedHours = elapsedMs / MS_PER_HOUR
 
   // Superseded memories decay much faster so contradictions naturally fade away
   const effectiveStability = Math.max(
     1,
-    memory.supersededBy ? memory.stabilityHours * 0.15 : memory.stabilityHours,
+    memory.supersededBy ? memory.stabilityHours * SUPERSEDED_STABILITY_FACTOR : memory.stabilityHours,
   )
-  const effectiveRate = Math.max(0.05, rateMultiplier)
-  const r = Math.exp((-elapsedHours * effectiveRate) / effectiveStability)
-  return Math.max(0, Math.min(1, r))
+  const effectiveRate = Math.max(MIN_EFFECTIVE_RATE, rateMultiplier)
+  const retrievability = Math.exp((-elapsedHours * effectiveRate) / effectiveStability)
+  return clamp(retrievability, 0, 1)
 }
 
+/**
+ * Maps a continuous retrievability value `R(t)` into discrete cognitive clarity tiers.
+ */
 export function classifyClarity(
   retrievability: number,
   config: Pick<MemorySystemConfig, 'vividThreshold' | 'hazyThreshold' | 'forgetThreshold'>,
@@ -86,27 +116,27 @@ export function reinforceMemoryOnRecall(
   nowMs: number,
   rateMultiplier = 1.0,
 ): MemoryNode {
-  const prevR = computeRetrievability(memory, nowMs, rateMultiplier)
+  const prevRetrievability = computeRetrievability(memory, nowMs, rateMultiplier)
   const elapsedHours = Math.max(0, nowMs - memory.lastRecalledAt) / MS_PER_HOUR
   const relativeInterval = elapsedHours / Math.max(1, memory.stabilityHours)
 
   let growthFactor: number
-  if (relativeInterval < 0.05) {
+  if (relativeInterval < IMMEDIATE_RECALL_INTERVAL_THRESHOLD) {
     // Immediate re-mention in the same conversation: minimal spacing boost
-    growthFactor = 1.04
-  } else if (prevR >= 0.75) {
-    growthFactor = 1.22
-  } else if (prevR >= 0.25) {
+    growthFactor = IMMEDIATE_RECALL_GROWTH
+  } else if (prevRetrievability >= HIGH_RETRIEVABILITY_THRESHOLD) {
+    growthFactor = HIGH_RETRIEVABILITY_GROWTH
+  } else if (prevRetrievability >= OPTIMAL_SPACING_THRESHOLD) {
     // Optimal spacing zone: strongest long-term stability gain
-    growthFactor = 1.65 + (1 - prevR) * 0.45
+    growthFactor = OPTIMAL_SPACING_BASE_GROWTH + (1 - prevRetrievability) * OPTIMAL_SPACING_BONUS
   } else {
     // Dormant cue reactivation (relearning / reconsolidation)
-    growthFactor = 1.38
+    growthFactor = DORMANT_REACTIVATION_GROWTH
   }
 
   // Diminishing returns after many recalls
-  const diminishing = 1 / (1 + memory.recallCount * 0.05)
-  const appliedFactor = 1 + (growthFactor - 1) * Math.max(0.35, diminishing)
+  const diminishing = 1 / (1 + memory.recallCount * RECALL_DIMINISHING_RATE)
+  const appliedFactor = 1 + (growthFactor - 1) * Math.max(RECALL_DIMINISHING_FLOOR, diminishing)
 
   return {
     ...memory,
@@ -121,9 +151,12 @@ export function reinforceMemoryOnRecall(
  */
 export function createHazyGist(summary: string, entities: string[], participantNames: string[]): string {
   const trimmed = summary.trim()
-  if (trimmed.length <= 28) return `隐约记得：${trimmed}`
-  const who = participantNames.length > 0 ? participantNames.slice(0, 2).join('、') : ''
-  const about = entities.length > 0 ? entities.slice(0, 3).join('、') : trimmed.slice(0, 24)
+  if (trimmed.length <= SHORT_SUMMARY_GIST_LEN) return `隐约记得：${trimmed}`
+  const who = participantNames.length > 0 ? participantNames.slice(0, FALLBACK_GIST_PARTICIPANTS).join('、') : ''
+  const about =
+    entities.length > 0
+      ? entities.slice(0, FALLBACK_GIST_ENTITIES).join('、')
+      : trimmed.slice(0, FALLBACK_GIST_SNIPPET_LEN)
   if (who && about) {
     return `好像记得${who}之前聊过关于「${about}」的事，具体细节有点模糊了`
   }
@@ -139,10 +172,10 @@ export function computeEffectiveFamiliarity(
   lastSeenAt: number,
   nowMs: number,
 ): number {
-  const daysAbsent = Math.max(0, (nowMs - lastSeenAt) / (MS_PER_HOUR * 24))
-  if (daysAbsent <= 30) return familiarity
-  const excessDays = daysAbsent - 30
-  const floor = familiarity * 0.45
-  const decayed = floor + (familiarity - floor) * Math.exp(-excessDays / 180)
-  return Math.round(decayed * 10) / 10
+  const daysAbsent = Math.max(0, (nowMs - lastSeenAt) / (MS_PER_HOUR * HOURS_PER_DAY))
+  if (daysAbsent <= FAMILIARITY_GRACE_DAYS) return familiarity
+  const excessDays = daysAbsent - FAMILIARITY_GRACE_DAYS
+  const floor = familiarity * FAMILIARITY_FLOOR_RATIO
+  const decayed = floor + (familiarity - floor) * Math.exp(-excessDays / FAMILIARITY_DECAY_TAU_DAYS)
+  return roundTo(decayed, 1)
 }

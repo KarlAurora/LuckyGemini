@@ -24,7 +24,7 @@
     "catchphrases": ["行吧", "说起来"],
     "avoidPhrases": ["作为AI", "希望能帮到您", "综上所述"],
     "formattingRules": "短句为主，像手机随手打字，不要用 Markdown 列表。",
-    "antiAiCliché": true,
+    "shouldAvoidAiCliche": true,
     "multiBubbleDelimiter": "||"
   }
 }

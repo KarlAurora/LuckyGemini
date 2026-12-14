@@ -1,5 +1,7 @@
+/** Reasoning effort level passed to the `agy` CLI `--effort` flag. */
 export type AgyEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
+/** Normalized failure category produced by `AgyDriver` and `classifyAgyError`. */
 export type AgyErrorKind =
   | 'config'
   | 'auth'
@@ -9,8 +11,8 @@ export type AgyErrorKind =
   | 'server'
   | 'network'
   | 'timeout'
-  | 'response'
 
+/** Structured error thrown when an `agy` CLI invocation fails or times out. */
 export class AgyDriverError extends Error {
   readonly name = 'AgyDriverError'
   readonly kind: AgyErrorKind
@@ -31,6 +33,7 @@ export class AgyDriverError extends Error {
   }
 }
 
+/** Configuration options for spawning and controlling the native `agy` CLI process. */
 export interface AgyDriverConfig {
   /** Path or executable name for native agy CLI (default: 'agy') */
   binaryPath: string
@@ -46,8 +49,6 @@ export interface AgyDriverConfig {
   sandbox: boolean
   /** Pass `--disable-slash-commands` to prevent prompt injection */
   disableSlashCommands: boolean
-  /** Deliver prompt via stdin (`--input-format text`) or CLI argument (`-p <prompt>`) */
-  inputTransport: 'stdin' | 'arg'
   /** Working directory for spawned agy processes */
   cwd?: string
   /** Optional extra CLI flags */
@@ -58,12 +59,11 @@ export interface AgyDriverConfig {
   maxConcurrency: number
   /** Enable native `search_web` / `read_url_content` capability */
   enableWebSearch?: boolean
-  /** Enable native multimodal media inspection via `--add-dir` + `view_file` */
-  enableMultimodal?: boolean
   /** Deny destructive host tools (`command`, `write_file`) during chat turns */
   denyDangerousTools?: boolean
 }
 
+/** Token usage summary reported by `agy-cli`. */
 export interface AgyUsage {
   input: number
   output: number
@@ -72,6 +72,7 @@ export interface AgyUsage {
   total?: number
 }
 
+/** Parameters for a single `agy-cli` completion or streaming turn. */
 export interface AgyRunRequest {
   prompt: string
   model?: string
@@ -91,6 +92,7 @@ export interface AgyRunRequest {
   settingsJson?: Record<string, unknown>
 }
 
+/** Parsed result returned by a non-streaming `AgyExecutor.run()` call. */
 export interface AgyRunResult {
   text: string
   model: string
@@ -102,18 +104,29 @@ export interface AgyRunResult {
   raw: Record<string, unknown>
 }
 
+/** Model descriptor parsed from `agy models`. */
 export interface AgyModelInfo {
   id: string
   label: string
 }
 
+/** Discriminated union of NDJSON events emitted by `agy --output-format stream-json`. */
 export type AgyStreamEvent =
   | { type: 'init'; sessionId?: string; model?: string }
   | { type: 'delta'; text: string; isCumulative?: boolean }
   | { type: 'reasoning'; text: string }
-  | { type: 'result'; text?: string; model?: string; conversationId?: string; usage?: AgyUsage; structuredOutput?: unknown; raw: Record<string, unknown> }
+  | {
+      type: 'result'
+      text?: string
+      model?: string
+      conversationId?: string
+      usage?: AgyUsage
+      structuredOutput?: unknown
+      raw: Record<string, unknown>
+    }
   | { type: 'error'; message: string; code?: string }
 
+/** Abstraction for executing prompts and discovering models against `agy-cli`. */
 export interface AgyExecutor {
   run(request: AgyRunRequest): Promise<AgyRunResult>
   stream(request: AgyRunRequest): AsyncIterable<string>

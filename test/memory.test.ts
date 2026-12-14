@@ -58,7 +58,7 @@ describe('Cognitive forgetting curve & spacing effect', () => {
       createdAt: t0,
       lastRecalledAt: t0,
       recallCount: 0,
-      pinned: false,
+      isPinned: false,
       relatedIds: [],
     }
 
@@ -118,7 +118,7 @@ describe('GroupMemoryManager lifecycle, retrieval, consolidation & persistence',
     const pinned = await manager.addManualMemory({
       groupId: 'group:42',
       summary: '本群每周五晚上九点固定联机打游戏',
-      pinned: true,
+      isPinned: true,
       nowMs: t0,
     })
 
@@ -242,5 +242,141 @@ describe('GroupMemoryManager lifecycle, retrieval, consolidation & persistence',
     expect(state.profiles.u1.interests).toContain('乌龙茶')
     expect(state.groupCulture).toContain('群里流行下午三点互相提醒喝茶')
     await manager.flushAll()
+  })
+
+  it('supports editing/deleting memories, restoring/clearing archive, editing/deleting member profiles, and updating group culture', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lucky-gemini-mem-crud-'))
+    tempDirs.push(dir)
+
+    const t0 = 1_700_000_000_000
+    const manager = new GroupMemoryManager({
+      dataDir: dir,
+      flushDebounceMs: 0,
+      config: { extractionMode: 'heuristic' },
+    })
+
+    // 1. Add and edit memory
+    const m1 = await manager.addManualMemory({
+      groupId: 'group:edit',
+      summary: '老张喜欢喝冰美式',
+      type: 'preference',
+      importance: 6,
+      entities: ['冰美式'],
+      participantNames: ['老张'],
+      nowMs: t0,
+    })
+    const m2 = await manager.addManualMemory({
+      groupId: 'group:edit',
+      summary: '老张周末要去钓鱼',
+      type: 'commitment',
+      importance: 5,
+      nowMs: t0,
+    })
+    const stateBefore = await manager.getState('group:edit')
+    stateBefore.memories[0].relatedIds.push(m2.id)
+    stateBefore.memories[0].supersededBy = m2.id
+
+    const updated = await manager.updateMemory(
+      'group:edit',
+      m1.id,
+      {
+        summary: '老张最近改喝燕麦拿铁了',
+        gist: '隐约记得老张爱喝燕麦拿铁',
+        type: 'fact',
+        importance: 9,
+        stabilityHours: 320,
+        entities: ['燕麦拿铁', '咖啡'],
+        participantNames: ['老张'],
+        isPinned: true,
+        refreshRecall: true,
+      },
+      t0 + 10 * DAY,
+    )
+    expect(updated).toBeDefined()
+    expect(updated!.summary).toBe('老张最近改喝燕麦拿铁了')
+    expect(updated!.gist).toBe('隐约记得老张爱喝燕麦拿铁')
+    expect(updated!.type).toBe('fact')
+    expect(updated!.importance).toBe(9)
+    expect(updated!.stabilityHours).toBe(320)
+    expect(updated!.isPinned).toBe(true)
+    expect(updated!.lastRecalledAt).toBe(t0 + 10 * DAY)
+
+    // 2. Permanent delete cleans dangling relatedIds & supersededBy without archiving
+    const deleted = await manager.deleteMemory('group:edit', m2.id)
+    expect(deleted).toBe(true)
+    const stateAfterDel = await manager.getState('group:edit')
+    expect(stateAfterDel.memories.some((m) => m.id === m2.id)).toBe(false)
+    expect(stateAfterDel.archivedMemories.some((a) => a.id === m2.id)).toBe(false)
+    expect(stateAfterDel.memories.find((m) => m.id === m1.id)?.relatedIds).not.toContain(m2.id)
+    expect(stateAfterDel.memories.find((m) => m.id === m1.id)?.supersededBy).toBeUndefined()
+
+    // 3. Forget -> Archive -> Restore & Delete archived
+    const m3 = await manager.addManualMemory({ groupId: 'group:edit', summary: '周三一起吃火锅', nowMs: t0 })
+    const m4 = await manager.addManualMemory({ groupId: 'group:edit', summary: '周五看演出', nowMs: t0 })
+    expect(await manager.forgetMemory('group:edit', m3.id, t0 + DAY)).toBe(true)
+    expect(await manager.forgetMemory('group:edit', m4.id, t0 + DAY)).toBe(true)
+
+    const restored = await manager.restoreArchivedMemory('group:edit', m3.id, t0 + 2 * DAY)
+    expect(restored?.summary).toBe('周三一起吃火锅')
+    expect(await manager.deleteArchivedMemory('group:edit', m4.id)).toBe(true)
+    expect((await manager.getState('group:edit')).archivedMemories.length).toBe(0)
+
+    // 4. Member profile create, edit, clamp, and delete
+    const createdProf = await manager.upsertMemberProfile(
+      'group:edit',
+      'u_1001',
+      {
+        displayName: '阿哲',
+        aliases: ['哲哥', '阿哲'],
+        traits: ['幽默', '夜猫子'],
+        interests: ['胶片摄影', '咖啡'],
+        notableFacts: ['在上海工作', '养了一只布偶猫'],
+        familiarity: 120, // clamps to 100
+        warmth: 1.5, // clamps to 1
+        interactionCount: 42,
+      },
+      t0,
+    )
+    expect(createdProf.familiarity).toBe(100)
+    expect(createdProf.warmth).toBe(1)
+    expect(createdProf.notableFacts).toEqual(['在上海工作', '养了一只布偶猫'])
+
+    const editedProf = await manager.upsertMemberProfile(
+      'group:edit',
+      'u_1001',
+      {
+        displayName: '阿哲同学',
+        traits: ['靠谱'],
+        familiarity: 75.5,
+        warmth: -0.25,
+      },
+      t0 + HOUR,
+    )
+    expect(editedProf.displayName).toBe('阿哲同学')
+    expect(editedProf.traits).toEqual(['靠谱'])
+    expect(editedProf.interests).toEqual(['胶片摄影', '咖啡'])
+    expect(editedProf.familiarity).toBe(75.5)
+    expect(editedProf.warmth).toBe(-0.25)
+
+    // 5. Group culture update
+    const culture = await manager.setGroupCulture('group:edit', ['下午三点饮茶', '  ', '下午三点饮茶', '周五必开黑'])
+    expect(culture).toEqual(['下午三点饮茶', '周五必开黑'])
+
+    await manager.flushAll()
+
+    // Reload from disk and verify persistence
+    const reloaded = new GroupMemoryManager({ dataDir: dir, config: { extractionMode: 'heuristic' } })
+    const reloadedProf = await reloaded.getMemberProfile('group:edit', 'u_1001')
+    expect(reloadedProf?.displayName).toBe('阿哲同学')
+    expect(reloadedProf?.warmth).toBe(-0.25)
+    expect((await reloaded.getState('group:edit')).groupCulture).toEqual(['下午三点饮茶', '周五必开黑'])
+
+    // Delete profile & verify persistence
+    expect(await reloaded.deleteMemberProfile('group:edit', 'u_1001')).toBe(true)
+    expect(await reloaded.deleteMemberProfile('group:edit', 'u_1001')).toBe(false)
+    await reloaded.flushAll()
+
+    const reloaded2 = new GroupMemoryManager({ dataDir: dir, config: { extractionMode: 'heuristic' } })
+    expect(await reloaded2.getMemberProfile('group:edit', 'u_1001')).toBeUndefined()
   })
 })

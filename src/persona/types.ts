@@ -1,8 +1,10 @@
+/** Single user/assistant example turn for SillyTavern-style persona tone guidance. */
 export interface DialogueExample {
   user: string
   assistant: string
 }
 
+/** Character persona profile compiled into layered chat prompts. */
 export interface PersonaConfig {
   /** Character display name (also expands {{char}}) */
   name: string
@@ -22,8 +24,10 @@ export interface PersonaConfig {
   exampleDialogues: DialogueExample[]
 }
 
+/** Target verbosity mode for conversational responses. */
 export type VerbosityLevel = 'concise' | 'balanced' | 'detailed'
 
+/** Language style rules controlling tone, length hints, catchphrases, and anti-AI-cliché rules. */
 export interface LanguageStyleConfig {
   /** Style preset name or custom label */
   name: string
@@ -40,11 +44,12 @@ export interface LanguageStyleConfig {
   /** Formatting habits (emoji, kaomoji, punctuation, markdown usage) */
   formattingRules: string
   /** Whether to forbid typical AI bullet-list essay replies in casual chat */
-  antiAiCliché: boolean
+  shouldAvoidAiCliche: boolean
   /** Optional delimiter for splitting a response into natural consecutive chat bubbles */
   multiBubbleDelimiter?: string
 }
 
+/** Named reusable persona preset (optionally bundled with a matching language style). */
 export interface PersonaPreset {
   id: string
   label: string
@@ -52,6 +57,7 @@ export interface PersonaPreset {
   style?: Partial<LanguageStyleConfig>
 }
 
+/** Per-group partial persona and style override. */
 export interface GroupPersonaOverride {
   presetId?: string
   persona?: Partial<PersonaConfig>

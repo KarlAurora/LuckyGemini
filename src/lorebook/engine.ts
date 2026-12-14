@@ -1,3 +1,4 @@
+import { clamp } from '../utils/math.js'
 import type {
   Lorebook,
   LorebookScanConfig,
@@ -7,6 +8,15 @@ import type {
   LoreScanOutput,
 } from './types.js'
 
+const MAX_RECURSION_STEPS_CAP = 10
+const MIN_CHARS_PER_TOKEN = 0.5
+const PROBABILITY_FULL_PERCENT = 100
+const DEFAULT_GLOBAL_LORE_SCOPE = '__global__'
+const REGEX_LITERAL_RE = /^\/(.+)\/([gimsuy]*)$/
+const ASCII_WORD_KEY_RE = /^[a-zA-Z0-9_]+$/
+const REGEX_META_CHARS_RE = /[.*+?^${}()|[\]\\]/g
+
+/** Default scan parameters for `LorebookEngine`. */
 export const DEFAULT_LORE_SCAN_CONFIG: LorebookScanConfig = {
   defaultScanDepth: 6,
   tokenBudget: 1200,
@@ -29,19 +39,35 @@ interface ScopeTimedState {
   entries: Map<string, TimedEntryState>
 }
 
+interface LoreCandidate {
+  entry: LoreEntry
+  book: Lorebook
+  key: string
+}
+
 function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return str.replace(REGEX_META_CHARS_RE, '\\$&')
 }
 
 function isAsciiWordKey(key: string): boolean {
-  return /^[a-zA-Z0-9_]+$/.test(key)
+  return ASCII_WORD_KEY_RE.test(key)
+}
+
+function createEmptyPositionMap(): Record<LorePosition, LoreMatchResult[]> {
+  return {
+    before_char: [],
+    after_char: [],
+    before_an: [],
+    after_an: [],
+    at_depth: [],
+  }
 }
 
 /**
  * Matches a single SillyTavern key against text.
  * Supports `/pattern/flags` regex literals natively as well as plain keywords.
  */
-export function matchSingleKey(
+function matchSingleKey(
   key: string,
   haystack: string,
   options: { caseSensitive: boolean; matchWholeWords: boolean; useRegex: boolean },
@@ -50,12 +76,13 @@ export function matchSingleKey(
   if (!trimmed) return false
 
   // SillyTavern supports explicit regex literals like `/foo|bar/i`
-  const regexLiteral = trimmed.match(/^\/(.+)\/([gimsuy]*)$/)
+  const regexLiteral = trimmed.match(REGEX_LITERAL_RE)
   if (regexLiteral) {
     try {
-      const flags = regexLiteral[2].includes('i') || options.caseSensitive
-        ? regexLiteral[2]
-        : `${regexLiteral[2]}i`
+      const flags =
+        regexLiteral[2].includes('i') || options.caseSensitive
+          ? regexLiteral[2]
+          : `${regexLiteral[2]}i`
       return new RegExp(regexLiteral[1], flags).test(haystack)
     } catch {
       return false
@@ -88,24 +115,29 @@ function evaluateSecondaryKeys(
   matchOptions: { caseSensitive: boolean; matchWholeWords: boolean; useRegex: boolean },
 ): boolean {
   if (!entry.selective || entry.secondaryKeys.length === 0) return true
-  const results = entry.secondaryKeys.map((k) => matchSingleKey(k, haystack, matchOptions))
+  const results = entry.secondaryKeys.map((key) => matchSingleKey(key, haystack, matchOptions))
   switch (entry.selectiveLogic) {
     case 'AND_ANY':
       return results.some(Boolean)
     case 'AND_ALL':
       return results.every(Boolean)
     case 'NOT_ANY':
-      return results.every((r) => !r)
+      return results.every((matched) => !matched)
     case 'NOT_ALL':
-      return results.some((r) => !r)
+      return results.some((matched) => !matched)
   }
 }
 
-export function estimateTokens(text: string, charsPerToken = 2.5): number {
+function estimateTokens(text: string, charsPerToken = DEFAULT_LORE_SCAN_CONFIG.charsPerToken): number {
   if (!text) return 0
-  return Math.max(1, Math.ceil(text.length / Math.max(0.5, charsPerToken)))
+  return Math.max(1, Math.ceil(text.length / Math.max(MIN_CHARS_PER_TOKEN, charsPerToken)))
 }
 
+/**
+ * SillyTavern-compatible World Info / Lorebook scanning engine supporting constant,
+ * sticky/cooldown/delay, selective secondary keys, regex, recursive scanning,
+ * inclusion groups, and token-budget truncation.
+ */
 export class LorebookEngine {
   private readonly books = new Map<string, Lorebook>()
   private readonly globalMounted = new Set<string>()
@@ -119,30 +151,27 @@ export class LorebookEngine {
     this.rng = rng
   }
 
-  updateConfig(next: Partial<LorebookScanConfig>) {
+  /** Merges updated scan defaults into the engine configuration. */
+  updateConfig(next: Partial<LorebookScanConfig>): void {
     this.config = { ...this.config, ...next }
   }
 
-  registerBook(book: Lorebook, mountGlobally = true) {
+  /** Registers a lorebook and optionally mounts it globally across all scopes. */
+  registerBook(book: Lorebook, mountGlobally = true): void {
     this.books.set(book.id, book)
     if (mountGlobally) {
       this.globalMounted.add(book.id)
     }
   }
 
-  unregisterBook(bookId: string) {
-    this.books.delete(bookId)
-    this.globalMounted.delete(bookId)
-    for (const set of this.groupMounted.values()) {
-      set.delete(bookId)
-    }
-  }
-
-  clearBooks() {
+  /** Clears all registered lorebooks, global mounts, and per-scope timed states. */
+  clearBooks(): void {
     this.books.clear()
     this.globalMounted.clear()
+    this.timedStates.clear()
   }
 
+  /** Lists metadata for all registered lorebooks. */
   listBooks(): Array<{ id: string; name: string; entries: number; mountedGlobally: boolean }> {
     return [...this.books.values()].map((book) => ({
       id: book.id,
@@ -152,41 +181,276 @@ export class LorebookEngine {
     }))
   }
 
+  /** Mounts a registered lorebook specifically for `groupId`. */
   mountForGroup(groupId: string, bookId: string): boolean {
     if (!this.books.has(bookId)) return false
-    let set = this.groupMounted.get(groupId)
-    if (!set) {
-      set = new Set<string>()
-      this.groupMounted.set(groupId, set)
+    let mountedSet = this.groupMounted.get(groupId)
+    if (!mountedSet) {
+      mountedSet = new Set<string>()
+      this.groupMounted.set(groupId, mountedSet)
     }
-    set.add(bookId)
+    mountedSet.add(bookId)
     return true
   }
 
+  /** Unmounts a group-specific lorebook mount for `groupId`. */
   unmountForGroup(groupId: string, bookId: string): boolean {
-    const set = this.groupMounted.get(groupId)
-    if (!set) return false
-    return set.delete(bookId)
+    const mountedSet = this.groupMounted.get(groupId)
+    if (!mountedSet) return false
+    return mountedSet.delete(bookId)
   }
 
+  /** Returns all lorebooks active for `scopeId` (global mounts plus scope-specific mounts). */
   getActiveBooksForScope(scopeId?: string): Lorebook[] {
-    const ids = new Set<string>(this.globalMounted)
+    const bookIds = new Set<string>(this.globalMounted)
     if (scopeId) {
-      const scoped = this.groupMounted.get(scopeId)
-      if (scoped) {
-        for (const id of scoped) ids.add(id)
+      const scopedIds = this.groupMounted.get(scopeId)
+      if (scopedIds) {
+        for (const id of scopedIds) bookIds.add(id)
       }
     }
-    const result: Lorebook[] = []
-    for (const id of ids) {
+    const activeBooks: Lorebook[] = []
+    for (const id of bookIds) {
       const book = this.books.get(id)
-      if (book) result.push(book)
+      if (book) activeBooks.push(book)
     }
-    return result
+    return activeBooks
   }
 
-  resetScopeState(scopeId: string) {
-    this.timedStates.delete(scopeId)
+  private tryMatchEntry(
+    entry: LoreEntry,
+    book: Lorebook,
+    haystack: string,
+    matchedBy: 'keyword' | 'recursion',
+    recursionDepth: number,
+  ): LoreMatchResult | undefined {
+    if (!haystack) return undefined
+    const matchOptions = {
+      caseSensitive: entry.caseSensitive ?? book.caseSensitive ?? this.config.caseSensitive,
+      matchWholeWords: entry.matchWholeWords ?? book.matchWholeWords ?? this.config.matchWholeWords,
+      useRegex: entry.useRegex,
+    }
+    const matchedKeys = entry.keys.filter((key) => matchSingleKey(key, haystack, matchOptions))
+    if (
+      matchedKeys.length === 0 ||
+      !evaluateSecondaryKeys(entry, haystack, matchOptions) ||
+      (entry.probability < PROBABILITY_FULL_PERCENT &&
+        this.rng() * PROBABILITY_FULL_PERCENT > entry.probability)
+    ) {
+      return undefined
+    }
+    return {
+      entry,
+      matchedBy,
+      matchedKeys,
+      recursionDepth,
+      estimatedTokens: estimateTokens(entry.content, this.config.charsPerToken),
+    }
+  }
+
+  private collectConstantAndStickyEntries(params: {
+    candidates: LoreCandidate[]
+    scopeState: ScopeTimedState
+    currentTurn: number
+    messageCount: number
+    matchedMap: Map<string, LoreMatchResult>
+    recursionQueue: string[]
+  }): void {
+    const { candidates, scopeState, currentTurn, messageCount, matchedMap, recursionQueue } = params
+    for (const { entry, key } of candidates) {
+      if (entry.delay > 0 && messageCount < entry.delay) continue
+      const timed = scopeState.entries.get(key)
+      const isSticky = timed !== undefined && currentTurn <= timed.stickyUntilTurn
+      const isOnCooldown = !isSticky && timed !== undefined && currentTurn <= timed.cooldownUntilTurn
+      if (isOnCooldown) continue
+
+      const matchedBy = entry.constant ? 'constant' : isSticky ? 'sticky' : undefined
+      if (!matchedBy) continue
+
+      matchedMap.set(key, {
+        entry,
+        matchedBy,
+        matchedKeys: [],
+        recursionDepth: 0,
+        estimatedTokens: estimateTokens(entry.content, this.config.charsPerToken),
+      })
+      if (!entry.preventRecursion) recursionQueue.push(entry.content)
+    }
+  }
+
+  private runPrimaryScan(params: {
+    candidates: LoreCandidate[]
+    messages: string[]
+    scopeState: ScopeTimedState
+    currentTurn: number
+    messageCount: number
+    matchedMap: Map<string, LoreMatchResult>
+    recursionQueue: string[]
+  }): void {
+    const { candidates, messages, scopeState, currentTurn, messageCount, matchedMap, recursionQueue } = params
+    for (const { entry, book, key } of candidates) {
+      if (
+        matchedMap.has(key) ||
+        (entry.delay > 0 && messageCount < entry.delay) ||
+        entry.delayUntilRecursion > 0
+      ) {
+        continue
+      }
+
+      const timed = scopeState.entries.get(key)
+      if (timed && currentTurn <= timed.cooldownUntilTurn) continue
+
+      const depth = entry.scanDepth ?? book.scanDepth ?? this.config.defaultScanDepth
+      const slice = depth > 0 ? messages.slice(-depth) : messages
+      const matched = this.tryMatchEntry(entry, book, slice.join('\n'), 'keyword', 0)
+      if (!matched) continue
+
+      matchedMap.set(key, matched)
+      if (!entry.preventRecursion) recursionQueue.push(entry.content)
+    }
+  }
+
+  private runRecursiveScan(params: {
+    books: Lorebook[]
+    candidates: LoreCandidate[]
+    scopeState: ScopeTimedState
+    currentTurn: number
+    messageCount: number
+    matchedMap: Map<string, LoreMatchResult>
+    initialFrontier: string[]
+  }): void {
+    const { books, candidates, scopeState, currentTurn, messageCount, matchedMap, initialFrontier } = params
+    const canRecurse =
+      this.config.recursiveScanning && books.some((book) => book.recursiveScanning !== false)
+    const maxSteps = clamp(
+      books.reduce(
+        (acc, book) => Math.max(acc, book.maxRecursionSteps ?? this.config.maxRecursionSteps),
+        this.config.maxRecursionSteps,
+      ),
+      0,
+      MAX_RECURSION_STEPS_CAP,
+    )
+    if (!canRecurse || maxSteps <= 0) return
+
+    let frontier = [...initialFrontier]
+    for (let step = 1; step <= maxSteps && frontier.length > 0; step++) {
+      const recursionHaystack = frontier.join('\n')
+      const nextFrontier: string[] = []
+
+      for (const { entry, book, key } of candidates) {
+        if (
+          matchedMap.has(key) ||
+          book.recursiveScanning === false ||
+          entry.excludeRecursion ||
+          (entry.delay > 0 && messageCount < entry.delay) ||
+          entry.delayUntilRecursion > step
+        ) {
+          continue
+        }
+
+        const timed = scopeState.entries.get(key)
+        if (timed && currentTurn <= timed.cooldownUntilTurn) continue
+
+        const matched = this.tryMatchEntry(entry, book, recursionHaystack, 'recursion', step)
+        if (!matched) continue
+
+        matchedMap.set(key, matched)
+        if (!entry.preventRecursion) nextFrontier.push(entry.content)
+      }
+      frontier = nextFrontier
+    }
+  }
+
+  private selectWeightedContender(contenders: LoreMatchResult[]): LoreMatchResult {
+    const totalWeight = contenders.reduce((sum, contender) => sum + contender.entry.groupWeight, 0)
+    let roll = this.rng() * totalWeight
+    for (const contender of contenders) {
+      roll -= contender.entry.groupWeight
+      if (roll <= 0) return contender
+    }
+    return contenders[0]
+  }
+
+  private resolveInclusionGroups(matchedEntries: Iterable<LoreMatchResult>): LoreMatchResult[] {
+    const grouped = new Map<string, LoreMatchResult[]>()
+    const resolved: LoreMatchResult[] = []
+
+    for (const match of matchedEntries) {
+      if (!match.entry.group) {
+        resolved.push(match)
+        continue
+      }
+      const contenders = grouped.get(match.entry.group) ?? []
+      contenders.push(match)
+      grouped.set(match.entry.group, contenders)
+    }
+
+    for (const contenders of grouped.values()) {
+      if (contenders.length === 1) {
+        resolved.push(contenders[0])
+        continue
+      }
+      const overrides = contenders.filter((contender) => contender.entry.groupOverride)
+      if (overrides.length > 0) {
+        overrides.sort((a, b) => b.entry.order - a.entry.order)
+        resolved.push(overrides[0])
+      } else {
+        resolved.push(this.selectWeightedContender(contenders))
+      }
+    }
+
+    return resolved
+  }
+
+  private applyTokenBudget(resolved: LoreMatchResult[]): {
+    activated: LoreMatchResult[]
+    totalTokens: number
+    budgetTruncated: number
+  } {
+    resolved.sort((a, b) => {
+      if (a.entry.constant !== b.entry.constant) return a.entry.constant ? -1 : 1
+      return b.entry.order - a.entry.order
+    })
+
+    const budget = this.config.tokenBudget
+    let totalTokens = 0
+    let budgetTruncated = 0
+    const activated: LoreMatchResult[] = []
+
+    for (const match of resolved) {
+      if (budget > 0 && !match.entry.ignoreBudget && totalTokens + match.estimatedTokens > budget) {
+        budgetTruncated++
+        continue
+      }
+      totalTokens += match.estimatedTokens
+      activated.push(match)
+    }
+
+    return { activated, totalTokens, budgetTruncated }
+  }
+
+  private updateTimedStates(
+    scopeState: ScopeTimedState,
+    activated: LoreMatchResult[],
+    currentTurn: number,
+  ): void {
+    scopeState.turnCount = currentTurn
+    for (const match of activated) {
+      if (match.entry.sticky <= 0 && match.entry.cooldown <= 0) continue
+      const key = `${match.entry.bookId}:${match.entry.uid}`
+      const previous = scopeState.entries.get(key)
+      const wasSticky = previous !== undefined && currentTurn <= previous.stickyUntilTurn
+      if (wasSticky) continue
+
+      // The triggering turn itself counts as turn 1 of `sticky` (so sticky=2 stays active
+      // on `currentTurn` and `currentTurn + 1`). Cooldown starts only after sticky expires
+      // so the entry cannot cool down while still being held active.
+      const stickyUntilTurn = match.entry.sticky > 0 ? currentTurn + match.entry.sticky - 1 : 0
+      const cooldownStartTurn = stickyUntilTurn > 0 ? stickyUntilTurn : currentTurn
+      const cooldownUntilTurn =
+        match.entry.cooldown > 0 ? cooldownStartTurn + match.entry.cooldown : 0
+      scopeState.entries.set(key, { stickyUntilTurn, cooldownUntilTurn })
+    }
   }
 
   /**
@@ -202,18 +466,10 @@ export class LorebookEngine {
     /** Dry run does not mutate sticky/cooldown turn counters */
     dryRun?: boolean
   }): LoreScanOutput {
-    const scopeId = params.scopeId ?? '__global__'
+    const scopeId = params.scopeId ?? DEFAULT_GLOBAL_LORE_SCOPE
     const books = this.getActiveBooksForScope(params.scopeId)
-    const emptyPositions: Record<LorePosition, LoreMatchResult[]> = {
-      before_char: [],
-      after_char: [],
-      before_an: [],
-      after_an: [],
-      at_depth: [],
-    }
-
     if (books.length === 0) {
-      return { activated: [], byPosition: emptyPositions, totalTokens: 0, budgetTruncated: 0 }
+      return { activated: [], byPosition: createEmptyPositionMap(), totalTokens: 0, budgetTruncated: 0 }
     }
 
     let scopeState = this.timedStates.get(scopeId)
@@ -225,237 +481,58 @@ export class LorebookEngine {
     const currentTurn = scopeState.turnCount + 1
     const messageCount = params.conversationLength ?? params.messages.length
 
-    const allCandidates: Array<{ entry: LoreEntry; book: Lorebook; key: string }> = []
+    const candidates: LoreCandidate[] = []
     for (const book of books) {
       for (const entry of book.entries) {
         if (!entry.enabled || !entry.content) continue
-        allCandidates.push({ entry, book, key: `${book.id}:${entry.uid}` })
+        candidates.push({ entry, book, key: `${book.id}:${entry.uid}` })
       }
     }
 
     const matchedMap = new Map<string, LoreMatchResult>()
     const recursionQueue: string[] = []
 
-    // Step 1: Constant & Sticky entries
-    for (const { entry, key } of allCandidates) {
-      if (entry.delay > 0 && messageCount < entry.delay) continue
-      const timed = scopeState.entries.get(key)
-      const isSticky = timed !== undefined && currentTurn <= timed.stickyUntilTurn
-      const isOnCooldown = !isSticky && timed !== undefined && currentTurn <= timed.cooldownUntilTurn
-      if (isOnCooldown) continue
-
-      if (entry.constant) {
-        const res: LoreMatchResult = {
-          entry,
-          matchedBy: 'constant',
-          matchedKeys: [],
-          recursionDepth: 0,
-          estimatedTokens: estimateTokens(entry.content, this.config.charsPerToken),
-        }
-        matchedMap.set(key, res)
-        if (!entry.preventRecursion) recursionQueue.push(entry.content)
-      } else if (isSticky) {
-        const res: LoreMatchResult = {
-          entry,
-          matchedBy: 'sticky',
-          matchedKeys: [],
-          recursionDepth: 0,
-          estimatedTokens: estimateTokens(entry.content, this.config.charsPerToken),
-        }
-        matchedMap.set(key, res)
-        if (!entry.preventRecursion) recursionQueue.push(entry.content)
-      }
-    }
-
-    // Step 2: Primary scan against recent messages
-    for (const { entry, book, key } of allCandidates) {
-      if (matchedMap.has(key)) continue
-      if (entry.delay > 0 && messageCount < entry.delay) continue
-      if (entry.delayUntilRecursion > 0) continue
-
-      const timed = scopeState.entries.get(key)
-      if (timed && currentTurn <= timed.cooldownUntilTurn) continue
-
-      const depth = entry.scanDepth ?? book.scanDepth ?? this.config.defaultScanDepth
-      const slice = depth > 0 ? params.messages.slice(-depth) : params.messages
-      const haystack = slice.join('\n')
-      if (!haystack) continue
-
-      const matchOptions = {
-        caseSensitive: entry.caseSensitive ?? book.caseSensitive ?? this.config.caseSensitive,
-        matchWholeWords: entry.matchWholeWords ?? book.matchWholeWords ?? this.config.matchWholeWords,
-        useRegex: entry.useRegex,
-      }
-
-      const matchedKeys = entry.keys.filter((k) => matchSingleKey(k, haystack, matchOptions))
-      if (matchedKeys.length === 0) continue
-      if (!evaluateSecondaryKeys(entry, haystack, matchOptions)) continue
-      if (entry.probability < 100 && this.rng() * 100 > entry.probability) continue
-
-      const res: LoreMatchResult = {
-        entry,
-        matchedBy: 'keyword',
-        matchedKeys,
-        recursionDepth: 0,
-        estimatedTokens: estimateTokens(entry.content, this.config.charsPerToken),
-      }
-      matchedMap.set(key, res)
-      if (!entry.preventRecursion) recursionQueue.push(entry.content)
-    }
-
-    // Step 3: Recursive scanning (activated lore entries can trigger other entries)
-    const allowRecursion =
-      this.config.recursiveScanning && books.some((b) => b.recursiveScanning !== false)
-    const maxSteps = Math.max(
-      0,
-      Math.min(
-        10,
-        books.reduce(
-          (acc, b) => Math.max(acc, b.maxRecursionSteps ?? this.config.maxRecursionSteps),
-          this.config.maxRecursionSteps,
-        ),
-      ),
-    )
-
-    if (allowRecursion && maxSteps > 0) {
-      let frontier = [...recursionQueue]
-      for (let step = 1; step <= maxSteps && frontier.length > 0; step++) {
-        const recursionHaystack = frontier.join('\n')
-        const nextFrontier: string[] = []
-
-        for (const { entry, book, key } of allCandidates) {
-          if (matchedMap.has(key)) continue
-          if (entry.excludeRecursion) continue
-          if (entry.delay > 0 && messageCount < entry.delay) continue
-          if (entry.delayUntilRecursion > step) continue
-
-          const timed = scopeState.entries.get(key)
-          if (timed && currentTurn <= timed.cooldownUntilTurn) continue
-
-          const matchOptions = {
-            caseSensitive: entry.caseSensitive ?? book.caseSensitive ?? this.config.caseSensitive,
-            matchWholeWords: entry.matchWholeWords ?? book.matchWholeWords ?? this.config.matchWholeWords,
-            useRegex: entry.useRegex,
-          }
-
-          const matchedKeys = entry.keys.filter((k) => matchSingleKey(k, recursionHaystack, matchOptions))
-          if (matchedKeys.length === 0) continue
-          if (!evaluateSecondaryKeys(entry, recursionHaystack, matchOptions)) continue
-          if (entry.probability < 100 && this.rng() * 100 > entry.probability) continue
-
-          const res: LoreMatchResult = {
-            entry,
-            matchedBy: 'recursion',
-            matchedKeys,
-            recursionDepth: step,
-            estimatedTokens: estimateTokens(entry.content, this.config.charsPerToken),
-          }
-          matchedMap.set(key, res)
-          if (!entry.preventRecursion) nextFrontier.push(entry.content)
-        }
-        frontier = nextFrontier
-      }
-    }
-
-    // Step 4: Inclusion Group resolution (only 1 winner per group)
-    const grouped = new Map<string, LoreMatchResult[]>()
-    const ungrouped: LoreMatchResult[] = []
-    for (const match of matchedMap.values()) {
-      if (match.entry.group) {
-        const list = grouped.get(match.entry.group) ?? []
-        list.push(match)
-        grouped.set(match.entry.group, list)
-      } else {
-        ungrouped.push(match)
-      }
-    }
-
-    const resolved: LoreMatchResult[] = [...ungrouped]
-    for (const contenders of grouped.values()) {
-      if (contenders.length === 1) {
-        resolved.push(contenders[0])
-        continue
-      }
-      // Prioritize groupOverride + highest order, then weighted selection
-      const overrides = contenders.filter((c) => c.entry.groupOverride)
-      if (overrides.length > 0) {
-        overrides.sort((a, b) => b.entry.order - a.entry.order)
-        resolved.push(overrides[0])
-      } else {
-        const totalWeight = contenders.reduce((sum, c) => sum + c.entry.groupWeight, 0)
-        let roll = this.rng() * totalWeight
-        let winner = contenders[0]
-        for (const contender of contenders) {
-          roll -= contender.entry.groupWeight
-          if (roll <= 0) {
-            winner = contender
-            break
-          }
-        }
-        resolved.push(winner)
-      }
-    }
-
-    // Step 5: Sort by priority (constant first, then higher order first) & enforce token budget
-    resolved.sort((a, b) => {
-      if (a.entry.constant !== b.entry.constant) return a.entry.constant ? -1 : 1
-      return b.entry.order - a.entry.order
+    this.collectConstantAndStickyEntries({
+      candidates,
+      scopeState,
+      currentTurn,
+      messageCount,
+      matchedMap,
+      recursionQueue,
     })
 
-    const budget = this.config.tokenBudget
-    let usedTokens = 0
-    let budgetTruncated = 0
-    const activated: LoreMatchResult[] = []
+    this.runPrimaryScan({
+      candidates,
+      messages: params.messages,
+      scopeState,
+      currentTurn,
+      messageCount,
+      matchedMap,
+      recursionQueue,
+    })
 
-    for (const match of resolved) {
-      if (
-        budget > 0 &&
-        !match.entry.ignoreBudget &&
-        usedTokens + match.estimatedTokens > budget
-      ) {
-        budgetTruncated++
-        continue
-      }
-      usedTokens += match.estimatedTokens
-      activated.push(match)
-    }
+    this.runRecursiveScan({
+      books,
+      candidates,
+      scopeState,
+      currentTurn,
+      messageCount,
+      matchedMap,
+      initialFrontier: recursionQueue,
+    })
 
-    // Update timed sticky/cooldown states
+    const resolved = this.resolveInclusionGroups(matchedMap.values())
+    const { activated, totalTokens, budgetTruncated } = this.applyTokenBudget(resolved)
+
     if (!params.dryRun) {
-      scopeState.turnCount = currentTurn
-      for (const match of activated) {
-        const key = `${match.entry.bookId}:${match.entry.uid}`
-        if (match.entry.sticky > 0 || match.entry.cooldown > 0) {
-          const prev = scopeState.entries.get(key)
-          const wasSticky = prev !== undefined && currentTurn <= prev.stickyUntilTurn
-          if (!wasSticky) {
-            const stickyUntilTurn = match.entry.sticky > 0 ? currentTurn + match.entry.sticky - 1 : 0
-            const cooldownUntilTurn =
-              match.entry.cooldown > 0
-                ? (stickyUntilTurn > 0 ? stickyUntilTurn : currentTurn) + match.entry.cooldown
-                : 0
-            scopeState.entries.set(key, { stickyUntilTurn, cooldownUntilTurn })
-          }
-        }
-      }
+      this.updateTimedStates(scopeState, activated, currentTurn)
     }
 
-    const byPosition: Record<LorePosition, LoreMatchResult[]> = {
-      before_char: [],
-      after_char: [],
-      before_an: [],
-      after_an: [],
-      at_depth: [],
-    }
+    const byPosition = createEmptyPositionMap()
     for (const item of activated) {
       byPosition[item.entry.position].push(item)
     }
 
-    return {
-      activated,
-      byPosition,
-      totalTokens: usedTokens,
-      budgetTruncated,
-    }
+    return { activated, byPosition, totalTokens, budgetTruncated }
   }
 }

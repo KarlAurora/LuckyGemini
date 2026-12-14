@@ -1,5 +1,7 @@
 import { Schema } from '@luckylillia/plugin-sdk'
 import type { AgyEffort } from './agy/types.js'
+import { DEFAULT_AFFECT_CONFIG, type AffectConfig, type ReflectionMode } from './bot/affect.js'
+import { DEFAULT_PRESENCE_CONFIG, type CircadianProfile, type PresenceConfig } from './bot/presence.js'
 import { DEFAULT_MEMORY_CONFIG } from './memory/manager.js'
 import { DEFAULT_PERSONA, DEFAULT_STYLE } from './persona/presets.js'
 import type { DialogueExample, VerbosityLevel } from './persona/types.js'
@@ -16,6 +18,41 @@ export interface InlineLoreEntryConfig {
   probability: number
   useRegex: boolean
   enabled: boolean
+}
+
+export interface ScopeAliasConfigEntry {
+  alias: string
+  target: string
+  note?: string
+}
+
+export interface GroupWorkspaceConfigEntry {
+  groupId: string
+  label: string
+  enabled: boolean
+  chatEnabled: 'inherit' | 'on' | 'off'
+  presenceEnabled: 'inherit' | 'on' | 'off'
+  lurkTickIntervalSec: number
+  lurkBaseScanProbability: number
+  lurkMaxScanProbability: number
+  circadianProfile: 'inherit' | CircadianProfile
+  lurkBoredomMaxMultiplier: number
+  lurkColdGroupThresholdMinutes: number
+  activeIdleTimeoutMinutes: number
+  activeDebounceMs: number
+  activeMaxSilentScans: number
+  affectEnabled: 'inherit' | 'on' | 'off'
+  baselineMood: number
+  baselineInterest: number
+  frequencyImpactStrength: number
+  globalInfluenceWeight: number
+  globalSpilloverRatio: number
+  allowModelReactions: 'inherit' | 'on' | 'off'
+  allowModelStickers: 'inherit' | 'on' | 'off'
+  respondToPoke: 'inherit' | 'on' | 'off'
+  globalPromotionEnabled: 'inherit' | 'on' | 'off'
+  personaPreset: string
+  stylePreset: string
 }
 
 export interface Config {
@@ -41,12 +78,17 @@ export interface Config {
     enabled: boolean
     replyInPrivate: boolean
     replyOnMention: boolean
+    replyOnQuoteSelf: boolean
     replyOnNameMention: boolean
     triggerPrefixes: string[]
     triggerKeywords: string[]
     passiveReplyProbability: number
     allowGroups: string[]
     blockGroups: string[]
+    allowPlatforms: string[]
+    blockPlatforms: string[]
+    allowBots: string[]
+    blockBots: string[]
     cooldownMs: number
     quoteReply: boolean
     multiBubbleDelayMs: number
@@ -61,6 +103,12 @@ export interface Config {
     allowModelStickers: boolean
     autoCollectStickers: boolean
     maxCollectedStickers: number
+  }
+  presence: PresenceConfig
+  affect: AffectConfig
+  workspaces: {
+    scopeAliases: ScopeAliasConfigEntry[]
+    groups: GroupWorkspaceConfigEntry[]
   }
   persona: {
     preset: string
@@ -83,7 +131,7 @@ export interface Config {
     catchphrases: string[]
     avoidPhrases: string[]
     formattingRules: string
-    antiAiCliché: boolean
+    shouldAvoidAiCliche: boolean
     multiBubbleDelimiter: string
   }
   lorebook: {
@@ -112,6 +160,16 @@ export interface Config {
     maxRecalledMemories: number
     memoryPromptCharBudget: number
     sweepIntervalMinutes: number
+    globalPromotionEnabled: boolean
+    maxGlobalMemories: number
+    maxRecalledGlobalMemories: number
+    promotionMinImportance: number
+    promotionMinEmotionalIntensity: number
+    promotionMinRecalls: number
+    promotionMinAgeHours: number
+    promotionMinStabilityHours: number
+    promotionMinFamiliarity: number
+    promotionMinInteractions: number
   }
   openaiBridge: {
     enabled: boolean
@@ -147,6 +205,53 @@ const InlineLoreEntrySchema: Schema<InlineLoreEntryConfig> = Schema.object({
   enabled: Schema.boolean().default(true).description('启用此词条'),
 })
 
+const InheritTriStateSchema = Schema.union([
+  Schema.const('inherit' as const).description('继承全局'),
+  Schema.const('on' as const).description('强制开启'),
+  Schema.const('off' as const).description('强制关闭'),
+]).default('inherit')
+
+const ScopeAliasEntrySchema: Schema<ScopeAliasConfigEntry> = Schema.object({
+  alias: Schema.string().required().description('待归并的别名会话 ID（如 QQ 官方机器人的 group:82CCBD... 或 direct:0858A4...）'),
+  target: Schema.string().required().description('归并到的主会话 ID（如 NTQQ 群号 group:595858270 或私聊 direct:1872581107）'),
+  note: Schema.string().default('').description('备注（可选）'),
+})
+
+const GroupWorkspaceEntrySchema: Schema<GroupWorkspaceConfigEntry> = Schema.object({
+  groupId: Schema.string().required().description('群号（或完整 scopeId，如 123456789 或 group:123456789）'),
+  label: Schema.string().default('').description('群工作区备注名（可选）'),
+  enabled: Schema.boolean().default(true).description('启用此群的独立工作区配置覆写'),
+  chatEnabled: InheritTriStateSchema.description('本群对话总开关（默认继承全局）'),
+  presenceEnabled: InheritTriStateSchema.description('本群拟真双态水群开关（默认继承全局）'),
+  lurkTickIntervalSec: Schema.number().min(0).max(3600).default(0).description('本群潜水判定周期（秒，0 表示继承全局）'),
+  lurkBaseScanProbability: Schema.number().min(-1).max(1).step(0.01).default(-1).description('本群潜水基础窥屏概率（-1 表示继承全局，0~1 单独覆写活跃度）'),
+  lurkMaxScanProbability: Schema.number().min(-1).max(1).step(0.05).default(-1).description('本群潜水窥屏概率上限（-1 表示继承全局）'),
+  circadianProfile: Schema.union([
+    Schema.const('inherit' as const).description('继承全局作息'),
+    Schema.const('normal' as const).description('常规作息'),
+    Schema.const('night_owl' as const).description('夜猫子作息'),
+    Schema.const('student' as const).description('学生作息'),
+    Schema.const('uniform' as const).description('均匀无波动'),
+  ]).default('inherit').description('本群作息曲线'),
+  lurkBoredomMaxMultiplier: Schema.number().min(0).max(8).step(0.1).default(0).description('本群无聊倍率上限（0 表示继承全局，≥1 覆写）'),
+  lurkColdGroupThresholdMinutes: Schema.number().min(0).max(1440).default(0).description('本群冷群暖场阈值（分钟，0 表示继承全局）'),
+  activeIdleTimeoutMinutes: Schema.number().min(0).max(120).default(0).description('本群活跃冷群退出时长（分钟，0 表示继承全局）'),
+  activeDebounceMs: Schema.number().min(-1).max(60000).default(-1).description('本群活跃消息聚合防抖（毫秒，-1 表示继承全局）'),
+  activeMaxSilentScans: Schema.number().min(-1).max(20).default(-1).description('本群活跃连续沉默退潜次数（-1 表示继承全局）'),
+  affectEnabled: InheritTriStateSchema.description('本群动态心情与兴趣开关'),
+  baselineMood: Schema.number().min(-1).max(100).default(-1).description('本群心情基准值（-1 表示继承全局）'),
+  baselineInterest: Schema.number().min(-1).max(100).default(-1).description('本群发言兴趣基准值（-1 表示继承全局）'),
+  frequencyImpactStrength: Schema.number().min(-1).max(2).step(0.1).default(-1).description('本群心情兴趣对发言频率的调制强度（-1 表示继承全局）'),
+  globalInfluenceWeight: Schema.number().min(-1).max(1).step(0.05).default(-1).description('全局心境对本群的影响权重（-1 表示继承全局）'),
+  globalSpilloverRatio: Schema.number().min(-1).max(1).step(0.05).default(-1).description('本群情绪向全局传导比例（-1 表示继承全局）'),
+  allowModelReactions: InheritTriStateSchema.description('允许在本群主动贴表情'),
+  allowModelStickers: InheritTriStateSchema.description('允许在本群发表情包'),
+  respondToPoke: InheritTriStateSchema.description('允许在本群回应戳一戳'),
+  globalPromotionEnabled: InheritTriStateSchema.description('允许本群高价值/长期强烈印象晋升到全局记忆'),
+  personaPreset: Schema.string().default('').description('本群人设预设 ID（留空继承全局）'),
+  stylePreset: Schema.string().default('').description('本群语言风格预设 ID（留空继承全局）'),
+})
+
 export const Config: Schema<Config> = Schema.object({
   agy: Schema.object({
     binaryPath: Schema.string().default('agy').description('原生 agy-cli 可执行文件路径或命令名（默认 agy）'),
@@ -180,7 +285,7 @@ export const Config: Schema<Config> = Schema.object({
     extraArgs: Schema.array(Schema.string()).default([]).description('传递给 agy-cli 的额外参数'),
     enableWebSearch: Schema.boolean().default(true).description('启用原生联网搜索能力（允许模型按需调用 agy-cli 内置 search_web / read_url_content）'),
     enableMultimodal: Schema.boolean().default(true).description('启用原生多模态能力（自动暂存图片/表情包/音视频并挂载给 agy-cli 直接识图理解）'),
-    maxMediaPerTurn: Schema.natural().min(1).max(8).default(4).description('单次对话最多挂载给模型的多模态附件数量'),
+    maxMediaPerTurn: Schema.natural().min(1).max(12).default(6).description('单次对话最多挂载给模型的多模态附件数量'),
     maxMediaSizeMb: Schema.natural().min(1).max(50).default(10).description('单个附件大小上限（MB）'),
     denyDangerousTools: Schema.boolean().default(true).description('安全锁：群聊对话时禁止模型执行主机命令与写入文件（强烈建议开启）'),
   }).description('原生 AGY CLI 服务源配置'),
@@ -188,20 +293,25 @@ export const Config: Schema<Config> = Schema.object({
   chat: Schema.object({
     enabled: Schema.boolean().default(true).description('启用 LuckyGemini 内置群聊/私聊对话与记忆观察'),
     replyInPrivate: Schema.boolean().default(true).description('私聊消息自动回复'),
-    replyOnMention: Schema.boolean().default(true).description('群聊 @机器人 时触发回复'),
-    replyOnNameMention: Schema.boolean().default(true).description('群聊呼唤角色名或别名时触发回复'),
-    triggerPrefixes: Schema.array(Schema.string()).default([]).description('触发前缀列表（例如 ["!", "问 "]）'),
-    triggerKeywords: Schema.array(Schema.string()).default([]).description('额外触发关键词列表'),
-    passiveReplyProbability: Schema.number().min(0).max(1).step(0.01).default(0.03).description('未点名时的随机插话概率 (0=关闭，推荐 0.02~0.08)'),
+    replyOnMention: Schema.boolean().default(true).description('群聊 @机器人 时立即唤醒并进入活跃状态'),
+    replyOnQuoteSelf: Schema.boolean().default(true).description('群聊引用回复机器人消息时立即唤醒并进入活跃状态'),
+    replyOnNameMention: Schema.boolean().default(true).description('群聊呼唤角色名或别名时唤醒并进入活跃状态'),
+    triggerPrefixes: Schema.array(Schema.string()).default([]).description('强制触发前缀列表（例如 ["!", "问 "]）'),
+    triggerKeywords: Schema.array(Schema.string()).default([]).description('额外触发关键词列表（仅在关闭拟真双态模式时生效）'),
+    passiveReplyProbability: Schema.number().min(0).max(1).step(0.01).default(0.03).description('兼容回退项：仅在关闭拟真双态模式时的逐条随机插话概率'),
     allowGroups: Schema.array(Schema.string()).default([]).description('仅在指定群号生效（留空表示全部群）'),
     blockGroups: Schema.array(Schema.string()).default([]).description('忽略的群号黑名单'),
+    allowPlatforms: Schema.array(Schema.string()).default([]).description('仅在指定机器人平台生效（如 ["luckylillia"] 仅启用 NTQQ 个人号、屏蔽 QQ 官方机器人 qq；留空表示全部平台）'),
+    blockPlatforms: Schema.array(Schema.string()).default([]).description('忽略的机器人平台黑名单（如填 ["qq"] 可屏蔽 QQ 官方机器人，避免与 NTQQ 重复维护同一群/私聊）'),
+    allowBots: Schema.array(Schema.string()).default([]).description('仅在指定机器人账号生效（支持 `platform:selfId` 或 `selfId`，留空表示全部）'),
+    blockBots: Schema.array(Schema.string()).default([]).description('忽略的机器人账号黑名单（支持 `platform:selfId` 或 `selfId`）'),
     cooldownMs: Schema.natural().role('ms').default(3000).description('同一群聊两次自动回复的最小间隔（毫秒）'),
-    quoteReply: Schema.boolean().default(false).description('回复时引用原消息'),
+    quoteReply: Schema.boolean().default(false).description('私聊/旧模式默认引用原消息（拟真双态模式下由 AI 自主决定是否引用）'),
     multiBubbleDelayMs: Schema.natural().role('ms').default(900).description('多气泡分条发送间隔（毫秒）'),
     readForwardMessages: Schema.boolean().default(true).description('自动递归展开并读取合并转发聊天记录（含转发内附图与表情包）'),
     maxForwardDepth: Schema.natural().min(1).max(5).default(3).description('合并转发最大嵌套展开层数'),
     maxForwardMessages: Schema.natural().min(5).max(100).default(30).description('单次合并转发最多读取的消息条数'),
-    respondToPoke: Schema.boolean().default(true).description('对戳一戳做出符合人设的自然回应（支持反戳）'),
+    respondToPoke: Schema.boolean().default(true).description('对戳一戳做出符合人设的自然回应（支持反戳并可切入活跃状态）'),
     pokeCooldownMs: Schema.natural().role('ms').default(8000).description('同一群聊响应戳一戳的冷却时间（毫秒）'),
     respondToReaction: Schema.boolean().default(true).description('感知并适时回应群友对消息的贴表情互动'),
     reactionReplyProbability: Schema.number().min(0).max(1).step(0.05).default(0.35).description('回应贴表情事件的概率（针对机器人自身消息时自动提升）'),
@@ -210,6 +320,56 @@ export const Config: Schema<Config> = Schema.object({
     autoCollectStickers: Schema.boolean().default(false).description('自动收录群友发送的表情包到表情包库（按哈希自动去重）'),
     maxCollectedStickers: Schema.natural().min(10).max(500).default(80).description('自动收录表情包上限（不影响手动上传）'),
   }).description('群聊触发与互动控制'),
+
+  presence: Schema.object({
+    enabled: Schema.boolean().default(DEFAULT_PRESENCE_CONFIG.enabled).description('启用拟真水群双态模式（潜水短扫 + 活跃全量自主互动）'),
+    lurkTickIntervalSec: Schema.natural().min(15).max(3600).default(DEFAULT_PRESENCE_CONFIG.lurkTickIntervalSec).description('潜水状态概率判定周期（秒，默认每 120 秒判定一次是否窥屏）'),
+    lurkBaseScanProbability: Schema.number().min(0).max(1).step(0.01).default(DEFAULT_PRESENCE_CONFIG.lurkBaseScanProbability).description('潜水状态单次周期的基础窥屏概率（1.0x 基准倍率，推荐 0.08~0.20）'),
+    lurkMaxScanProbability: Schema.number().min(0.05).max(1).step(0.05).default(DEFAULT_PRESENCE_CONFIG.lurkMaxScanProbability).description('潜水状态单次窥屏概率上限（叠加时段/星期/无聊倍率后封顶）'),
+    circadianProfile: Schema.union([
+      Schema.const('normal' as CircadianProfile).description('常规作息（深夜沉睡、午休小高峰、晚间黄金水群、周末更活跃）'),
+      Schema.const('night_owl' as CircadianProfile).description('夜猫子作息（深夜到凌晨最活跃、上午嗜睡）'),
+      Schema.const('student' as CircadianProfile).description('学生作息（上课时间安静、午休与傍晚深夜活跃）'),
+      Schema.const('uniform' as CircadianProfile).description('均匀无波动（不随一日时段与星期变化）'),
+    ]).default(DEFAULT_PRESENCE_CONFIG.circadianProfile).description('一日作息与周内活跃节律曲线'),
+    lurkBoredomGrowthHours: Schema.number().min(0.5).max(48).step(0.5).default(DEFAULT_PRESENCE_CONFIG.lurkBoredomGrowthHours).description('无聊倍率增长特征时长（小时，距上次活跃越久倍率越高）'),
+    lurkBoredomMaxMultiplier: Schema.number().min(1).max(8).step(0.1).default(DEFAULT_PRESENCE_CONFIG.lurkBoredomMaxMultiplier).description('太久没水群的无聊概率额外倍率上限（如 3.0 表示最高 3 倍）'),
+    lurkShortContextMaxMessages: Schema.natural().min(2).max(20).default(DEFAULT_PRESENCE_CONFIG.lurkShortContextMaxMessages).description('潜水短上下文扫描最多查看的近期消息条数'),
+    lurkShortContextWindowMinutes: Schema.natural().min(5).max(240).default(DEFAULT_PRESENCE_CONFIG.lurkShortContextWindowMinutes).description('潜水短上下文扫描的有效时间窗口（分钟，仅看较近且在上次扫描之后的消息）'),
+    lurkColdGroupThresholdMinutes: Schema.natural().min(10).max(1440).default(DEFAULT_PRESENCE_CONFIG.lurkColdGroupThresholdMinutes).description('冷群判定时长（分钟）：无新消息超过此时长时，窥屏会考虑主动开启话题'),
+    lurkMaxConsecutiveColdRevives: Schema.natural().min(0).max(5).default(DEFAULT_PRESENCE_CONFIG.lurkMaxConsecutiveColdRevives).description('无人回应时最多连续主动暖群次数（0=不主动暖群，1=暖一次后等群友发言）'),
+    activeIdleTimeoutMinutes: Schema.natural().min(1).max(120).default(DEFAULT_PRESENCE_CONFIG.activeIdleTimeoutMinutes).description('活跃状态冷群退出时长（分钟）：群聊安静超过此时长自动退回潜水状态'),
+    activeDebounceMs: Schema.natural().role('ms').default(DEFAULT_PRESENCE_CONFIG.activeDebounceMs).description('活跃状态消息聚合防抖（毫秒）：把群友连发的多条短消息合并为一次全量扫描'),
+    activeMaxBatchWaitMs: Schema.natural().role('ms').default(DEFAULT_PRESENCE_CONFIG.activeMaxBatchWaitMs).description('活跃状态最大聚合等待时长（毫秒），避免刷屏群里一直等不到扫描'),
+    activeMaxSilentScans: Schema.natural().min(0).max(20).default(DEFAULT_PRESENCE_CONFIG.activeMaxSilentScans).description('活跃状态连续选择沉默多少次后自动退回潜水（0=仅靠 AI 主动退出或冷群超时）'),
+  }).description('拟真水群状态机（潜水 / 活跃双态）'),
+
+  affect: Schema.object({
+    enabled: Schema.boolean().default(DEFAULT_AFFECT_CONFIG.enabled).description('启用动态心情值与发言兴趣值系统（同时影响发言频率与语气风格）'),
+    baselineMood: Schema.number().min(0).max(100).step(1).default(DEFAULT_AFFECT_CONFIG.baselineMood).description('平静休息时的心情基准值（0~100，50 为中性，55 为温和轻快）'),
+    baselineInterest: Schema.number().min(0).max(100).step(1).default(DEFAULT_AFFECT_CONFIG.baselineInterest).description('平静休息时的发言兴趣基准值（0~100）'),
+    globalSpilloverRatio: Schema.number().min(0).max(1).step(0.05).default(DEFAULT_AFFECT_CONFIG.globalSpilloverRatio).description('单群心情/兴趣变化传导至全局心境的比例（0~1，默认 0.30）'),
+    globalInfluenceWeight: Schema.number().min(0).max(1).step(0.05).default(DEFAULT_AFFECT_CONFIG.globalInfluenceWeight).description('全局心境对某个具体群有效情绪的影响权重（0~1，默认 0.35）'),
+    frequencyImpactStrength: Schema.number().min(0).max(2).step(0.1).default(DEFAULT_AFFECT_CONFIG.frequencyImpactStrength).description('心情与兴趣对水群频率的调制强度（0=仅改语气风格，1.0=自然均衡，2.0=情绪驱动强烈）'),
+    moodDecayHalfLifeHours: Schema.number().min(1).max(72).step(1).default(DEFAULT_AFFECT_CONFIG.moodDecayHalfLifeHours).description('情绪自然平复半衰期（小时，聊天之外随时间缓慢回归基准心情）'),
+    interestDecayHalfLifeHours: Schema.number().min(1).max(48).step(1).default(DEFAULT_AFFECT_CONFIG.interestDecayHalfLifeHours).description('发言兴致自然回落半衰期（小时）'),
+    memoryReflectionEnabled: Schema.boolean().default(DEFAULT_AFFECT_CONFIG.memoryReflectionEnabled).description('启用聊天之外的定时记忆回顾（空闲时翻看旧记忆并自然触发心情与兴趣波动）'),
+    reflectionIntervalMinutes: Schema.natural().min(5).max(1440).default(DEFAULT_AFFECT_CONFIG.reflectionIntervalMinutes).description('离线记忆回顾周期（分钟，默认 45 分钟）'),
+    reflectionMode: Schema.union([
+      Schema.const('heuristic' as ReflectionMode).description('本地零开销情感效价/唤醒度规则回顾（推荐）'),
+      Schema.const('llm' as ReflectionMode).description('调用 agy-cli 深度内心独白回顾（失败自动降级启发式）'),
+    ]).default(DEFAULT_AFFECT_CONFIG.reflectionMode).description('离线记忆回顾引擎'),
+    reflectionModel: Schema.string().default(DEFAULT_AFFECT_CONFIG.reflectionModel).description('离线记忆回顾专用模型 ID（仅 reflectionMode=llm 时生效，留空复用默认模型）'),
+  }).description('动态心情值、发言兴趣与离线记忆回顾（全局默认）'),
+
+  workspaces: Schema.object({
+    scopeAliases: Schema.array(ScopeAliasEntrySchema)
+      .default([])
+      .description('跨平台会话别名归并表：当同时挂载 NTQQ (`luckylillia`) 与 QQ 官方机器人 (`qq`) 时，可将官方机器人的 32 位 OpenID 会话归并到对应 QQ 群号/私聊工作区，避免同一群或私聊被两遍维护'),
+    groups: Schema.array(GroupWorkspaceEntrySchema)
+      .default([])
+      .description('分群独立工作区配置：每个群默认继承全局配置，仅对填写了覆写值的活跃度/心境/人设/互动字段单独生效（也可在群内使用 `/lg ws` 或 WebUI 工作台动态调整）'),
+  }).description('分群工作区配置与跨平台会话归并'),
 
   persona: Schema.object({
     preset: Schema.string().default('custom').description('预设模板 ID（`custom` 使用下方自定义，或填 `default`/`tsukkomi`/`librarian` 或预设文件名）'),
@@ -237,8 +397,8 @@ export const Config: Schema<Config> = Schema.object({
     catchphrases: Schema.array(Schema.string()).default([]).description('口癖/常用语'),
     avoidPhrases: Schema.array(Schema.string()).default(DEFAULT_STYLE.avoidPhrases).description('禁用出戏套话列表'),
     formattingRules: Schema.string().role('textarea').default(DEFAULT_STYLE.formattingRules).description('标点、表情、排版习惯'),
-    antiAiCliché: Schema.boolean().default(true).description('启用去 AI 味规则（禁用客服腔与模板化分点）'),
-    multiBubbleDelimiter: Schema.string().default('').description('多气泡分隔符（如 `||`，留空表示单条发送）'),
+    shouldAvoidAiCliche: Schema.boolean().default(true).description('启用去 AI 味规则（禁用客服腔与模板化分点）'),
+    multiBubbleDelimiter: Schema.string().default('').description('多气泡分隔符（如 `||`，拟真双态模式额外内置 `[[next]]`）'),
   }).description('语言风格配置'),
 
   lorebook: Schema.object({
@@ -271,7 +431,17 @@ export const Config: Schema<Config> = Schema.object({
     maxRecalledMemories: Schema.natural().min(1).max(20).default(DEFAULT_MEMORY_CONFIG.maxRecalledMemories).description('单次对话最多召回的记忆条数'),
     memoryPromptCharBudget: Schema.natural().min(200).max(8000).default(DEFAULT_MEMORY_CONFIG.memoryPromptCharBudget).description('单次对话记忆上下文字符预算'),
     sweepIntervalMinutes: Schema.natural().min(5).max(1440).default(DEFAULT_MEMORY_CONFIG.sweepIntervalMinutes).description('定期遗忘维护扫描间隔（分钟）'),
-  }).description('拟真动态遗忘群聊记忆系统'),
+    globalPromotionEnabled: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.globalPromotionEnabled).description('启用全局记忆晋升：不同群记忆严格隔离不串行，仅将 AI 认为极有必要或长期非常强烈的印象上升到全局记忆工作区'),
+    maxGlobalMemories: Schema.natural().min(10).max(1000).default(DEFAULT_MEMORY_CONFIG.maxGlobalMemories).description('全局记忆工作区最大活跃记忆条数'),
+    maxRecalledGlobalMemories: Schema.natural().min(0).max(10).default(DEFAULT_MEMORY_CONFIG.maxRecalledGlobalMemories).description('单次群聊最多附带召回的全局记忆条数'),
+    promotionMinImportance: Schema.number().min(1).max(10).step(1).default(DEFAULT_MEMORY_CONFIG.promotionMinImportance).description('自动晋升全局记忆的最低重要性门槛（1~10，默认 8）'),
+    promotionMinEmotionalIntensity: Schema.number().min(0.1).max(1).step(0.05).default(DEFAULT_MEMORY_CONFIG.promotionMinEmotionalIntensity).description('自动晋升全局记忆的最低情绪强烈度门槛（0.1~1.0，默认 0.65）'),
+    promotionMinRecalls: Schema.natural().min(1).max(20).default(DEFAULT_MEMORY_CONFIG.promotionMinRecalls).description('自动晋升全局记忆的最低被回忆次数（默认 3 次）'),
+    promotionMinAgeHours: Schema.natural().min(1).max(720).default(DEFAULT_MEMORY_CONFIG.promotionMinAgeHours).description('自动晋升全局记忆的最低沉淀时长（小时，默认 72 小时）'),
+    promotionMinStabilityHours: Schema.natural().min(24).max(4000).default(DEFAULT_MEMORY_CONFIG.promotionMinStabilityHours).description('自动晋升全局记忆的最低长期稳定性（小时，默认 240 小时）'),
+    promotionMinFamiliarity: Schema.number().min(20).max(100).step(5).default(DEFAULT_MEMORY_CONFIG.promotionMinFamiliarity).description('群友印象自动上升到全局熟人档案的最低熟悉度（默认 75）'),
+    promotionMinInteractions: Schema.natural().min(5).max(500).default(DEFAULT_MEMORY_CONFIG.promotionMinInteractions).description('群友印象自动上升到全局熟人档案的最低互动次数（默认 25）'),
+  }).description('拟真动态遗忘记忆系统（全局工作区 + 隔离群工作区）'),
 
   openaiBridge: Schema.object({
     enabled: Schema.boolean().default(false).description('开启本地 OpenAI 兼容 HTTP 桥接（供其他框架或外部工具调用）'),

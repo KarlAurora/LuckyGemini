@@ -1,41 +1,12 @@
 import type { LanguageStyleConfig, PersonaConfig } from './types.js'
 
-export interface MacroContext {
-  charName: string
-  userName?: string
-  groupName?: string
-  currentTime?: string
-}
+const MACRO_CHAR_RE = /\{\{char\}\}/gi
+const MACRO_USER_RE = /\{\{user\}\}/gi
+const MACRO_GROUP_RE = /\{\{group\}\}/gi
+const MACRO_TIME_RE = /\{\{time\}\}/gi
 
-export function expandMacros(text: string, ctx: MacroContext): string {
-  if (!text) return ''
-  return text
-    .replace(/\{\{char\}\}/gi, ctx.charName)
-    .replace(/\{\{user\}\}/gi, ctx.userName ?? '群友')
-    .replace(/\{\{group\}\}/gi, ctx.groupName ?? '当前群聊')
-    .replace(/\{\{time\}\}/gi, ctx.currentTime ?? new Date().toLocaleString('zh-CN'))
-}
-
-export function compilePersonaBlock(persona: PersonaConfig, macros: MacroContext): string {
-  const lines: string[] = []
-  lines.push(`# 角色设定 (${persona.name})`)
-  if (persona.aliases.length > 0) {
-    lines.push(`- 常见称呼/别名：${persona.aliases.join('、')}`)
-  }
-  if (persona.description.trim()) {
-    lines.push(`- 身份与背景：${expandMacros(persona.description.trim(), macros)}`)
-  }
-  if (persona.personality.trim()) {
-    lines.push(`- 性格特征：${expandMacros(persona.personality.trim(), macros)}`)
-  }
-  if (persona.scenario.trim()) {
-    lines.push(`- 当前场景：${expandMacros(persona.scenario.trim(), macros)}`)
-  }
-  if (persona.systemPrompt.trim()) {
-    lines.push(`- 行为准则：${expandMacros(persona.systemPrompt.trim(), macros)}`)
-  }
-  return lines.join('\n')
-}
+const DEFAULT_USER_LABEL = '群友'
+const DEFAULT_GROUP_LABEL = '当前群聊'
 
 const VERBOSITY_HINTS: Record<LanguageStyleConfig['verbosity'], string> = {
   concise: '简短精炼，通常 1~3 句即可，像真实的即时聊天回复。',
@@ -43,26 +14,73 @@ const VERBOSITY_HINTS: Record<LanguageStyleConfig['verbosity'], string> = {
   detailed: '可以展开细节与解释，保持逻辑清晰但避免机械八股。',
 }
 
-export function compileStyleBlock(style: LanguageStyleConfig, macros: MacroContext): string {
-  const lines: string[] = []
-  lines.push(`# 语言风格 (${style.name})`)
+/** Macro substitution values expanded across persona, style, and lorebook templates. */
+export interface MacroContext {
+  charName: string
+  userName?: string
+  groupName?: string
+  currentTime?: string
+}
+
+/**
+ * Expands SillyTavern-compatible template macros (`{{char}}`, `{{user}}`, `{{group}}`, `{{time}}`).
+ */
+export function expandMacros(text: string, macroContext: MacroContext): string {
+  if (!text) return ''
+  return text
+    .replace(MACRO_CHAR_RE, macroContext.charName)
+    .replace(MACRO_USER_RE, macroContext.userName ?? DEFAULT_USER_LABEL)
+    .replace(MACRO_GROUP_RE, macroContext.groupName ?? DEFAULT_GROUP_LABEL)
+    .replace(MACRO_TIME_RE, macroContext.currentTime ?? new Date().toLocaleString('zh-CN'))
+}
+
+/**
+ * Compiles a `PersonaConfig` into a structured Markdown prompt block with expanded macros.
+ */
+export function compilePersonaBlock(persona: PersonaConfig, macroContext: MacroContext): string {
+  const lines: string[] = [`# 角色设定 (${persona.name})`]
+  if (persona.aliases.length > 0) {
+    lines.push(`- 常见称呼/别名：${persona.aliases.join('、')}`)
+  }
+  if (persona.description.trim()) {
+    lines.push(`- 身份与背景：${expandMacros(persona.description.trim(), macroContext)}`)
+  }
+  if (persona.personality.trim()) {
+    lines.push(`- 性格特征：${expandMacros(persona.personality.trim(), macroContext)}`)
+  }
+  if (persona.scenario.trim()) {
+    lines.push(`- 当前场景：${expandMacros(persona.scenario.trim(), macroContext)}`)
+  }
+  if (persona.systemPrompt.trim()) {
+    lines.push(`- 行为准则：${expandMacros(persona.systemPrompt.trim(), macroContext)}`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Compiles a `LanguageStyleConfig` into a structured Markdown prompt block.
+ */
+export function compileStyleBlock(style: LanguageStyleConfig, macroContext: MacroContext): string {
+  const lines: string[] = [`# 语言风格 (${style.name})`]
   if (style.tone.trim()) {
-    lines.push(`- 语气基调：${expandMacros(style.tone.trim(), macros)}`)
+    lines.push(`- 语气基调：${expandMacros(style.tone.trim(), macroContext)}`)
   }
   lines.push(`- 篇幅控制：${VERBOSITY_HINTS[style.verbosity]}`)
   if (style.maxCharsHint > 0) {
-    lines.push(`- 日常闲聊字数参考：尽量控制在约 ${style.maxCharsHint} 字以内（遇到需要详细解答的问题时可适当放宽）。`)
+    lines.push(
+      `- 日常闲聊字数参考：尽量控制在约 ${style.maxCharsHint} 字以内（遇到需要详细解答的问题时可适当放宽）。`,
+    )
   }
   if (style.catchphrases.length > 0) {
     lines.push(`- 标志性口癖/习惯用语（自然点缀，切忌每句重复）：${style.catchphrases.join('、')}`)
   }
   if (style.formattingRules.trim()) {
-    lines.push(`- 排版与表达习惯：${expandMacros(style.formattingRules.trim(), macros)}`)
+    lines.push(`- 排版与表达习惯：${expandMacros(style.formattingRules.trim(), macroContext)}`)
   }
   if (style.avoidPhrases.length > 0) {
-    lines.push(`- 禁止出现的出戏表达：${style.avoidPhrases.map((p) => `“${p}”`).join('、')}`)
+    lines.push(`- 禁止出现的出戏表达：${style.avoidPhrases.map((phrase) => `“${phrase}”`).join('、')}`)
   }
-  if (style.antiAiCliché) {
+  if (style.shouldAvoidAiCliche) {
     lines.push('- 真实感要求：绝不要使用客服套话、总分总模板或“首先/其次/最后”式 AI 腔。')
   }
   if (style.multiBubbleDelimiter) {
@@ -73,12 +91,15 @@ export function compileStyleBlock(style: LanguageStyleConfig, macros: MacroConte
   return lines.join('\n')
 }
 
-export function compileExampleDialogues(persona: PersonaConfig, macros: MacroContext): string {
+/**
+ * Compiles a persona's example dialogue turns into a few-shot tone reference section.
+ */
+export function compileExampleDialogues(persona: PersonaConfig, macroContext: MacroContext): string {
   if (!persona.exampleDialogues.length) return ''
   const lines = ['# 对话示例（仅参考语气与节奏，不要照搬内容）']
   for (const pair of persona.exampleDialogues) {
-    lines.push(`用户：${expandMacros(pair.user, macros)}`)
-    lines.push(`${persona.name}：${expandMacros(pair.assistant, macros)}`)
+    lines.push(`用户：${expandMacros(pair.user, macroContext)}`)
+    lines.push(`${persona.name}：${expandMacros(pair.assistant, macroContext)}`)
   }
   return lines.join('\n')
 }

@@ -1,60 +1,429 @@
 import { h, internalOf, type Bot } from '@luckylillia/plugin-sdk'
+import { dedupeWithLimit } from '../utils/collections.js'
+import type { ModelAffectFeedback } from './affect.js'
 import { QQ_EMOJI_CATALOG, resolveEmojiSpec } from './emoji-catalog.js'
 
-export interface ParsedModelActions {
-  /** Text with [[react:...]], [[sticker:...]], [[poke]] stripped (keeps [[face:...]] for inline Satori rendering) */
-  cleanText: string
-  /** Emoji IDs / names to react to the user's message with */
-  reactions: string[]
-  /** Sticker IDs or tags to send as image bubbles */
-  stickers: string[]
-  /** Whether the model chose to poke the user back */
-  pokeBack: boolean
+const MAX_VIBE_CHARS = 24
+const MAX_THOUGHT_CHARS = 80
+const MIN_GLOBAL_MEMORY_CHARS = 4
+const MAX_GLOBAL_MEMORY_CHARS = 140
+const DEFAULT_MAX_BUBBLES = 4
+const MAX_STICKERS_PER_BUBBLE = 2
+const MAX_REACTIONS = 3
+const MAX_POKES = 2
+const MAX_TOTAL_STICKERS = 2
+const MAX_GLOBAL_MEMORIES = 2
+const DEFAULT_POKE_TARGET_KEY = '__default__'
+
+const REGEXP_SPECIAL_CHARS_REGEX = /[.*+?^${}()|[\]\\]/g
+const LOCAL_FILE_MARKDOWN_LINK_REGEX = /\[([^\]]+)\]\(file:\/\/\/[^)]+\)/gi
+const CODE_SPAN_PATTERN_SOURCE = '```[\\s\\S]*?```|`[^`\\r\\n]+`'
+const TARGETED_REACTION_REGEX = /^#?([a-zA-Z0-9_-]+)\s*[:：]\s*(.+)$/
+const AFFECT_PAIR_SPLIT_REGEX = /[,，;；]/
+const AFFECT_KEY_VALUE_SEPARATOR_REGEX = /[=＝:：]/
+const AFFECT_KEY_NORMALIZE_REGEX = /[\s-]+/g
+const SILENT_TAG_REGEX = /\[\[\s*(?:silent|skip|wait)\s*\]\]/gi
+const LEAVE_TAG_REGEX = /\[\[\s*(?:leave|lurk|exit)\s*\]\]/gi
+const REMEMBER_GLOBAL_TAG_REGEX = /\[\[\s*remember_global\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+const AFFECT_TAG_REGEX = /\[\[\s*affect\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+const REACT_TAG_REGEX = /\[\[\s*react\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+const POKE_TAG_REGEX = /\[\[\s*poke(?:\s*[:：]\s*([^\]]+?))?\s*\]\]/gi
+const NEXT_BUBBLE_TAG_PATTERN = '\\[\\[\\s*next\\s*\\]\\]'
+const DOUBLE_PIPE_DELIMITER_PATTERN = '(?<![|｜])[|｜]{2}(?![|｜])'
+const REPLY_TAG_REGEX = /\[\[\s*(?:reply|quote)\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+const LEADING_HASH_REGEX = /^#/
+const STICKER_TAG_REGEX = /\[\[\s*sticker\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+const EXCESS_NEWLINES_REGEX = /\n{3,}/g
+const FACE_TAG_PATTERN_SOURCE = '\\[\\[\\s*face\\s*[:：]\\s*([^\\]]+?)\\s*\\]\\]|\\[([\\u4e00-\\u9fff]{1,4})\\]'
+const AT_TAG_PATTERN_SOURCE = '\\[\\[\\s*at\\s*[:：]\\s*([^\\]]+?)\\s*\\]\\]'
+const LEADING_AT_REGEX = /^@/
+const WHITESPACE_CHAR_REGEX = /\s/
+const NUMERIC_USER_ID_REGEX = /^\d{5,}$/
+
+type AffectNumericField = 'moodDelta' | 'interestDelta' | 'globalMoodDelta' | 'globalInterestDelta'
+
+const AFFECT_NUMERIC_FIELD_MAP: Record<string, AffectNumericField> = {
+  mood: 'moodDelta',
+  group_mood: 'moodDelta',
+  interest: 'interestDelta',
+  group_interest: 'interestDelta',
+  global_mood: 'globalMoodDelta',
+  gmood: 'globalMoodDelta',
+  global_interest: 'globalInterestDelta',
+  ginterest: 'globalInterestDelta',
 }
 
-/**
- * Extracts structured lightweight action tags emitted by the model:
- * - `[[react:点赞]]` or `[[react:76]]`
- * - `[[sticker:stk_123]]` or `[[sticker:震惊]]`
- * - `[[poke]]`
- * Inline `[[face:277]]` or `[[face:狗头]]` are preserved and rendered via `renderTextWithFaces()`.
- */
-export function parseModelActions(rawText: string): ParsedModelActions {
-  const reactions: string[] = []
-  const stickers: string[] = []
-  let pokeBack = false
-
-  let text = rawText.replace(/\[\[\s*react\s*[:：]\s*([^\]]+?)\s*\]\]/gi, (_, target: string) => {
-    const t = target.trim()
-    if (t) reactions.push(t)
-    return ''
-  })
-
-  text = text.replace(/\[\[\s*sticker\s*[:：]\s*([^\]]+?)\s*\]\]/gi, (_, target: string) => {
-    const t = target.trim()
-    if (t) stickers.push(t)
-    return ''
-  })
-
-  text = text.replace(/\[\[\s*poke\s*\]\]/gi, () => {
-    pokeBack = true
-    return ''
-  })
-
-  // Clean up extra blank lines left by removed tags
-  text = text.replace(/\n{3,}/g, '\n\n').trim()
-
-  return {
-    cleanText: text,
-    reactions: [...new Set(reactions)].slice(0, 3),
-    stickers: [...new Set(stickers)].slice(0, 2),
-    pokeBack,
-  }
+const AFFECT_TEXT_FIELD_MAP: Record<string, { field: 'vibe' | 'thought'; maxChars: number }> = {
+  vibe: { field: 'vibe', maxChars: MAX_VIBE_CHARS },
+  atmosphere: { field: 'vibe', maxChars: MAX_VIBE_CHARS },
+  thought: { field: 'thought', maxChars: MAX_THOUGHT_CHARS },
+  note: { field: 'thought', maxChars: MAX_THOUGHT_CHARS },
 }
 
 const EXACT_BRACKET_FACE_NAMES = new Map(
   QQ_EMOJI_CATALOG.map((spec) => [spec.name, spec] as const),
 )
+
+/**
+ * Targeted emoji reaction extracted from a model reply (e.g. `[[react:#m12:狗头]]`).
+ */
+export interface TargetedReactionAction {
+  /** Optional short ref like `m12` or raw message ID; undefined means default trigger/latest message */
+  targetRef?: string
+  emoji: string
+}
+
+/**
+ * Targeted poke action extracted from a model reply (e.g. `[[poke:阿哲]]`).
+ */
+export interface TargetedPokeAction {
+  /** Optional userId or nickname; undefined means default trigger/latest user */
+  target?: string
+}
+
+/**
+ * Single reply bubble extracted from a multi-bubble model output.
+ */
+export interface ParsedReplyBubble {
+  /** Optional message ref (`m12`, `#m12`, raw message ID, or user name) to quote-reply */
+  replyToRef?: string
+  /** Bubble text preserving inline `[[at:...]]` and `[[face:...]]` tags for Satori rendering */
+  text: string
+  /** Sticker IDs/tags attached to this bubble */
+  stickers: string[]
+}
+
+/**
+ * Structured representation of all control/action tags and spoken bubbles emitted by the LLM.
+ */
+export interface ParsedModelActions {
+  /** Combined text with control/action tags stripped (keeps [[face:...]] and [[at:...]] for inline Satori rendering) */
+  cleanText: string
+  /** Flat emoji IDs / names (backward-compatible view of `targetedReactions`) */
+  reactions: string[]
+  /** Structured reactions with optional target message refs */
+  targetedReactions: TargetedReactionAction[]
+  /** Flat sticker IDs or tags to send as image bubbles */
+  stickers: string[]
+  /** Whether the model chose to poke someone */
+  shouldPokeBack: boolean
+  /** Structured poke actions with optional target user refs */
+  pokes: TargetedPokeAction[]
+  /** Whether the model explicitly chose to stay silent (`[[silent]]` / `[[skip]]` / `[[wait]]`) */
+  isSilent: boolean
+  /** Whether the model chose to exit active mode and return to lurking (`[[leave]]` / `[[lurk]]` / `[[exit]]`) */
+  shouldLeaveActive: boolean
+  /** Optional subjective mood/interest/vibe self-feedback emitted by the model (`[[affect:...]]`) */
+  affect?: ModelAffectFeedback
+  /** Optional essential memories explicitly promoted by AI to the Global Memory Workspace (`[[remember_global:...]]`) */
+  globalMemories: string[]
+  /** Structured per-bubble replies (supports multi-target / multi-bubble via `[[next]]` or custom delimiter) */
+  bubbles: ParsedReplyBubble[]
+}
+
+/**
+ * Resolved `@`-mention target returned by participant roster lookup.
+ */
+export interface ResolvedAtTarget {
+  userId: string
+  name?: string
+}
+
+function escapeRegExp(input: string): string {
+  return input.replace(REGEXP_SPECIAL_CHARS_REGEX, '\\$&')
+}
+
+function dedupeObjectsByKey<T>(items: T[], getKey: (item: T) => string, limit: number): T[] {
+  const seenKeys = new Set<string>()
+  const result: T[] = []
+  for (const item of items) {
+    const key = getKey(item)
+    if (seenKeys.has(key)) continue
+    seenKeys.add(key)
+    result.push(item)
+    if (result.length >= limit) break
+  }
+  return result
+}
+
+/**
+ * Strips accidental role-name prefixes (e.g. `白鸟奈久留：`) and leaked local `file:///` markdown links.
+ */
+export function cleanModelReply(rawText: string, charName: string): string {
+  let text = rawText.trim()
+  const trimmedCharName = charName.trim()
+  if (trimmedCharName) {
+    const escaped = escapeRegExp(trimmedCharName)
+    text = text.replace(new RegExp(`^${escaped}(?:\\(你\\))?\\s*[:：]\\s*`), '')
+  }
+  // Strip accidental local file markdown links like `[image_1.png](file:///C:/...)`
+  text = text.replace(LOCAL_FILE_MARKDOWN_LINK_REGEX, '$1')
+  return text.trim()
+}
+
+/**
+ * Splits text by `splitRegex` while preserving fenced code blocks (```...```) and inline code (`...`),
+ * so delimiters such as `||` inside code snippets (e.g. `a || b`) are never broken across bubbles.
+ */
+function splitOutsideCode(text: string, splitRegex: RegExp): string[] {
+  const codePattern = new RegExp(CODE_SPAN_PATTERN_SOURCE, 'g')
+  const segments: string[] = []
+  let current = ''
+  let cursor = 0
+  let match: RegExpExecArray | null
+
+  const pushPlainSegment = (plainText: string) => {
+    const parts = plainText.split(splitRegex)
+    current += parts[0]
+    for (let index = 1; index < parts.length; index++) {
+      segments.push(current)
+      current = parts[index]
+    }
+  }
+
+  while ((match = codePattern.exec(text)) !== null) {
+    if (match.index > cursor) {
+      pushPlainSegment(text.slice(cursor, match.index))
+    }
+    current += match[0]
+    cursor = match.index + match[0].length
+  }
+
+  if (cursor < text.length) {
+    pushPlainSegment(text.slice(cursor))
+  }
+  segments.push(current)
+
+  return segments
+}
+
+function parseReactionPayload(payload: string): TargetedReactionAction | undefined {
+  const trimmed = payload.trim()
+  if (!trimmed) return undefined
+
+  // Format: `[[react:#m12:狗头]]` or `[[react:m12:76]]` or `[[react:msgId:点赞]]`
+  const targetedMatch = trimmed.match(TARGETED_REACTION_REGEX)
+  if (targetedMatch) {
+    return {
+      targetRef: targetedMatch[1].trim(),
+      emoji: targetedMatch[2].trim(),
+    }
+  }
+
+  return { emoji: trimmed }
+}
+
+function parseAffectPayload(payload: string): ModelAffectFeedback | undefined {
+  const feedback: ModelAffectFeedback = {}
+  const entries = payload
+    .split(AFFECT_PAIR_SPLIT_REGEX)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+
+  for (const entry of entries) {
+    const separatorIndex = entry.search(AFFECT_KEY_VALUE_SEPARATOR_REGEX)
+    if (separatorIndex <= 0) continue
+
+    const key = entry
+      .slice(0, separatorIndex)
+      .trim()
+      .toLowerCase()
+      .replace(AFFECT_KEY_NORMALIZE_REGEX, '_')
+    const rawValue = entry.slice(separatorIndex + 1).trim()
+    if (!rawValue) continue
+
+    const numericField = AFFECT_NUMERIC_FIELD_MAP[key]
+    if (numericField) {
+      const numericValue = Number(rawValue)
+      if (Number.isFinite(numericValue)) {
+        feedback[numericField] = numericValue
+      }
+      continue
+    }
+
+    const textFieldSpec = AFFECT_TEXT_FIELD_MAP[key]
+    if (textFieldSpec) {
+      feedback[textFieldSpec.field] = rawValue.slice(0, textFieldSpec.maxChars)
+    }
+  }
+
+  return Object.keys(feedback).length > 0 ? feedback : undefined
+}
+
+function extractGlobalActionTags(rawText: string): {
+  remainingText: string
+  isSilent: boolean
+  shouldLeaveActive: boolean
+  affect?: ModelAffectFeedback
+  globalMemories: string[]
+  targetedReactions: TargetedReactionAction[]
+  pokes: TargetedPokeAction[]
+} {
+  const targetedReactions: TargetedReactionAction[] = []
+  const pokes: TargetedPokeAction[] = []
+  const globalMemories: string[] = []
+  let isSilent = false
+  let shouldLeaveActive = false
+  let affect: ModelAffectFeedback | undefined
+
+  let text = rawText.replace(SILENT_TAG_REGEX, () => {
+    isSilent = true
+    return ''
+  })
+
+  text = text.replace(LEAVE_TAG_REGEX, () => {
+    shouldLeaveActive = true
+    return ''
+  })
+
+  text = text.replace(REMEMBER_GLOBAL_TAG_REGEX, (_, summary: string) => {
+    const trimmedSummary = summary.trim()
+    if (trimmedSummary.length >= MIN_GLOBAL_MEMORY_CHARS) {
+      globalMemories.push(trimmedSummary.slice(0, MAX_GLOBAL_MEMORY_CHARS))
+    }
+    return ''
+  })
+
+  text = text.replace(AFFECT_TAG_REGEX, (_, payload: string) => {
+    const parsedFeedback = parseAffectPayload(payload)
+    if (parsedFeedback) {
+      affect = { ...affect, ...parsedFeedback }
+    }
+    return ''
+  })
+
+  text = text.replace(REACT_TAG_REGEX, (_, target: string) => {
+    const parsedReaction = parseReactionPayload(target)
+    if (parsedReaction) targetedReactions.push(parsedReaction)
+    return ''
+  })
+
+  text = text.replace(POKE_TAG_REGEX, (_, target?: string) => {
+    const trimmedTarget = target?.trim()
+    pokes.push({ target: trimmedTarget || undefined })
+    return ''
+  })
+
+  return {
+    remainingText: text,
+    isSilent,
+    shouldLeaveActive,
+    affect,
+    globalMemories,
+    targetedReactions,
+    pokes,
+  }
+}
+
+function buildBubbleSplitRegex(customDelimiter?: string): RegExp {
+  const splitPatterns: string[] = [NEXT_BUBBLE_TAG_PATTERN]
+  const trimmedDelimiter = customDelimiter?.trim()
+  if (trimmedDelimiter) {
+    if (trimmedDelimiter === '||') {
+      // Match half-width/full-width double pipe without splitting single `|` or runs of 3+ pipes
+      splitPatterns.push(DOUBLE_PIPE_DELIMITER_PATTERN)
+    } else {
+      splitPatterns.push(escapeRegExp(trimmedDelimiter))
+    }
+  }
+  return new RegExp(splitPatterns.join('|'), 'gi')
+}
+
+function parseBubbleSegments(
+  rawSegments: string[],
+  maxBubbles: number,
+): { bubbles: ParsedReplyBubble[]; allStickers: string[] } {
+  const bubbles: ParsedReplyBubble[] = []
+  const allStickers: string[] = []
+
+  for (const segment of rawSegments) {
+    let replyToRef: string | undefined
+    const bubbleStickers: string[] = []
+
+    let segmentText = segment.replace(REPLY_TAG_REGEX, (_, ref: string) => {
+      const cleanedRef = ref.trim().replace(LEADING_HASH_REGEX, '')
+      if (cleanedRef && !replyToRef) replyToRef = cleanedRef
+      return ''
+    })
+
+    segmentText = segmentText.replace(STICKER_TAG_REGEX, (_, target: string) => {
+      const trimmedTarget = target.trim()
+      if (trimmedTarget) {
+        bubbleStickers.push(trimmedTarget)
+        allStickers.push(trimmedTarget)
+      }
+      return ''
+    })
+
+    segmentText = segmentText.replace(EXCESS_NEWLINES_REGEX, '\n\n').trim()
+
+    if (segmentText || bubbleStickers.length > 0) {
+      bubbles.push({
+        ...(replyToRef ? { replyToRef } : {}),
+        text: segmentText,
+        stickers: dedupeWithLimit(bubbleStickers, MAX_STICKERS_PER_BUBBLE),
+      })
+      if (bubbles.length >= maxBubbles) break
+    }
+  }
+
+  return { bubbles, allStickers }
+}
+
+/**
+ * Extracts structured lightweight action tags emitted by the model:
+ * - `[[silent]]` / `[[skip]]` / `[[wait]]` — stay silent this turn
+ * - `[[leave]]` / `[[lurk]]` / `[[exit]]` — exit active state back to lurking (may accompany a farewell bubble)
+ * - `[[affect:mood=+5,interest=+8,vibe=热闹开心]]` — optional invisible mood/interest self-feedback
+ * - `[[next]]` (or optional `multiBubbleDelimiter`) — split into multiple bubbles with independent targets
+ * - `[[reply:m12]]` / `[[quote:#m12]]` — quote-reply a specific message for that bubble
+ * - `[[at:10001]]` / `[[at:阿哲]]` — inline @-mention (kept in bubble text for `renderBubbleElements()`)
+ * - `[[react:点赞]]` / `[[react:#m12:狗头]]` — emoji reaction on default or targeted message
+ * - `[[sticker:stk_123]]` / `[[sticker:震惊]]` — send a sticker from the sticker library
+ * - `[[poke]]` / `[[poke:阿哲]]` — poke trigger user or targeted user
+ * - Inline `[[face:277]]` or `[[face:狗头]]` are preserved and rendered via `renderTextWithFaces()` / `renderBubbleElements()`.
+ */
+export function parseModelActions(
+  rawText: string,
+  options: { multiBubbleDelimiter?: string; maxBubbles?: number } = {},
+): ParsedModelActions {
+  const extracted = extractGlobalActionTags(rawText)
+  const splitRegex = buildBubbleSplitRegex(options.multiBubbleDelimiter)
+  const rawSegments = splitOutsideCode(extracted.remainingText, splitRegex)
+  const maxBubbles = Math.max(1, options.maxBubbles ?? DEFAULT_MAX_BUBBLES)
+  const { bubbles, allStickers } = parseBubbleSegments(rawSegments, maxBubbles)
+
+  const dedupedReactions = dedupeObjectsByKey(
+    extracted.targetedReactions,
+    (reaction) => `${reaction.targetRef ?? ''}|${reaction.emoji}`,
+    MAX_REACTIONS,
+  )
+  const dedupedPokes = dedupeObjectsByKey(
+    extracted.pokes,
+    (poke) => poke.target ?? DEFAULT_POKE_TARGET_KEY,
+    MAX_POKES,
+  )
+
+  const cleanText = bubbles
+    .map((bubble) => bubble.text)
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+
+  return {
+    cleanText,
+    reactions: dedupeWithLimit(dedupedReactions.map((reaction) => reaction.emoji)),
+    targetedReactions: dedupedReactions,
+    stickers: dedupeWithLimit(allStickers, MAX_TOTAL_STICKERS),
+    shouldPokeBack: dedupedPokes.length > 0,
+    pokes: dedupedPokes,
+    isSilent: extracted.isSilent,
+    shouldLeaveActive: extracted.shouldLeaveActive,
+    ...(extracted.affect ? { affect: extracted.affect } : {}),
+    globalMemories: dedupeWithLimit(extracted.globalMemories, MAX_GLOBAL_MEMORIES),
+    bubbles,
+  }
+}
 
 /**
  * Converts text containing inline `[[face:狗头]]`, `[[face:277]]`, or accidental `[狗头]`
@@ -64,11 +433,11 @@ const EXACT_BRACKET_FACE_NAMES = new Map(
  */
 export function renderTextWithFaces(text: string, supportsFace = true): h[] {
   const elements: h[] = []
-  const regex = /\[\[\s*face\s*[:：]\s*([^\]]+?)\s*\]\]|\[([\u4e00-\u9fff]{1,4})\]/gi
-  let lastIdx = 0
+  const faceRegex = new RegExp(FACE_TAG_PATTERN_SOURCE, 'gi')
+  let lastIndex = 0
   let match: RegExpExecArray | null
 
-  while ((match = regex.exec(text)) !== null) {
+  while ((match = faceRegex.exec(text)) !== null) {
     const isExplicitTag = match[1] !== undefined
     const spec = isExplicitTag
       ? resolveEmojiSpec(match[1])
@@ -76,22 +445,82 @@ export function renderTextWithFaces(text: string, supportsFace = true): h[] {
 
     if (!spec) continue
 
-    if (match.index > lastIdx) {
-      elements.push(h.text(text.slice(lastIdx, match.index)))
+    if (match.index > lastIndex) {
+      elements.push(h.text(text.slice(lastIndex, match.index)))
     }
-    if (supportsFace) {
-      elements.push(h('face', { id: spec.id, name: spec.name }))
-    } else {
-      elements.push(h.text(spec.unicode))
-    }
-    lastIdx = match.index + match[0].length
+    elements.push(
+      supportsFace ? h('face', { id: spec.id, name: spec.name }) : h.text(spec.unicode),
+    )
+    lastIndex = match.index + match[0].length
   }
 
-  if (lastIdx < text.length) {
-    elements.push(h.text(text.slice(lastIdx)))
+  if (lastIndex < text.length) {
+    elements.push(h.text(text.slice(lastIndex)))
   }
 
-  return elements.length > 0 ? elements : text ? [h.text(text)] : []
+  return elements
+}
+
+function appendMentionWithSpacing(elements: h[], mentionElement: h, nextChar?: string): void {
+  elements.push(mentionElement)
+  // Insert a natural space after an @-mention when immediately followed by non-whitespace text.
+  if (nextChar && !WHITESPACE_CHAR_REGEX.test(nextChar)) {
+    elements.push(h.text(' '))
+  }
+}
+
+/**
+ * Renders a reply bubble containing optional quote-reply, inline `[[at:target]]` mentions,
+ * and inline `[[face:...]]` / `[狗头]` QQ faces into Satori `h[]` elements.
+ */
+export function renderBubbleElements(
+  text: string,
+  options: {
+    supportsFace?: boolean
+    quoteMessageId?: string
+    resolveAtTarget?: (query: string) => ResolvedAtTarget | undefined
+  } = {},
+): h[] {
+  const supportsFace = options.supportsFace ?? true
+  const elements: h[] = []
+
+  if (options.quoteMessageId) {
+    elements.push(h.quote(options.quoteMessageId))
+  }
+
+  const atRegex = new RegExp(AT_TAG_PATTERN_SOURCE, 'gi')
+  let lastIndex = 0
+  let match: RegExpExecArray | null
+
+  while ((match = atRegex.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      elements.push(...renderTextWithFaces(text.slice(lastIndex, match.index), supportsFace))
+    }
+
+    const rawTarget = match[1].trim().replace(LEADING_AT_REGEX, '')
+    const nextChar = text[match.index + match[0].length]
+    const resolved = options.resolveAtTarget?.(rawTarget)
+
+    if (resolved) {
+      const mentionElement = h.at(
+        resolved.userId,
+        resolved.name ? { name: resolved.name } : undefined,
+      )
+      appendMentionWithSpacing(elements, mentionElement, nextChar)
+    } else if (NUMERIC_USER_ID_REGEX.test(rawTarget)) {
+      appendMentionWithSpacing(elements, h.at(rawTarget), nextChar)
+    } else if (rawTarget) {
+      elements.push(h.text(`@${rawTarget}`))
+    }
+
+    lastIndex = match.index + match[0].length
+  }
+
+  if (lastIndex < text.length) {
+    elements.push(...renderTextWithFaces(text.slice(lastIndex), supportsFace))
+  }
+
+  return elements
 }
 
 /**
@@ -149,25 +578,23 @@ export async function executeBotPoke(params: {
   const internal = internalOf(params.bot, 'luckylillia')
   if (!internal) return false
 
+  const isGroupPoke = !params.isDirect && Boolean(params.guildId)
   try {
-    if (!params.isDirect && params.guildId) {
-      if (internal.groupPoke) {
-        await internal.groupPoke({ group_id: params.guildId, user_id: params.userId })
-        return true
-      }
-      if (internal.sendPoke) {
-        await internal.sendPoke({ group_id: params.guildId, user_id: params.userId })
-        return true
-      }
-    } else {
-      if (internal.friendPoke) {
-        await internal.friendPoke({ user_id: params.userId })
-        return true
-      }
-      if (internal.sendPoke) {
-        await internal.sendPoke({ user_id: params.userId })
-        return true
-      }
+    if (isGroupPoke && internal.groupPoke) {
+      await internal.groupPoke({ group_id: params.guildId!, user_id: params.userId })
+      return true
+    }
+    if (!isGroupPoke && internal.friendPoke) {
+      await internal.friendPoke({ user_id: params.userId })
+      return true
+    }
+    if (internal.sendPoke) {
+      await internal.sendPoke(
+        isGroupPoke
+          ? { group_id: params.guildId!, user_id: params.userId }
+          : { user_id: params.userId },
+      )
+      return true
     }
   } catch {
     return false

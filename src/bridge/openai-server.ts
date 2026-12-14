@@ -1,7 +1,17 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { formatChatMessagesForAgy, type AgyChatMessage } from '../agy/message-format.js'
 import type { AgyExecutor } from '../agy/types.js'
-import { formatChatMessagesForAgy } from '../prompt/assembler.js'
 
+const MAX_BODY_BYTES = 4 * 1024 * 1024
+const MS_PER_SECOND = 1000
+const DEFAULT_PROVIDER_OWNER = 'antigravity-cli'
+const DEFAULT_MODEL_ID = 'agy-default'
+const BEARER_PREFIX_PATTERN = /^Bearer\s+/i
+
+export const DEFAULT_BRIDGE_HOST = '127.0.0.1'
+export const DEFAULT_BRIDGE_PORT = 18790
+
+/** Configuration options for `OpenAIBridgeServer`. */
 export interface OpenAIBridgeConfig {
   host: string
   port: number
@@ -11,13 +21,21 @@ export interface OpenAIBridgeConfig {
   transformPrompt?: (prompt: string, messages: Array<{ role: string; content: unknown }>) => string
 }
 
-function readNodeBody(req: IncomingMessage, maxBytes = 4 * 1024 * 1024): Promise<string> {
+function jsonOpenAiError(message: string, type: string, status: number): Response {
+  return Response.json({ error: { message, type } }, { status })
+}
+
+function formatSseChunk(payload: unknown): string {
+  return `data: ${JSON.stringify(payload)}\n\n`
+}
+
+function readNodeBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
-    let total = 0
+    let totalBytes = 0
     req.on('data', (chunk: Buffer) => {
-      total += chunk.length
-      if (total > maxBytes) {
+      totalBytes += chunk.length
+      if (totalBytes > maxBytes) {
         req.destroy()
         reject(new Error('Request body too large'))
         return
@@ -44,24 +62,23 @@ export class OpenAIBridgeServer {
     private config: OpenAIBridgeConfig,
   ) {}
 
-  updateConfig(next: Partial<OpenAIBridgeConfig>) {
+  /** Updates runtime bridge configuration (API key, default model, prompt decorator). */
+  updateConfig(next: Partial<OpenAIBridgeConfig>): void {
     this.config = { ...this.config, ...next }
   }
 
-  get port(): number | undefined {
-    return this.boundPort
-  }
-
+  /** Base URL (`http://<host>:<port>/v1`) once the HTTP listener is bound. */
   get baseUrl(): string | undefined {
-    if (!this.boundPort) return undefined
+    if (this.boundPort === undefined) return undefined
     return `http://${this.config.host}:${this.boundPort}/v1`
   }
 
+  /** Starts the local Node HTTP listener and resolves with its bound address details. */
   async start(): Promise<{ host: string; port: number; baseUrl: string }> {
-    if (this.server) {
+    if (this.server && this.boundPort !== undefined) {
       return {
         host: this.config.host,
-        port: this.boundPort ?? this.config.port,
+        port: this.boundPort,
         baseUrl: this.baseUrl!,
       }
     }
@@ -91,8 +108,8 @@ export class OpenAIBridgeServer {
       })
     })
 
-    const addr = server.address()
-    this.boundPort = typeof addr === 'object' && addr ? addr.port : this.config.port
+    const address = server.address()
+    this.boundPort = typeof address === 'object' && address ? address.port : this.config.port
     this.server = server
 
     return {
@@ -102,6 +119,7 @@ export class OpenAIBridgeServer {
     }
   }
 
+  /** Gracefully closes the HTTP listener if currently running. */
   async stop(): Promise<void> {
     const server = this.server
     if (!server) return
@@ -113,8 +131,8 @@ export class OpenAIBridgeServer {
   private checkAuth(headers: Headers): boolean {
     const expected = this.config.apiKey?.trim()
     if (!expected) return true
-    const auth = headers.get('authorization') ?? ''
-    const token = auth.replace(/^Bearer\s+/i, '').trim()
+    const authHeader = headers.get('authorization') ?? ''
+    const token = authHeader.replace(BEARER_PREFIX_PATTERN, '').trim()
     return token === expected
   }
 
@@ -131,179 +149,192 @@ export class OpenAIBridgeServer {
     }
 
     if (!this.checkAuth(request.headers)) {
-      return Response.json(
-        { error: { message: 'Invalid API key', type: 'authentication_error' } },
-        { status: 401 },
-      )
+      return jsonOpenAiError('Invalid API key', 'authentication_error', 401)
     }
 
     if ((path === '/v1/models' || path === '/models') && request.method === 'GET') {
-      try {
-        const models = await this.driver.listModels({ forceRefresh: false })
-        return Response.json({
-          object: 'list',
-          data: models.map((m) => ({
-            id: m.id,
-            object: 'model',
-            created: Math.floor(Date.now() / 1000),
-            owned_by: 'antigravity-cli',
-            display_name: m.label,
-          })),
-        })
-      } catch (error) {
-        return Response.json(
-          {
-            error: {
-              message: error instanceof Error ? error.message : String(error),
-              type: 'upstream_error',
-            },
-          },
-          { status: 502 },
-        )
-      }
+      return this.handleModelsRequest()
     }
 
     if (
       (path === '/v1/chat/completions' || path === '/chat/completions') &&
       request.method === 'POST'
     ) {
-      let body: Record<string, unknown>
-      try {
-        body = (await request.json()) as Record<string, unknown>
-      } catch {
-        return Response.json(
-          { error: { message: 'Invalid JSON request body', type: 'invalid_request_error' } },
-          { status: 400 },
-        )
-      }
-
-      const rawMessages = Array.isArray(body.messages) ? body.messages : []
-      if (rawMessages.length === 0) {
-        return Response.json(
-          { error: { message: '`messages` array is required', type: 'invalid_request_error' } },
-          { status: 400 },
-        )
-      }
-
-      const model =
-        typeof body.model === 'string' && body.model.trim()
-          ? body.model.trim()
-          : this.config.defaultModel || undefined
-      const stream = Boolean(body.stream)
-
-      let prompt = formatChatMessagesForAgy(rawMessages as any)
-      if (this.config.transformPrompt) {
-        prompt = this.config.transformPrompt(prompt, rawMessages as any)
-      }
-
-      const completionId = `chatcmpl-agy-${Date.now()}`
-      const created = Math.floor(Date.now() / 1000)
-
-      if (stream) {
-        const encoder = new TextEncoder()
-        const driver = this.driver
-        const signal = request.signal
-        const readable = new ReadableStream<Uint8Array>({
-          async start(controller) {
-            try {
-              for await (const piece of driver.stream({ prompt, model, signal })) {
-                const chunk = {
-                  id: completionId,
-                  object: 'chat.completion.chunk',
-                  created,
-                  model: model ?? 'agy-default',
-                  choices: [{ index: 0, delta: { content: piece }, finish_reason: null }],
-                }
-                controller.enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`))
-              }
-              const finalChunk = {
-                id: completionId,
-                object: 'chat.completion.chunk',
-                created,
-                model: model ?? 'agy-default',
-                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
-              }
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(finalChunk)}\n\n`))
-              controller.enqueue(encoder.encode('data: [DONE]\n\n'))
-              controller.close()
-            } catch (error) {
-              const errPayload = {
-                error: {
-                  message: error instanceof Error ? error.message : String(error),
-                  type: 'server_error',
-                },
-              }
-              controller.enqueue(encoder.encode(`data: ${JSON.stringify(errPayload)}\n\n`))
-              controller.close()
-            }
-          },
-        })
-
-        return new Response(readable, {
-          status: 200,
-          headers: {
-            'content-type': 'text/event-stream; charset=utf-8',
-            'cache-control': 'no-cache, no-transform',
-          },
-        })
-      }
-
-      try {
-        const result = await this.driver.run({ prompt, model, signal: request.signal })
-        return Response.json({
-          id: completionId,
-          object: 'chat.completion',
-          created,
-          model: result.model,
-          choices: [
-            {
-              index: 0,
-              message: {
-                role: 'assistant',
-                content: result.text,
-                ...(result.reasoning ? { reasoning_content: result.reasoning } : {}),
-              },
-              finish_reason: 'stop',
-            },
-          ],
-          usage: result.usage
-            ? {
-                prompt_tokens: result.usage.input,
-                completion_tokens: result.usage.output,
-                total_tokens: result.usage.total ?? result.usage.input + result.usage.output,
-              }
-            : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-        })
-      } catch (error) {
-        return Response.json(
-          {
-            error: {
-              message: error instanceof Error ? error.message : String(error),
-              type: 'upstream_error',
-            },
-          },
-          { status: 502 },
-        )
-      }
+      return this.handleChatCompletions(request)
     }
 
-    return Response.json(
-      { error: { message: `Not found: ${path}`, type: 'not_found_error' } },
-      { status: 404 },
-    )
+    return jsonOpenAiError(`Not found: ${path}`, 'not_found_error', 404)
   }
 
-  private async handleNodeRequest(req: IncomingMessage, res: ServerResponse) {
-    const controller = new AbortController()
-    req.once('close', () => controller.abort())
+  private async handleModelsRequest(): Promise<Response> {
+    try {
+      const models = await this.driver.listModels({ forceRefresh: false })
+      const created = Math.floor(Date.now() / MS_PER_SECOND)
+      return Response.json({
+        object: 'list',
+        data: models.map((modelInfo) => ({
+          id: modelInfo.id,
+          object: 'model',
+          created,
+          owned_by: DEFAULT_PROVIDER_OWNER,
+          display_name: modelInfo.label,
+        })),
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return jsonOpenAiError(message, 'upstream_error', 502)
+    }
+  }
 
-    const url = `http://${req.headers.host ?? `${this.config.host}:${this.boundPort ?? this.config.port}`}${req.url ?? '/'}`
+  private async handleChatCompletions(request: Request): Promise<Response> {
+    let body: Record<string, unknown>
+    try {
+      body = (await request.json()) as Record<string, unknown>
+    } catch {
+      return jsonOpenAiError('Invalid JSON request body', 'invalid_request_error', 400)
+    }
+
+    const rawMessages = Array.isArray(body.messages) ? body.messages : []
+    if (rawMessages.length === 0) {
+      return jsonOpenAiError('`messages` array is required', 'invalid_request_error', 400)
+    }
+
+    const model =
+      typeof body.model === 'string' && body.model.trim()
+        ? body.model.trim()
+        : this.config.defaultModel || undefined
+    const isStreaming = Boolean(body.stream)
+
+    let prompt = formatChatMessagesForAgy(rawMessages as AgyChatMessage[])
+    if (this.config.transformPrompt) {
+      prompt = this.config.transformPrompt(
+        prompt,
+        rawMessages as Array<{ role: string; content: unknown }>,
+      )
+    }
+
+    const completionId = `chatcmpl-agy-${Date.now()}`
+    const created = Math.floor(Date.now() / MS_PER_SECOND)
+
+    if (isStreaming) {
+      return this.createSseChatResponse({
+        prompt,
+        model,
+        signal: request.signal,
+        completionId,
+        created,
+      })
+    }
+
+    try {
+      const result = await this.driver.run({ prompt, model, signal: request.signal })
+      return Response.json({
+        id: completionId,
+        object: 'chat.completion',
+        created,
+        model: result.model,
+        choices: [
+          {
+            index: 0,
+            message: {
+              role: 'assistant',
+              content: result.text,
+              ...(result.reasoning ? { reasoning_content: result.reasoning } : {}),
+            },
+            finish_reason: 'stop',
+          },
+        ],
+        usage: result.usage
+          ? {
+              prompt_tokens: result.usage.input,
+              completion_tokens: result.usage.output,
+              total_tokens: result.usage.total ?? result.usage.input + result.usage.output,
+            }
+          : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return jsonOpenAiError(message, 'upstream_error', 502)
+    }
+  }
+
+  private createSseChatResponse(params: {
+    prompt: string
+    model?: string
+    signal: AbortSignal
+    completionId: string
+    created: number
+  }): Response {
+    const encoder = new TextEncoder()
+    const driver = this.driver
+    const resolvedModel = params.model ?? DEFAULT_MODEL_ID
+
+    const readable = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        try {
+          for await (const piece of driver.stream({
+            prompt: params.prompt,
+            model: params.model,
+            signal: params.signal,
+          })) {
+            const chunk = {
+              id: params.completionId,
+              object: 'chat.completion.chunk',
+              created: params.created,
+              model: resolvedModel,
+              choices: [{ index: 0, delta: { content: piece }, finish_reason: null }],
+            }
+            controller.enqueue(encoder.encode(formatSseChunk(chunk)))
+          }
+
+          const finalChunk = {
+            id: params.completionId,
+            object: 'chat.completion.chunk',
+            created: params.created,
+            model: resolvedModel,
+            choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          }
+          controller.enqueue(encoder.encode(formatSseChunk(finalChunk)))
+          controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+          controller.close()
+        } catch (error) {
+          const errorPayload = {
+            error: {
+              message: error instanceof Error ? error.message : String(error),
+              type: 'server_error',
+            },
+          }
+          controller.enqueue(encoder.encode(formatSseChunk(errorPayload)))
+          controller.close()
+        }
+      },
+    })
+
+    return new Response(readable, {
+      status: 200,
+      headers: {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache, no-transform',
+      },
+    })
+  }
+
+  private async handleNodeRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const controller = new AbortController()
+    // On Node >= 16, `req` emits 'close' as soon as the request body finishes reading;
+    // listen on `res` and check `res.writableEnded` to detect true client disconnects.
+    res.once('close', () => {
+      if (!res.writableEnded) controller.abort()
+    })
+
+    const hostHeader = req.headers.host ?? `${this.config.host}:${this.boundPort ?? this.config.port}`
+    const url = `http://${hostHeader}${req.url ?? '/'}`
     const headers = new Headers()
-    for (const [key, value] of Object.entries(req.headers)) {
-      if (Array.isArray(value)) {
-        for (const v of value) headers.append(key, v)
-      } else if (value !== undefined) {
-        headers.set(key, value)
+    for (const [key, headerVal] of Object.entries(req.headers)) {
+      if (Array.isArray(headerVal)) {
+        for (const entry of headerVal) headers.append(key, entry)
+      } else if (headerVal !== undefined) {
+        headers.set(key, headerVal)
       }
     }
 

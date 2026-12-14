@@ -5,34 +5,47 @@
 - **原生 `agy-cli` 服务源 (`ctx.ai`)**：基于 `@luckylillia/plugin-sdk`（Cordis 架构）直接实现 `ai` 服务，兼容 `@luckylillia/plugin-aiprovider` 的 `ctx.ai` 接口（`list / get / chat / stream / request`）与 WebUI `.role('ai-model')` 下拉模型选择，并支持原生多模态（图片/表情包/音视频）与原生联网搜索（`search_web`），同时可选开启本地 OpenAI 兼容 HTTP 桥接。
 - **可视化 LuckyGemini WebUI 工作台 (`webui/index.js`)**：提供独立侧边栏工作台、仪表盘状态卡片与分标签配置弹窗，支持一键测活、一键拉取 `agy models`、快捷能力开关、SillyTavern 角色卡/世界书拖拽导入、世界书实时触发模拟器、群聊动态记忆与群友档案可视化管理，以及表情包库在线预览/上传/打标。
 - **富媒体与拟人互动能力**：支持自动递归展开并读取合并转发聊天记录（含转发内附图与表情包）、接收理解群友图片与表情包、对戳一戳（含反戳）与贴表情做出自然反馈，以及让模型在合适时机主动使用表情包回复、行内 QQ 表情或给消息贴表情。
+- **拟真双态水群引擎（潜水 / 活跃）与动态心情/兴趣系统**：模拟人类真实水群节奏——潜水时按固定周期结合一日作息曲线、星期倍率、无聊倍率与心境倍率概率触发近期短上下文窥屏扫描，自主决定沉默、加入闲聊或暖冷群；发言或被 `@`/引用后进入活跃状态，全量上下文扫描并完全解禁自主选话题、选对象、`[[at:...]]`、`[[reply:m编号]]`、多气泡 `[[next]]`、贴表情、戳一戳、发表情包与自主 `[[leave]]` 退回潜水；同时维护单群与全局**心情值与发言兴趣值**，根据群聊历史氛围、互动反馈与聊天之外的**定时记忆回顾**动态演变，持续调节发言频率与语气风格。
 - **可热配置模型人设与语言风格**：支持 WebUI 表单、JSON 预设文件（兼容 SillyTavern Character Card V2）、按群聊独立覆写、少样本对话示例、去 AI 腔规则、宏展开（`{{char}}` / `{{user}}` / `{{group}}` / `{{time}}`）以及自然多气泡分条发送。
 - **类 SillyTavern 世界知识（World Info / Lorebook）挂载**：兼容 SillyTavern V2/V3 导出 JSON，支持常驻词条、主/次关键词与 `AND_ANY / AND_ALL / NOT_ANY / NOT_ALL` 选择性逻辑、`/regex/i` 正则、递归扫描、Sticky 持续、Cooldown 冷却、Delay 延迟、互斥组（Inclusion Groups）、插入位置（`before_char` / `after_char` / `before_an` / `after_an` / `at_depth`）及 Token 预算裁剪。
-- **拟真动态遗忘的群聊记忆系统**：无需原生编译依赖，结合艾宾浩斯遗忘曲线、情绪显著性（情感强度/效价调制）、间隔重复强化（Spacing Effect）、记忆清晰度渐变（`vivid` 清晰 → `hazy` 模糊印象 → `dormant` 沉睡线索唤醒 → `forgotten` 自然遗忘归档）、冲突覆盖（Superseding）、联想扩散激活与群友印象档案。
+- **拟真动态遗忘记忆系统（全局工作区 + 严格隔离群工作区）**：不同群的记忆与群友档案按群工作区完全隔离、互不串行；仅当 AI 主动认定某条记忆跨群非常必要（提炼标记 `promoteToGlobal` 或对话标签 `[[remember_global:...]]`），或某条记忆/群友印象经过长期反复回忆与高情绪强度沉淀达到严格门槛时，才自动上升至全局记忆工作区（`memory/global.json`）。
+- **全局与分群工作区配置继承**：所有 AI 活跃度（潜水周期、基础窥屏概率、作息曲线、无聊倍率、冷群暖场/活跃超时、消息防抖）、动态心境与兴趣、人设/风格与互动开关均支持在继承全局配置的基础上按群单独覆写并持久化（支持 WebUI、`config.workspaces.groups` 与 `/lg ws` 指令）。
 
 ---
 
 ## 前置要求
 
 1. 已安装并完成一次交互式登录认证的原生 **`agy-cli`**（在终端执行 `agy` 完成认证，执行 `agy models` 可列出可用模型）。
-2. Node.js >= 20 与 LuckyLilliaBot 运行环境。
+2. Node.js >= 22.15.0 与 LuckyLilliaBot (LLBot 9.x) 运行环境。
 
 ---
 
-## 构建与安装到 LuckyLilliaBot
+## 构建与安装到 LuckyLilliaBot（统一安装方式）
+
+本插件遵循统一的 LuckyLilliaBot 插件安装规范，支持以下两种等价方式：
+
+### 方式一：一键本地部署（开发调试推荐）
 
 ```bash
 npm install
-npm run build
 npm test
+npm run deploy:local
 ```
 
-将本仓库构建后的目录（包含 `package.json`、`lib/` 与 `webui/`）放入 LuckyLilliaBot 的插件目录：
+- 脚本会自动构建并将 `package.json` 中 `files` 声明的运行产物部署到标准路径 `<LuckyLilliaBot>/data/plugins/luckylillia-plugin-lucky-gemini/`。
+- 可通过参数 `--llbot <LLBot根目录>` 或环境变量 `LLBOT_ROOT` 指定自定义 LLBot 路径（默认 `D:\LuckyLillia\bin\llbot`）。
+- 若位于多插件工作区根目录（`d:\llbot-plugin`），也可直接运行 `npm run deploy -- LuckyGemini` 或 `npm run deploy`。
+- 随后在 LuckyLilliaBot WebUI -> **插件** -> 扫描本地插件，信任并启用 **LuckyGemini** 即可。
 
-```text
-<LuckyLilliaBot>/data/plugins/LuckyGemini/
+### 方式二：打包标准 `.tgz` 后通过 WebUI「本地安装」（分发安装推荐）
+
+```bash
+npm install
+npm run pack:plugin
 ```
 
-然后在 LuckyLilliaBot WebUI 的插件页面启用 **LuckyGemini** 即可。
+- 将自动构建并在 `dist/`（工作区根目录 `npm run pack -- LuckyGemini` 则输出到 `dist-packages/`）生成经校验的标准 `luckylillia-plugin-lucky-gemini-<version>.tgz`。
+- 在 LuckyLilliaBot WebUI -> **插件** -> **本地安装** 中上传该 `.tgz` 即可自动校验、安装并重载。
 
 > **两种接入方式自由选择：**
 > 1. **直接作为原生 `ctx.ai` 服务源（推荐）**：LuckyGemini 声明 `llbot.service.implements: ["ai"]`，可直接替代 `@luckylillia/plugin-aiprovider`，让所有依赖 `inject: ['ai']` 的 LLBot 插件直接调用原生 `agy-cli`。
@@ -75,9 +88,15 @@ src/
 │   └── types.ts
 ├── prompt/
 │   └── assembler.ts         # 类 SillyTavern 分层提示词装配器
+├── workspace/
+│   └── config.ts            # 全局 + 群工作区配置继承与持久化覆写管理
 ├── bot/
-│   ├── chat-handler.ts      # Satori 群聊/私聊观察器、触发判定与多气泡回复发送
-│   └── commands.ts          # /lg 管理指令集
+│   ├── presence.ts          # 拟真水群双态状态机（潜水/活跃）与作息/星期/无聊概率模型
+│   ├── affect.ts            # 单群与全局心情/兴趣状态机、群氛围感知、自然平复与离线记忆回顾
+│   ├── actions.ts           # 自主互动/心境反馈标签解析与多气泡/引用/@/QQ表情渲染器
+│   ├── chat-handler.ts      # Satori 群聊/私聊观察器、潜水短扫、活跃全量扫描与回复执行
+│   ├── events.ts            # 戳一戳与贴表情事件联动处理
+│   └── commands.ts          # /lg 管理指令集（含 /lg mode 水群状态查看与切换）
 └── bridge/
     ├── openai-server.ts     # 本地 OpenAI 兼容 HTTP/SSE 服务
     └── cli.ts               # 独立桥接命令行入口
@@ -107,12 +126,15 @@ $$R(t) = \exp\left(-\frac{\Delta t \cdot \text{rate}}{S}\right)$$
 | 指令 | 说明 |
 | --- | --- |
 | `lg help` | 查看指令帮助 |
-| `lg status` | 查看 `agy-cli` 状态、当前人设、语言风格、已挂载世界书与记忆统计 |
+| `lg status` | 查看 `agy-cli` 状态、当前群工作区覆写、水群状态/窥屏概率、人设、世界书与本群/全局记忆统计 |
+| `lg ws [status\|list\|set <项> <值>\|unset <项>\|reset]` | 查看或单独覆写当前群的 AI 活跃度/心境/互动配置（未覆写项自动继承全局） |
+| `lg mode [status\|active\|lurk\|scan]` | 查看当前群潜水/活跃状态与概率拆解、手动切活跃/潜水，或立即触发一次窥屏扫描 |
+| `lg mood [status\|reflect\|set [global] <心情> <兴趣>\|reset]` | 查看当前群与全局心情/兴趣与近期回忆感想、手动触发离线记忆回顾或调节心境数值 |
 | `lg models` | 实时运行 `agy models` 获取可用模型列表 |
 | `lg persona [预设名\|描述\|reset]` | 查看、切换或临时修改当前群人设 |
 | `lg style [风格名\|语气\|reset]` | 切换当前群语言风格（内置 `casual`/`witty`/`gentle`/`scholarly`/`nyan`） |
 | `lg lore <list\|reload\|mount\|unmount\|test>` | 查看、热重载、按群挂载/卸载或测试 SillyTavern 世界书触发 |
-| `lg memory <stats\|list\|search\|remember\|pin\|forget\|consolidate\|sweep\|profile>` | 查看统计、搜索、手动记录/固定/遗忘、立即提炼、执行遗忘维护或查看群友印象档案 |
+| `lg memory <stats\|list\|search\|remember\|pin\|forget\|promote\|global\|consolidate\|sweep\|profile>` | 查看本群与全局记忆统计、搜索、手动记录/固定/遗忘、手动升至全局、管理全局工作区或提炼记忆 |
 | `lg reset` | 清空当前群短期工作记忆缓冲（保留长期记忆与群友档案） |
 
 ---

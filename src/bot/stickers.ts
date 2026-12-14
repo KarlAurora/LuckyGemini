@@ -1,7 +1,31 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { sniffMimeAndExt } from '../media/staging.js'
+import { mergeUniqueStrings, normalizeStringList } from '../utils/collections.js'
+import { atomicWriteFile } from '../utils/fs.js'
+
+const STICKERS_SUBDIR = 'stickers'
+const STICKER_INDEX_FILENAME = 'index.json'
+const STICKER_ID_PREFIX = 'stk_'
+const STICKER_ID_RANDOM_CHARS = 8
+const MAX_STICKER_TAGS = 12
+const MAX_STICKER_NAME_CHARS = 40
+const MAX_STICKER_EMOTION_CHARS = 20
+const MAX_STICKER_DESCRIPTION_CHARS = 120
+const DEFAULT_MAX_COLLECTED_STICKERS = 80
+const DEFAULT_CATALOG_MAX_ITEMS = 24
+const DEFAULT_STICKER_EMOTION = '通用'
+
+const STICKER_MATCH_WEIGHTS = {
+  exactName: 10,
+  partialName: 6,
+  exactEmotion: 8,
+  partialEmotion: 4,
+  exactTag: 9,
+  partialTag: 5,
+  descriptionMatch: 3,
+} as const
 
 export interface StickerEntry {
   id: string
@@ -22,7 +46,47 @@ interface StickerIndexFile {
   stickers: StickerEntry[]
 }
 
-let tmpSeq = 0
+function normalizeStickerTags(tags: unknown): string[] {
+  return normalizeStringList(tags, MAX_STICKER_TAGS)
+}
+
+function scoreStickerMatch(sticker: StickerEntry, normalizedQuery: string): number {
+  let score = 0
+
+  const normalizedName = sticker.name.toLowerCase()
+  if (normalizedName.length > 0) {
+    if (normalizedName === normalizedQuery) {
+      score += STICKER_MATCH_WEIGHTS.exactName
+    } else if (normalizedName.includes(normalizedQuery) || normalizedQuery.includes(normalizedName)) {
+      score += STICKER_MATCH_WEIGHTS.partialName
+    }
+  }
+
+  const normalizedEmotion = sticker.emotion.toLowerCase()
+  if (normalizedEmotion.length > 0) {
+    if (normalizedEmotion === normalizedQuery) {
+      score += STICKER_MATCH_WEIGHTS.exactEmotion
+    } else if (normalizedEmotion.includes(normalizedQuery)) {
+      score += STICKER_MATCH_WEIGHTS.partialEmotion
+    }
+  }
+
+  for (const tag of sticker.tags) {
+    const normalizedTag = tag.toLowerCase()
+    if (!normalizedTag) continue
+    if (normalizedTag === normalizedQuery) {
+      score += STICKER_MATCH_WEIGHTS.exactTag
+    } else if (normalizedTag.includes(normalizedQuery) || normalizedQuery.includes(normalizedTag)) {
+      score += STICKER_MATCH_WEIGHTS.partialTag
+    }
+  }
+
+  if (sticker.description.toLowerCase().includes(normalizedQuery)) {
+    score += STICKER_MATCH_WEIGHTS.descriptionMatch
+  }
+
+  return score
+}
 
 /**
  * Persistent sticker (表情包) library stored under `<dataDir>/stickers/`.
@@ -32,15 +96,16 @@ let tmpSeq = 0
 export class StickerManager {
   private readonly dirResolver: () => Promise<string>
   private resolvedDir?: string
-  private loaded = false
+  private isLoaded = false
+  private loadPromise?: Promise<void>
   private stickers: StickerEntry[] = []
   private writeChain: Promise<void> = Promise.resolve()
 
   constructor(baseDir: string | (() => Promise<string>)) {
     this.dirResolver =
       typeof baseDir === 'function'
-        ? async () => join(await baseDir(), 'stickers')
-        : async () => join(baseDir, 'stickers')
+        ? async () => join(await baseDir(), STICKERS_SUBDIR)
+        : async () => join(baseDir, STICKERS_SUBDIR)
   }
 
   private async ensureDir(): Promise<string> {
@@ -52,18 +117,24 @@ export class StickerManager {
   }
 
   private async ensureLoaded(): Promise<void> {
-    if (this.loaded) return
-    const dir = await this.ensureDir()
-    const indexPath = join(dir, 'index.json')
-    try {
-      const raw = JSON.parse(await readFile(indexPath, 'utf8')) as StickerIndexFile
-      if (raw && Array.isArray(raw.stickers)) {
-        this.stickers = raw.stickers
-      }
-    } catch {
-      this.stickers = []
+    if (this.isLoaded) return
+    // Memoize the cold-start load promise so concurrent callers do not clobber each other.
+    if (!this.loadPromise) {
+      this.loadPromise = (async () => {
+        const dir = await this.ensureDir()
+        const indexPath = join(dir, STICKER_INDEX_FILENAME)
+        try {
+          const parsed = JSON.parse(await readFile(indexPath, 'utf8')) as StickerIndexFile
+          if (parsed && Array.isArray(parsed.stickers)) {
+            this.stickers = parsed.stickers
+          }
+        } catch {
+          this.stickers = []
+        }
+        this.isLoaded = true
+      })()
     }
-    this.loaded = true
+    await this.loadPromise
   }
 
   private async persistIndex(): Promise<void> {
@@ -71,30 +142,44 @@ export class StickerManager {
       .catch(() => {})
       .then(async () => {
         const dir = await this.ensureDir()
-        const indexPath = join(dir, 'index.json')
-        const payload = JSON.stringify({ version: 1, stickers: this.stickers } satisfies StickerIndexFile, null, 2)
-        const tmpPath = `${indexPath}.${process.pid}.${Date.now()}.${++tmpSeq}.tmp`
-        await writeFile(tmpPath, payload, 'utf8')
-        try {
-          await rename(tmpPath, indexPath)
-        } catch {
-          await writeFile(indexPath, payload, 'utf8')
-          await rm(tmpPath, { force: true }).catch(() => {})
-        }
+        const indexPath = join(dir, STICKER_INDEX_FILENAME)
+        const payload = JSON.stringify(
+          { version: 1, stickers: this.stickers } satisfies StickerIndexFile,
+          null,
+          2,
+        )
+        await atomicWriteFile(indexPath, payload)
       })
     await this.writeChain
   }
 
+  private async evictExcessCollectedStickers(dir: string, maxCollected: number): Promise<void> {
+    const collectedStickers = this.stickers.filter((sticker) => sticker.source === 'collected')
+    if (collectedStickers.length <= maxCollected) return
+
+    collectedStickers.sort(
+      (left, right) => left.usageCount - right.usageCount || left.createdAt - right.createdAt,
+    )
+    const evictedEntries = collectedStickers.slice(0, collectedStickers.length - maxCollected)
+    const evictedIds = new Set(evictedEntries.map((entry) => entry.id))
+    this.stickers = this.stickers.filter((sticker) => !evictedIds.has(sticker.id))
+
+    await Promise.all(
+      evictedEntries.map((entry) => rm(join(dir, entry.filename), { force: true }).catch(() => {})),
+    )
+  }
+
+  /**
+   * Lists all stored stickers (shallow copy).
+   */
   async list(): Promise<StickerEntry[]> {
     await this.ensureLoaded()
     return [...this.stickers]
   }
 
-  async get(id: string): Promise<StickerEntry | undefined> {
-    await this.ensureLoaded()
-    return this.stickers.find((s) => s.id === id)
-  }
-
+  /**
+   * Adds a sticker from raw bytes with SHA-256 deduplication and auto-eviction for collected stickers.
+   */
   async addFromBytes(params: {
     bytes: Uint8Array
     name?: string
@@ -107,10 +192,10 @@ export class StickerManager {
   }): Promise<{ entry: StickerEntry; deduplicated: boolean }> {
     await this.ensureLoaded()
     const sha256 = createHash('sha256').update(params.bytes).digest('hex')
-    const existing = this.stickers.find((s) => s.sha256 === sha256)
+    const existing = this.stickers.find((sticker) => sticker.sha256 === sha256)
     if (existing) {
       if (params.tags?.length) {
-        existing.tags = [...new Set([...existing.tags, ...params.tags.map((t) => t.trim()).filter(Boolean)])].slice(0, 12)
+        existing.tags = mergeUniqueStrings(existing.tags, params.tags, MAX_STICKER_TAGS)
         await this.persistIndex()
       }
       return { entry: existing, deduplicated: true }
@@ -118,20 +203,20 @@ export class StickerManager {
 
     const dir = await this.ensureDir()
     const { mime, ext } = sniffMimeAndExt(params.bytes, params.mime, params.name)
-    const id = `stk_${randomUUID().slice(0, 8)}`
+    const id = `${STICKER_ID_PREFIX}${randomUUID().slice(0, STICKER_ID_RANDOM_CHARS)}`
     const filename = `${id}${ext}`
     await writeFile(join(dir, filename), params.bytes)
 
-    const cleanTags = (params.tags ?? []).map((t) => t.trim()).filter(Boolean)
+    const cleanTags = normalizeStickerTags(params.tags)
     const entry: StickerEntry = {
       id,
       filename,
       mime,
       sha256,
-      name: (params.name?.trim() || cleanTags[0] || id).slice(0, 40),
-      tags: [...new Set(cleanTags)].slice(0, 12),
-      emotion: (params.emotion?.trim() || '通用').slice(0, 20),
-      description: (params.description?.trim() || '').slice(0, 120),
+      name: (params.name?.trim() || cleanTags[0] || id).slice(0, MAX_STICKER_NAME_CHARS),
+      tags: cleanTags,
+      emotion: (params.emotion?.trim() || DEFAULT_STICKER_EMOTION).slice(0, MAX_STICKER_EMOTION_CHARS),
+      description: (params.description?.trim() || '').slice(0, MAX_STICKER_DESCRIPTION_CHARS),
       source: params.source ?? 'manual',
       usageCount: 0,
       createdAt: Date.now(),
@@ -139,54 +224,64 @@ export class StickerManager {
 
     this.stickers.push(entry)
 
-    // Enforce max collected sticker cap (never evict manual stickers)
-    const cap = params.maxStickers ?? 80
+    // Enforce max collected sticker cap (never evict manual stickers) in a single batch + single index write.
     if (params.source === 'collected') {
-      const collected = this.stickers.filter((s) => s.source === 'collected')
-      if (collected.length > cap) {
-        collected.sort((a, b) => a.usageCount - b.usageCount || a.createdAt - b.createdAt)
-        const toDrop = collected.slice(0, collected.length - cap)
-        for (const old of toDrop) {
-          await this.remove(old.id)
-        }
-      }
+      await this.evictExcessCollectedStickers(dir, params.maxStickers ?? DEFAULT_MAX_COLLECTED_STICKERS)
     }
 
     await this.persistIndex()
     return { entry, deduplicated: false }
   }
 
+  /**
+   * Updates mutable metadata fields (`name`, `tags`, `emotion`, `description`) of an existing sticker.
+   */
   async updateMetadata(
     id: string,
     patch: Partial<Pick<StickerEntry, 'name' | 'tags' | 'emotion' | 'description'>>,
   ): Promise<StickerEntry | undefined> {
     await this.ensureLoaded()
-    const entry = this.stickers.find((s) => s.id === id)
+    const entry = this.stickers.find((sticker) => sticker.id === id)
     if (!entry) return undefined
-    if (typeof patch.name === 'string' && patch.name.trim()) entry.name = patch.name.trim().slice(0, 40)
-    if (Array.isArray(patch.tags)) {
-      entry.tags = [...new Set(patch.tags.map((t) => String(t).trim()).filter(Boolean))].slice(0, 12)
+
+    if (typeof patch.name === 'string' && patch.name.trim()) {
+      entry.name = patch.name.trim().slice(0, MAX_STICKER_NAME_CHARS)
     }
-    if (typeof patch.emotion === 'string') entry.emotion = patch.emotion.trim().slice(0, 20) || '通用'
-    if (typeof patch.description === 'string') entry.description = patch.description.trim().slice(0, 120)
+    if (Array.isArray(patch.tags)) {
+      entry.tags = normalizeStickerTags(patch.tags)
+    }
+    if (typeof patch.emotion === 'string') {
+      entry.emotion = patch.emotion.trim().slice(0, MAX_STICKER_EMOTION_CHARS) || DEFAULT_STICKER_EMOTION
+    }
+    if (typeof patch.description === 'string') {
+      entry.description = patch.description.trim().slice(0, MAX_STICKER_DESCRIPTION_CHARS)
+    }
     await this.persistIndex()
     return entry
   }
 
+  /**
+   * Deletes a sticker by ID from both the index and disk.
+   */
   async remove(id: string): Promise<boolean> {
     await this.ensureLoaded()
-    const idx = this.stickers.findIndex((s) => s.id === id)
-    if (idx < 0) return false
-    const [removed] = this.stickers.splice(idx, 1)
+    const stickerIndex = this.stickers.findIndex((sticker) => sticker.id === id)
+    if (stickerIndex < 0) return false
+    const [removed] = this.stickers.splice(stickerIndex, 1)
     const dir = await this.ensureDir()
     await rm(join(dir, removed.filename), { force: true }).catch(() => {})
     await this.persistIndex()
     return true
   }
 
-  async readStickerFile(id: string): Promise<{ bytes: Buffer; mime: string; entry: StickerEntry } | undefined> {
+  /**
+   * Reads the raw bytes and metadata of a stored sticker file.
+   */
+  async readStickerFile(
+    id: string,
+  ): Promise<{ bytes: Buffer; mime: string; entry: StickerEntry } | undefined> {
     await this.ensureLoaded()
-    const entry = this.stickers.find((s) => s.id === id)
+    const entry = this.stickers.find((sticker) => sticker.id === id)
     if (!entry) return undefined
     const dir = await this.ensureDir()
     try {
@@ -197,6 +292,9 @@ export class StickerManager {
     }
   }
 
+  /**
+   * Reads a stored sticker and encodes it as a `data:<mime>;base64,...` URI.
+   */
   async readStickerDataUrl(id: string): Promise<string | undefined> {
     const file = await this.readStickerFile(id)
     if (!file) return undefined
@@ -209,52 +307,52 @@ export class StickerManager {
   async findBestMatch(query: string): Promise<StickerEntry | undefined> {
     await this.ensureLoaded()
     if (this.stickers.length === 0) return undefined
-    const q = query.trim().toLowerCase()
-    if (!q) return undefined
+    const normalizedQuery = query.trim().toLowerCase()
+    if (!normalizedQuery) return undefined
 
-    const exactId = this.stickers.find((s) => s.id.toLowerCase() === q)
-    if (exactId) return exactId
+    const exactIdMatch = this.stickers.find((sticker) => sticker.id.toLowerCase() === normalizedQuery)
+    if (exactIdMatch) return exactIdMatch
 
-    let best: StickerEntry | undefined
+    let bestMatch: StickerEntry | undefined
     let bestScore = 0
-    for (const s of this.stickers) {
-      let score = 0
-      if (s.name.toLowerCase() === q) score += 10
-      else if (s.name.toLowerCase().includes(q) || q.includes(s.name.toLowerCase())) score += 6
-      if (s.emotion.toLowerCase() === q) score += 8
-      else if (s.emotion.toLowerCase().includes(q)) score += 4
-      for (const tag of s.tags) {
-        const tl = tag.toLowerCase()
-        if (tl === q) score += 9
-        else if (tl.includes(q) || q.includes(tl)) score += 5
-      }
-      if (s.description.toLowerCase().includes(q)) score += 3
+    for (const sticker of this.stickers) {
+      const score = scoreStickerMatch(sticker, normalizedQuery)
       if (score > bestScore) {
         bestScore = score
-        best = s
+        bestMatch = sticker
       }
     }
-    return bestScore > 0 ? best : undefined
+    return bestScore > 0 ? bestMatch : undefined
   }
 
+  /**
+   * Increments usage count for a sticker and persists the updated index.
+   */
   async recordUsage(id: string): Promise<void> {
     await this.ensureLoaded()
-    const entry = this.stickers.find((s) => s.id === id)
+    const entry = this.stickers.find((sticker) => sticker.id === id)
     if (!entry) return
     entry.usageCount++
     await this.persistIndex()
   }
 
-  async buildCatalogPrompt(maxItems = 24): Promise<string> {
+  /**
+   * Formats a prioritized sticker catalog prompt section (manual stickers first, then by usage count).
+   */
+  async buildCatalogPrompt(maxItems = DEFAULT_CATALOG_MAX_ITEMS): Promise<string> {
     await this.ensureLoaded()
     if (this.stickers.length === 0) return ''
     const sorted = [...this.stickers]
-      .sort((a, b) => (a.source === 'manual' ? -1 : 1) - (b.source === 'manual' ? -1 : 1) || b.usageCount - a.usageCount)
+      .sort(
+        (left, right) =>
+          (left.source === 'manual' ? -1 : 1) - (right.source === 'manual' ? -1 : 1) ||
+          right.usageCount - left.usageCount,
+      )
       .slice(0, maxItems)
-    const lines = sorted.map((s) => {
-      const tags = s.tags.length > 0 ? s.tags.join('/') : s.name
-      const desc = s.description ? ` - ${s.description}` : ''
-      return `- \`${s.id}\` [${s.emotion}] ${s.name}（标签：${tags}）${desc}`
+    const lines = sorted.map((sticker) => {
+      const tagsLabel = sticker.tags.length > 0 ? sticker.tags.join('/') : sticker.name
+      const descriptionSuffix = sticker.description ? ` - ${sticker.description}` : ''
+      return `- \`${sticker.id}\` [${sticker.emotion}] ${sticker.name}（标签：${tagsLabel}）${descriptionSuffix}`
     })
     return lines.join('\n')
   }

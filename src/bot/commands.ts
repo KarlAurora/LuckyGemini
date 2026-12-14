@@ -2,18 +2,55 @@ import type { Context, Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
+import type { MemoryClarity, MemoryNode } from '../memory/types.js'
 import { BUILTIN_PERSONA_PRESETS, BUILTIN_STYLE_PRESETS } from '../persona/presets.js'
 import type { AgyAiProviderService } from '../provider/service.js'
-import { resolveEffectivePersonaAndStyle, type ChatRuntimeState } from './chat-handler.js'
+import { clamp } from '../utils/math.js'
+import type { GroupWorkspaceOverride, WorkspaceConfigManager } from '../workspace/config.js'
+import type { AffectManager, MemoryReflectionResult } from './affect.js'
+import {
+  resolveEffectivePersonaAndStyle,
+  resolveSessionScopeId,
+  resolveSessionUserId,
+  type ChatRuntimeState,
+  type ScanOutcome,
+} from './chat-handler.js'
+import type { CircadianProfile, GroupPresenceManager } from './presence.js'
 import type { StickerManager } from './stickers.js'
 
-function scopeIdOf(session: Session): string {
-  if (!session.isDirect && session.guildId) return `group:${session.guildId}`
-  if (!session.isDirect && session.channelId) return `channel:${session.channelId}`
-  return `direct:${session.userId ?? session.channelId ?? 'unknown'}`
+const MAX_OVERRIDE_KEYS_PREVIEW = 6
+const MAX_MODELS_DISPLAY = 20
+const MAX_PERSONA_DESC_PREVIEW = 120
+const MAX_MEMORIES_DISPLAY = 10
+const MAX_GLOBAL_PROFILES_DISPLAY = 8
+const MAX_STICKERS_DISPLAY = 15
+const MANUAL_MEMORY_IMPORTANCE = 9
+const MIN_TICK_INTERVAL_SEC = 15
+const MIN_COLD_THRESHOLD_MINUTES = 10
+const MIN_IDLE_TIMEOUT_MINUTES = 1
+const MIN_MAX_PROBABILITY = 0.05
+const MAX_BOREDOM_MULTIPLIER = 8
+const MAX_FREQUENCY_IMPACT_STRENGTH = 2
+
+const TRUTHY_BOOL_STRINGS = new Set(['on', 'true', '1', 'yes', '开', '开启'])
+const FALSY_BOOL_STRINGS = new Set(['off', 'false', '0', 'no', '关', '关闭'])
+const VALID_CIRCADIAN_PROFILES = new Set<CircadianProfile>(['normal', 'night_owl', 'student', 'uniform'])
+
+type WorkspaceOverrideSection = 'presence' | 'affect' | 'chat' | 'memory' | 'persona' | 'style'
+type WorkspacePatch = Omit<GroupWorkspaceOverride, 'scopeId' | 'updatedAt'>
+
+interface WorkspaceSettingSpec {
+  aliases: string[]
+  section: WorkspaceOverrideSection
+  field?: string
+  helpLabel: string
+  parsePatch?: (rawValue: string) => WorkspacePatch | undefined
 }
 
-export function registerLuckyGeminiCommands(deps: {
+/**
+ * Dependencies required to register `/lg` administrative and diagnostic commands.
+ */
+export interface LuckyGeminiCommandDeps {
   ctx: Context
   runtime: ChatRuntimeState
   driver: AgyExecutor
@@ -21,295 +58,974 @@ export function registerLuckyGeminiCommands(deps: {
   lorebook: LorebookEngine
   memory: GroupMemoryManager
   stickers?: StickerManager
+  presence?: GroupPresenceManager
+  affect?: AffectManager
+  workspaces?: WorkspaceConfigManager
+  triggerLurkScan?: (scopeId: string) => Promise<ScanOutcome>
+  triggerReflection?: (scopeId: string) => Promise<MemoryReflectionResult>
   reloadAssets: () => Promise<{ presets: number; lorebooks: number }>
-}) {
-  const { ctx, runtime, driver, provider, lorebook, memory, stickers, reloadAssets } = deps
+}
 
-  ctx.command('lg [subcommand:string] [arg:text]', 'LuckyGemini 状态与管理指令').action(async ({ session }, sub, arg) => {
-    const scopeId = scopeIdOf(session)
-    const action = (sub ?? 'status').trim().toLowerCase()
+interface CommandContext {
+  deps: LuckyGeminiCommandDeps
+  session: Session
+  scopeId: string
+  argText: string
+}
 
-    if (action === 'help' || action === 'h') {
-      return [
-        'LuckyGemini 指令一览：',
-        '- lg status：查看 AGY 服务、人设、世界书与记忆状态',
-        '- lg models：实时获取原生 agy-cli 可用模型列表',
-        '- lg persona [预设名|reset]：查看或切换当前群人设',
-        '- lg style [风格名|reset]：查看或切换当前群语言风格',
-        '- lg lore <list|reload|mount|unmount|test> [参数]：管理类 SillyTavern 世界书',
-        '- lg memory <stats|list|search|remember|pin|forget|consolidate|sweep|profile> [参数]：管理动态群聊记忆',
-        '- lg sticker <list|del <id>>：查看或管理表情包库',
-        '- lg reset：清空当前群短期工作缓冲（保留长期记忆）',
-      ].join('\n')
+type SubcommandHandler = (context: CommandContext) => Promise<string> | string
+
+function parseBooleanFlag(rawValue?: string): boolean | undefined {
+  if (!rawValue) return undefined
+  const lower = rawValue.toLowerCase()
+  if (TRUTHY_BOOL_STRINGS.has(lower)) return true
+  if (FALSY_BOOL_STRINGS.has(lower)) return false
+  return undefined
+}
+
+function parseProbabilityInput(rawValue: string, minValue: number): number | undefined {
+  const numericValue = Number(rawValue)
+  if (!Number.isFinite(numericValue)) return undefined
+  const normalized = numericValue > 1 ? numericValue / 100 : numericValue
+  return clamp(normalized, minValue, 1)
+}
+
+function parseIntegerInput(rawValue: string, minValue: number): number | undefined {
+  const numericValue = Number(rawValue)
+  if (!Number.isFinite(numericValue)) return undefined
+  return Math.max(minValue, Math.round(numericValue))
+}
+
+function parseClampedNumber(rawValue: string, minValue: number, maxValue: number): number | undefined {
+  const numericValue = Number(rawValue)
+  if (!Number.isFinite(numericValue)) return undefined
+  return clamp(numericValue, minValue, maxValue)
+}
+
+/**
+ * Declarative workspace setting definitions powering `lg ws set`, `lg ws unset`, and help output.
+ */
+const WORKSPACE_SETTING_SPECS: readonly WorkspaceSettingSpec[] = [
+  {
+    aliases: ['prob', 'activity'],
+    section: 'presence',
+    field: 'lurkBaseScanProbability',
+    helpLabel: 'prob(基础窥屏概率)',
+    parsePatch: (raw) => {
+      const prob = parseProbabilityInput(raw, 0)
+      return prob !== undefined ? { presence: { lurkBaseScanProbability: prob } } : undefined
+    },
+  },
+  {
+    aliases: ['max_prob'],
+    section: 'presence',
+    field: 'lurkMaxScanProbability',
+    helpLabel: 'max_prob(窥屏概率上限)',
+    parsePatch: (raw) => {
+      const prob = parseProbabilityInput(raw, MIN_MAX_PROBABILITY)
+      return prob !== undefined ? { presence: { lurkMaxScanProbability: prob } } : undefined
+    },
+  },
+  {
+    aliases: ['tick'],
+    section: 'presence',
+    field: 'lurkTickIntervalSec',
+    helpLabel: 'tick(周期秒)',
+    parsePatch: (raw) => {
+      const seconds = parseIntegerInput(raw, MIN_TICK_INTERVAL_SEC)
+      return seconds !== undefined ? { presence: { lurkTickIntervalSec: seconds } } : undefined
+    },
+  },
+  {
+    aliases: ['profile', 'schedule'],
+    section: 'presence',
+    field: 'circadianProfile',
+    helpLabel: 'profile(normal|night_owl|student|uniform)',
+    parsePatch: (raw) =>
+      VALID_CIRCADIAN_PROFILES.has(raw as CircadianProfile)
+        ? { presence: { circadianProfile: raw as CircadianProfile } }
+        : undefined,
+  },
+  {
+    aliases: ['boredom'],
+    section: 'presence',
+    field: 'lurkBoredomMaxMultiplier',
+    helpLabel: 'boredom(无聊上限倍率)',
+    parsePatch: (raw) => {
+      const multiplier = parseClampedNumber(raw, 1, MAX_BOREDOM_MULTIPLIER)
+      return multiplier !== undefined ? { presence: { lurkBoredomMaxMultiplier: multiplier } } : undefined
+    },
+  },
+  {
+    aliases: ['cold'],
+    section: 'presence',
+    field: 'lurkColdGroupThresholdMinutes',
+    helpLabel: 'cold(冷群暖场分钟)',
+    parsePatch: (raw) => {
+      const minutes = parseIntegerInput(raw, MIN_COLD_THRESHOLD_MINUTES)
+      return minutes !== undefined ? { presence: { lurkColdGroupThresholdMinutes: minutes } } : undefined
+    },
+  },
+  {
+    aliases: ['idle'],
+    section: 'presence',
+    field: 'activeIdleTimeoutMinutes',
+    helpLabel: 'idle(活跃超时分钟)',
+    parsePatch: (raw) => {
+      const minutes = parseIntegerInput(raw, MIN_IDLE_TIMEOUT_MINUTES)
+      return minutes !== undefined ? { presence: { activeIdleTimeoutMinutes: minutes } } : undefined
+    },
+  },
+  {
+    aliases: ['debounce'],
+    section: 'presence',
+    field: 'activeDebounceMs',
+    helpLabel: 'debounce(防抖毫秒)',
+    parsePatch: (raw) => {
+      const ms = parseIntegerInput(raw, 0)
+      return ms !== undefined ? { presence: { activeDebounceMs: ms } } : undefined
+    },
+  },
+  {
+    aliases: ['max_silent'],
+    section: 'presence',
+    field: 'activeMaxSilentScans',
+    helpLabel: 'max_silent(连续沉默退回潜水次数)',
+    parsePatch: (raw) => {
+      const count = parseIntegerInput(raw, 0)
+      return count !== undefined ? { presence: { activeMaxSilentScans: count } } : undefined
+    },
+  },
+  {
+    aliases: ['presence'],
+    section: 'presence',
+    field: 'enabled',
+    helpLabel: 'presence(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { presence: { enabled } } : undefined
+    },
+  },
+  {
+    aliases: ['affect'],
+    section: 'affect',
+    field: 'enabled',
+    helpLabel: 'affect(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { affect: { enabled } } : undefined
+    },
+  },
+  {
+    aliases: ['freq_impact'],
+    section: 'affect',
+    field: 'frequencyImpactStrength',
+    helpLabel: 'freq_impact(心境调制强度0-2)',
+    parsePatch: (raw) => {
+      const strength = parseClampedNumber(raw, 0, MAX_FREQUENCY_IMPACT_STRENGTH)
+      return strength !== undefined ? { affect: { frequencyImpactStrength: strength } } : undefined
+    },
+  },
+  {
+    aliases: ['chat'],
+    section: 'chat',
+    field: 'enabled',
+    helpLabel: 'chat(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { chat: { enabled } } : undefined
+    },
+  },
+  {
+    aliases: ['reactions'],
+    section: 'chat',
+    field: 'allowModelReactions',
+    helpLabel: 'reactions(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { chat: { allowModelReactions: enabled } } : undefined
+    },
+  },
+  {
+    aliases: ['stickers'],
+    section: 'chat',
+    field: 'allowModelStickers',
+    helpLabel: 'stickers(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { chat: { allowModelStickers: enabled } } : undefined
+    },
+  },
+  {
+    aliases: ['poke'],
+    section: 'chat',
+    field: 'respondToPoke',
+    helpLabel: 'poke(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { chat: { respondToPoke: enabled } } : undefined
+    },
+  },
+  {
+    aliases: ['global_promote'],
+    section: 'memory',
+    field: 'globalPromotionEnabled',
+    helpLabel: 'global_promote(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { memory: { globalPromotionEnabled: enabled } } : undefined
+    },
+  },
+  {
+    aliases: ['persona'],
+    section: 'persona',
+    helpLabel: 'persona(仅支持 unset)',
+  },
+  {
+    aliases: ['style'],
+    section: 'style',
+    helpLabel: 'style(仅支持 unset)',
+  },
+]
+
+const WORKSPACE_SPEC_BY_KEY = new Map<string, WorkspaceSettingSpec>()
+for (const spec of WORKSPACE_SETTING_SPECS) {
+  for (const alias of spec.aliases) {
+    WORKSPACE_SPEC_BY_KEY.set(alias, spec)
+  }
+}
+
+const WORKSPACE_SET_HELP_KEYS = WORKSPACE_SETTING_SPECS.filter((spec) => spec.parsePatch)
+  .map((spec) => spec.helpLabel)
+  .join(' / ')
+
+function parseSubcommandArgs(
+  argText: string,
+  defaultOperation: string,
+): { operation: string; tokens: string[]; restText: string } {
+  const tokens = argText.trim().split(/\s+/).filter(Boolean)
+  const operation = (tokens[0] || defaultOperation).toLowerCase()
+  const restText = tokens.slice(1).join(' ').trim()
+  return { operation, tokens, restText }
+}
+
+function getCanonicalUserId(session: Session, runtime: ChatRuntimeState): string {
+  return session.userId ? resolveSessionUserId(session.userId, runtime) : ''
+}
+
+function formatSignedDelta(delta: number): string {
+  return `${delta >= 0 ? '+' : ''}${delta}`
+}
+
+function formatMemorySummaryLine(
+  memoryItem: { memory: MemoryNode; clarity: MemoryClarity; retrievability: number },
+  extraTag?: string,
+): string {
+  const percent = Math.round(memoryItem.retrievability * 100)
+  const pinTag = memoryItem.memory.isPinned ? '📌' : ''
+  const suffixTag = extraTag ? `|${extraTag}` : ''
+  return `- ${pinTag}[${memoryItem.memory.id}|${memoryItem.clarity} ${percent}%${suffixTag}] ${memoryItem.memory.summary}`
+}
+
+function handleHelpCommand(): string {
+  return [
+    'LuckyGemini 指令一览：',
+    '- lg status：查看 AGY 服务、群工作区配置、水群状态、心境与兴趣、世界书与记忆状态',
+    '- lg ws [status|list|set <项> <值>|unset <项>|reset]：管理本群工作区独立活跃度/互动配置（继承全局）',
+    '- lg mode [status|active|lurk|scan]：查看或切换当前群潜水/活跃水群状态，或手动触发窥屏扫描',
+    '- lg mood [status|reflect|set [global] <心情> <兴趣>|reset]：查看当前群与全局心情/兴趣、触发离线记忆回顾或手动调节',
+    '- lg models：实时获取原生 agy-cli 可用模型列表',
+    '- lg persona [预设名|reset]：查看或切换当前群人设（持久化到群工作区）',
+    '- lg style [风格名|reset]：查看或切换当前群语言风格（持久化到群工作区）',
+    '- lg lore <list|reload|mount|unmount|test> [参数]：管理类 SillyTavern 世界书',
+    '- lg memory <stats|list|search|remember|pin|forget|promote|global|consolidate|sweep|profile> [参数]：管理群工作区与全局跨群记忆',
+    '- lg sticker <list|del <id>>：查看或管理表情包库',
+    '- lg reset：清空当前群短期工作缓冲（保留长期记忆）',
+  ].join('\n')
+}
+
+async function handleStatusCommand({ deps, scopeId }: CommandContext): Promise<string> {
+  const { runtime, provider, lorebook, memory, presence, affect, workspaces } = deps
+  const resolvedWorkspace = workspaces?.resolve(scopeId)
+  const { persona, style } = resolvedWorkspace ?? resolveEffectivePersonaAndStyle(runtime, scopeId)
+  const [groupMemoryStats, globalMemoryStats] = await Promise.all([
+    memory.getStats(scopeId),
+    memory.getGlobalStats(),
+  ])
+  const mountedBooks = lorebook.getActiveBooksForScope(scopeId)
+  const primaryService = provider.list()[0]
+  const serviceStats = provider.stats.get(provider.defaultName())
+  const effectivePresence = resolvedWorkspace?.presence ?? runtime.config.presence
+  const effectiveAffect = resolvedWorkspace?.affect ?? runtime.config.affect
+  const affectView =
+    affect && effectiveAffect.enabled ? await affect.getEffectiveView(scopeId) : undefined
+  const presenceSnapshot = presence?.getSnapshot(
+    scopeId,
+    Date.now(),
+    affectView?.frequencyMultiplier ?? 1.0,
+  )
+
+  const workspaceLine = resolvedWorkspace
+    ? resolvedWorkspace.hasOverride
+      ? `- 群工作区配置：继承全局并覆写 ${resolvedWorkspace.overrideKeys.length} 项 (${resolvedWorkspace.overrideKeys.slice(0, MAX_OVERRIDE_KEYS_PREVIEW).join(', ')}${resolvedWorkspace.overrideKeys.length > MAX_OVERRIDE_KEYS_PREVIEW ? '…' : ''})`
+      : '- 群工作区配置：完全继承全局默认'
+    : '- 群工作区配置：默认'
+
+  const presenceLine = effectivePresence.enabled
+    ? presenceSnapshot
+      ? `- 水群状态：${presenceSnapshot.mode === 'active' ? '活跃中 (Active)' : '潜水中 (Lurking)'} | 静默 ${presenceSnapshot.idleMinutes} 分钟 | 窥屏概率 ${(presenceSnapshot.lurkProbability.probability * 100).toFixed(1)}% (时段×${presenceSnapshot.lurkProbability.hourMultiplier} 星期×${presenceSnapshot.lurkProbability.weekdayMultiplier} 无聊×${presenceSnapshot.lurkProbability.boredomMultiplier} 心境×${presenceSnapshot.lurkProbability.affectMultiplier})`
+      : '- 水群状态：拟真双态已启用（当前会话尚未记录群状态）'
+    : '- 水群状态：传统触发模式（未启用拟真双态）'
+
+  const affectLine = affectView
+    ? `- 心境与兴致：综合心情 ${affectView.effectiveMood}/100 (${affectView.moodLabel}) | 发言兴趣 ${affectView.effectiveInterest}/100 (${affectView.interestLabel}) | 频率倍率 ×${affectView.frequencyMultiplier} | 群氛围：${affectView.atmosphere}`
+    : '- 心境与兴致：未启用'
+
+  return [
+    '[LuckyGemini 状态]',
+    `- AI 服务源：${primaryService?.name ?? 'agy-cli'} (模型: ${runtime.config.agy.defaultModel || 'agy 默认'})`,
+    `- 调用统计：${serviceStats?.calls ?? 0} 次调用 / ${serviceStats?.failures ?? 0} 次失败${serviceStats?.latency ? ` / 最近耗时 ${serviceStats.latency}ms` : ''}`,
+    workspaceLine,
+    presenceLine,
+    affectLine,
+    `- 当前人设：${persona.name} | 风格：${style.name} (${style.verbosity})`,
+    `- 已挂载世界书：${mountedBooks.length} 本 (${mountedBooks.map((book) => `${book.name}[${book.entries.length}]`).join('、') || '无'})`,
+    `- 本群记忆：活跃 ${groupMemoryStats.totalActive} 条（清晰 ${groupMemoryStats.vivid} / 模糊 ${groupMemoryStats.hazy} / 沉睡 ${groupMemoryStats.dormant} / 固定 ${groupMemoryStats.pinned}），群友档案 ${groupMemoryStats.profiles} 份`,
+    `- 全局跨群记忆：活跃 ${globalMemoryStats.totalActive} 条，跨群熟人档案 ${globalMemoryStats.profiles} 份`,
+  ].join('\n')
+}
+
+async function handleWorkspaceAliasOp(
+  workspaces: WorkspaceConfigManager,
+  tokens: string[],
+): Promise<string> {
+  const subOperation = (tokens[1] || 'list').toLowerCase()
+  if (subOperation === 'list') {
+    const aliases = workspaces.listScopeAliases()
+    if (aliases.length === 0) {
+      return '当前未配置跨平台会话别名归并（如 QQ 官方机器人 OpenID -> QQ 群号/私聊）。'
     }
+    return [
+      `跨平台会话别名归并 (${aliases.length})：`,
+      ...aliases.map((entry) => `- ${entry.alias} -> ${entry.target} [${entry.source}]`),
+    ].join('\n')
+  }
+  if ((subOperation === 'add' || subOperation === 'set') && tokens[2] && tokens[3]) {
+    const addedAlias = workspaces.setScopeAlias(tokens[2], tokens[3])
+    if (!addedAlias) return '别名设置失败：来源与目标不能为空且不能相同。'
+    await workspaces.flush()
+    return `已绑定跨平台会话归并：${addedAlias.alias} -> ${addedAlias.target}`
+  }
+  if ((subOperation === 'del' || subOperation === 'rm' || subOperation === 'remove') && tokens[2]) {
+    const isRemoved = workspaces.removeScopeAlias(tokens[2])
+    await workspaces.flush()
+    return isRemoved ? `已移除会话别名：${tokens[2]}` : `未找到运行时会话别名：${tokens[2]}`
+  }
+  return '用法：lg ws alias <list|add <别名scope> <目标scope>|del <别名scope>>'
+}
 
-    if (action === 'status') {
-      const { persona, style } = resolveEffectivePersonaAndStyle(runtime, scopeId)
-      const memStats = await memory.getStats(scopeId)
-      const books = lorebook.getActiveBooksForScope(scopeId)
-      const service = provider.list()[0]
-      const stats = provider.stats.get(provider.defaultName())
-      return [
-        `[LuckyGemini 状态]`,
-        `- AI 服务源：${service?.name ?? 'agy-cli'} (模型: ${runtime.config.agy.defaultModel || 'agy 默认'})`,
-        `- 调用统计：${stats?.calls ?? 0} 次调用 / ${stats?.failures ?? 0} 次失败${stats?.latency ? ` / 最近耗时 ${stats.latency}ms` : ''}`,
-        `- 当前人设：${persona.name} | 风格：${style.name} (${style.verbosity})`,
-        `- 已挂载世界书：${books.length} 本 (${books.map((b) => `${b.name}[${b.entries.length}]`).join('、') || '无'})`,
-        `- 动态记忆：活跃 ${memStats.totalActive} 条（清晰 ${memStats.vivid} / 模糊 ${memStats.hazy} / 沉睡 ${memStats.dormant} / 固定 ${memStats.pinned}），已遗忘归档 ${memStats.archived} 条，群友档案 ${memStats.profiles} 份`,
-      ].join('\n')
+async function handleWorkspaceCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { workspaces, memory, affect, presence } = deps
+  if (!workspaces) return '工作区配置管理器尚未初始化。'
+
+  const { operation, tokens } = parseSubcommandArgs(argText, 'status')
+
+  if (operation === 'list') {
+    const configuredScopes = workspaces.listConfiguredScopeIds()
+    if (configuredScopes.length === 0) {
+      return '当前所有群均完全继承全局工作区配置，暂无单独覆写。'
     }
+    return [
+      `已配置独立覆写的群工作区 (${configuredScopes.length})：`,
+      ...configuredScopes.map((configuredScopeId) => {
+        const resolved = workspaces.resolve(configuredScopeId)
+        return `- ${configuredScopeId}：覆写 ${resolved.overrideKeys.length} 项 (${resolved.overrideKeys.join(', ')}) | 基础窥屏 ${(resolved.presence.lurkBaseScanProbability * 100).toFixed(0)}% / 周期 ${resolved.presence.lurkTickIntervalSec}s / 作息 ${resolved.presence.circadianProfile}`
+      }),
+    ].join('\n')
+  }
 
-    if (action === 'models') {
-      try {
-        const models = await driver.listModels({ forceRefresh: true })
-        if (models.length === 0) return 'agy models 未返回模型列表，请检查 agy-cli 是否已完成登录认证。'
-        return [
-          `原生 agy-cli 可用模型 (${models.length})：`,
-          ...models.slice(0, 20).map((m) => `- ${m.id}  (${m.label})`),
-        ].join('\n')
-      } catch (error) {
-        return `获取 agy 模型失败：${error instanceof Error ? error.message : String(error)}`
-      }
+  if (operation === 'alias') {
+    return handleWorkspaceAliasOp(workspaces, tokens)
+  }
+
+  if (operation === 'merge' && tokens[1] && tokens[2]) {
+    const sourceScope = tokens[1].trim()
+    const targetScope = tokens[2].trim()
+    const mergeResult = await memory.mergeGroupWorkspaces(sourceScope, targetScope)
+    if (!mergeResult.ok) return '合并失败：来源与目标工作区无效或相同。'
+    await affect?.deleteGroup(sourceScope)
+    presence?.deleteGroup(sourceScope)
+    workspaces.resetGroupOverride(sourceScope)
+    const addedAlias = workspaces.setScopeAlias(sourceScope, targetScope)
+    await Promise.all([workspaces.flush(), affect?.flush(), memory.flushAll()])
+    return `已将工作区 ${sourceScope} 合并至 ${targetScope}（合并记忆 ${mergeResult.mergedMemories} 条、画像 ${mergeResult.mergedProfiles} 份、短期记录 ${mergeResult.mergedWorkingMessages} 条）${addedAlias ? `，并已自动绑定归并别名 ${addedAlias.alias} -> ${addedAlias.target}` : ''}。`
+  }
+
+  if ((operation === 'delete' || operation === 'del' || operation === 'rm') && tokens[1]) {
+    const targetScope = tokens[1].trim()
+    const isDeleted = await memory.deleteGroupWorkspace(targetScope)
+    await affect?.deleteGroup(targetScope)
+    presence?.deleteGroup(targetScope)
+    workspaces.resetGroupOverride(targetScope)
+    await Promise.all([workspaces.flush(), affect?.flush()])
+    return isDeleted
+      ? `已删除重复工作区 ${targetScope}。`
+      : `未找到可删除的工作区 ${targetScope}（全局工作区不可删除）。`
+  }
+
+  if (operation === 'reset') {
+    const isReset = workspaces.resetGroupOverride(scopeId)
+    await workspaces.flush()
+    return isReset
+      ? '已清空本群所有动态覆写，恢复继承全局工作区配置。'
+      : '本群当前没有动态工作区覆写。'
+  }
+
+  if (operation === 'unset' && tokens[1]) {
+    const settingKey = tokens[1].toLowerCase()
+    const spec = WORKSPACE_SPEC_BY_KEY.get(settingKey)
+    if (!spec) return `未知配置项 "${settingKey}"。`
+    const isRemoved = workspaces.unsetGroupOverrideField(scopeId, spec.section, spec.field)
+    await workspaces.flush()
+    return isRemoved
+      ? `已移除本群的 ${settingKey} 覆写，恢复继承全局值。`
+      : `本群未单独覆写 ${settingKey}。`
+  }
+
+  if (operation === 'set' && tokens[1] && tokens[2] !== undefined) {
+    const settingKey = tokens[1].toLowerCase()
+    const rawValue = tokens[2]
+    const spec = WORKSPACE_SPEC_BY_KEY.get(settingKey)
+    const patch = spec?.parsePatch?.(rawValue)
+    if (!patch) {
+      return `参数无效。支持项：${WORKSPACE_SET_HELP_KEYS}`
     }
+    workspaces.setGroupOverride(scopeId, patch)
+    await workspaces.flush()
+    const resolved = workspaces.resolve(scopeId)
+    return `已更新本群工作区 ${settingKey} = ${rawValue}（当前本群覆写项：${resolved.overrideKeys.join(', ')}）。`
+  }
 
-    if (action === 'persona') {
-      const target = arg?.trim()
-      const allPresets = [
-        ...Object.keys(BUILTIN_PERSONA_PRESETS),
-        ...runtime.filePresets.keys(),
-      ]
-      if (!target) {
-        const { persona } = resolveEffectivePersonaAndStyle(runtime, scopeId)
-        return [
-          `当前人设：${persona.name}`,
-          `设定：${persona.description.slice(0, 120)}`,
-          `可用预设：${[...new Set(allPresets)].join('、')}`,
-          '用法：lg persona <预设名> 或 lg persona reset',
-        ].join('\n')
-      }
-      if (target === 'reset') {
-        runtime.groupOverrides.delete(scopeId)
-        return '已恢复当前群聊为默认全局人设与风格。'
-      }
-      if (runtime.filePresets.has(target) || target in BUILTIN_PERSONA_PRESETS) {
-        const prev = runtime.groupOverrides.get(scopeId) ?? {}
-        runtime.groupOverrides.set(scopeId, { ...prev, presetId: target })
-        const { persona } = resolveEffectivePersonaAndStyle(runtime, scopeId)
-        return `已将当前群聊人设切换为「${persona.name}」(预设: ${target})。`
-      }
-      // Allow inline quick override of persona description
-      const prev = runtime.groupOverrides.get(scopeId) ?? {}
-      runtime.groupOverrides.set(scopeId, {
-        ...prev,
-        persona: { ...(prev.persona ?? {}), description: target },
-      })
-      return `已动态更新当前群聊人设描述。`
+  const resolved = workspaces.resolve(scopeId)
+  const formatOverrideTag = (overrideKey: string) =>
+    resolved.overrideKeys.includes(overrideKey) ? '[本群覆写]' : '[继承全局]'
+  return [
+    `[群工作区配置：${scopeId}]`,
+    `- 覆写项数：${resolved.overrideKeys.length} 项${resolved.overrideKeys.length > 0 ? ` (${resolved.overrideKeys.join(', ')})` : '（全部继承全局）'}`,
+    `- 双态活跃度：${resolved.presence.enabled ? '开启' : '关闭'}${formatOverrideTag('presence.enabled')} | 基础窥屏概率 ${(resolved.presence.lurkBaseScanProbability * 100).toFixed(0)}%${formatOverrideTag('presence.lurkBaseScanProbability')} | 周期 ${resolved.presence.lurkTickIntervalSec}s${formatOverrideTag('presence.lurkTickIntervalSec')} | 作息 ${resolved.presence.circadianProfile}${formatOverrideTag('presence.circadianProfile')}`,
+    `- 活跃退出/防抖：冷群超时 ${resolved.presence.activeIdleTimeoutMinutes} 分钟${formatOverrideTag('presence.activeIdleTimeoutMinutes')} | 聚合防抖 ${resolved.presence.activeDebounceMs}ms${formatOverrideTag('presence.activeDebounceMs')} | 冷群暖场 ${resolved.presence.lurkColdGroupThresholdMinutes} 分钟${formatOverrideTag('presence.lurkColdGroupThresholdMinutes')}`,
+    `- 心境与兴趣：${resolved.affect.enabled ? '开启' : '关闭'}${formatOverrideTag('affect.enabled')} | 频率调制强度 ×${resolved.affect.frequencyImpactStrength}${formatOverrideTag('affect.frequencyImpactStrength')} | 全局影响权重 ${resolved.affect.globalInfluenceWeight}`,
+    `- 互动与记忆：贴表情 ${resolved.chat.allowModelReactions ? '开' : '关'} | 表情包 ${resolved.chat.allowModelStickers ? '开' : '关'} | 全局记忆晋升 ${resolved.memory.globalPromotionEnabled ? '开' : '关'}${formatOverrideTag('memory.globalPromotionEnabled')}`,
+    '用法：lg ws <status|list|set <prob|tick|profile|idle|cold|presence|affect|chat|...> <值>|unset <项>|reset>',
+  ].join('\n')
+}
+
+async function handleMoodCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { affect, workspaces, runtime, triggerReflection } = deps
+  if (!affect) return '心情与兴趣系统尚未初始化。'
+
+  const { operation, tokens } = parseSubcommandArgs(argText, 'status')
+
+  if (operation === 'reflect' || operation === 'review') {
+    if (!triggerReflection) return '记忆回顾调度器未挂载。'
+    const reflectionResult = await triggerReflection(scopeId)
+    if (!reflectionResult.hasReflected) {
+      return '当前群暂无可供回顾的长期记忆（可先多聊几句或执行 `lg memory consolidate` 提炼记忆）。'
     }
+    return [
+      `[离线记忆回顾完成 (${reflectionResult.modeUsed})]`,
+      `- 内心感想：${reflectionResult.thought}`,
+      `- 本群变动：心情 ${formatSignedDelta(reflectionResult.groupMoodDelta)} | 发言兴趣 ${formatSignedDelta(reflectionResult.groupInterestDelta)}`,
+      `- 全局变动：心情 ${formatSignedDelta(reflectionResult.globalMoodDelta)} | 全局兴致 ${formatSignedDelta(reflectionResult.globalInterestDelta)}`,
+    ].join('\n')
+  }
 
-    if (action === 'style') {
-      const target = arg?.trim()
-      const presets = Object.keys(BUILTIN_STYLE_PRESETS)
-      if (!target) {
-        const { style } = resolveEffectivePersonaAndStyle(runtime, scopeId)
-        return [
-          `当前语言风格：${style.name}（语气：${style.tone}）`,
-          `内置风格预设：${presets.join('、')}`,
-          '用法：lg style <预设名> 或 lg style <自定义语气描述> 或 lg style reset',
-        ].join('\n')
-      }
-      if (target === 'reset') {
-        const prev = runtime.groupOverrides.get(scopeId)
-        if (prev) {
-          delete prev.style
-          runtime.groupOverrides.set(scopeId, prev)
-        }
-        return '已恢复当前群聊为默认语言风格。'
-      }
-      const prev = runtime.groupOverrides.get(scopeId) ?? {}
-      if (target in BUILTIN_STYLE_PRESETS) {
-        runtime.groupOverrides.set(scopeId, {
-          ...prev,
-          style: { ...BUILTIN_STYLE_PRESETS[target] },
-        })
-        return `已将当前群聊语言风格切换为「${BUILTIN_STYLE_PRESETS[target].name}」。`
-      }
-      runtime.groupOverrides.set(scopeId, {
-        ...prev,
-        style: { ...(prev.style ?? {}), name: '自定义风格', tone: target },
-      })
-      return `已将当前群聊语气基调调整为：${target}`
+  if (operation === 'reset') {
+    const isGlobal = tokens[1]?.toLowerCase() === 'global' || tokens[1]?.toLowerCase() === 'all'
+    const view = await affect.resetAll(isGlobal ? undefined : scopeId)
+    return isGlobal
+      ? `已将全局及所有群聊的心情与兴趣重置为基准值（心情 ${view.globalMood} / 兴趣 ${view.globalInterest}）。`
+      : `已将当前群心情与兴趣重置为基准值（综合心情 ${view.effectiveMood} / 兴趣 ${view.effectiveInterest}）。`
+  }
+
+  if (operation === 'set') {
+    const isGlobal = tokens[1]?.toLowerCase() === 'global'
+    const moodArg = Number(isGlobal ? tokens[2] : tokens[1])
+    const interestArg = Number(isGlobal ? tokens[3] : tokens[2])
+    if (!Number.isFinite(moodArg) && !Number.isFinite(interestArg)) {
+      return '用法：lg mood set [global] <心情0-100> [兴趣0-100]'
     }
+    const view = await affect.setManualAffect({
+      scopeId,
+      targetGlobal: isGlobal,
+      mood: Number.isFinite(moodArg) ? moodArg : undefined,
+      interest: Number.isFinite(interestArg) ? interestArg : undefined,
+    })
+    return `已调整${isGlobal ? '全局' : '本群'}心境 -> 综合心情 ${view.effectiveMood}/100 (${view.moodLabel})，发言兴趣 ${view.effectiveInterest}/100 (${view.interestLabel})，频率倍率 ×${view.frequencyMultiplier}。`
+  }
 
-    if (action === 'lore') {
-      const parts = (arg ?? '').trim().split(/\s+/)
-      const loreOp = (parts[0] || 'list').toLowerCase()
-      const loreArg = parts.slice(1).join(' ').trim()
-
-      if (loreOp === 'list') {
-        const all = lorebook.listBooks()
-        const active = new Set(lorebook.getActiveBooksForScope(scopeId).map((b) => b.id))
-        if (all.length === 0) return '当前未加载任何世界书。可将 SillyTavern 导出的 JSON 放入 lorebooks 目录后执行 `lg lore reload`。'
-        return [
-          `已加载世界书 (${all.length})：`,
-          ...all.map(
-            (b) =>
-              `- ${b.id} (${b.name}, ${b.entries} 词条) ${active.has(b.id) ? '[本群已挂载]' : '[未挂载]'}`,
-          ),
-        ].join('\n')
-      }
-
-      if (loreOp === 'reload') {
-        const counts = await reloadAssets()
-        return `热重载完成：已加载 ${counts.lorebooks} 本世界书、${counts.presets} 份外部人设预设。`
-      }
-
-      if (loreOp === 'mount' && loreArg) {
-        return lorebook.mountForGroup(scopeId, loreArg)
-          ? `已在本群挂载世界书：${loreArg}`
-          : `未找到世界书 ID：${loreArg}`
-      }
-
-      if (loreOp === 'unmount' && loreArg) {
-        return lorebook.unmountForGroup(scopeId, loreArg)
-          ? `已在本群卸载世界书：${loreArg}`
-          : `本群未单独挂载该世界书：${loreArg}`
-      }
-
-      if (loreOp === 'test' && loreArg) {
-        const scan = lorebook.scan({ messages: [loreArg], scopeId, dryRun: true })
-        if (scan.activated.length === 0) return `测试文本未触发任何世界书词条。`
-        return [
-          `触发 ${scan.activated.length} 条词条（估算 ${scan.totalTokens} tokens）：`,
-          ...scan.activated.map(
-            (m) => `- [${m.matchedBy}|${m.entry.position}|order:${m.entry.order}] ${m.entry.comment}`,
-          ),
-        ].join('\n')
-      }
-
-      return '用法：lg lore <list|reload|mount <id>|unmount <id>|test <测试文本>>'
+  const effectiveAffectConfig = workspaces?.resolveAffect(scopeId) ?? runtime.config.affect
+  const view = await affect.getEffectiveView(scopeId)
+  const lines = [
+    `[心境与发言兴趣 (${scopeId})]`,
+    `- 综合有效值：心情 ${view.effectiveMood}/100 (${view.moodLabel}) | 发言兴趣 ${view.effectiveInterest}/100 (${view.interestLabel})`,
+    `- 本群状态：心情 ${view.groupMood}/100 | 兴趣 ${view.groupInterest}/100 | 感知氛围：${view.atmosphere}`,
+    `- 全局心境：心情 ${view.globalMood}/100 (${view.globalVibe}) | 兴致 ${view.globalInterest}/100`,
+    `- 频率调制倍率：×${view.frequencyMultiplier}（情绪强度系数 ${effectiveAffectConfig.frequencyImpactStrength}）`,
+    `- 动态风格倾向：${view.styleGuidance}`,
+  ]
+  if (view.recentReflections.length > 0) {
+    lines.push('- 近期记忆回顾/情绪波动：')
+    for (const reflectionEntry of view.recentReflections) {
+      lines.push(`  · [${reflectionEntry.source}] ${reflectionEntry.thought}`)
     }
+  }
+  lines.push('用法：lg mood <status|reflect|set [global] <心情> <兴趣>|reset>')
+  return lines.join('\n')
+}
 
-    if (action === 'memory' || action === 'mem') {
-      const parts = (arg ?? '').trim().split(/\s+/)
-      const memOp = (parts[0] || 'stats').toLowerCase()
-      const memArg = parts.slice(1).join(' ').trim()
+async function handleModeCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { presence, affect, workspaces, runtime, triggerLurkScan } = deps
+  if (!presence) return '水群状态机尚未初始化。'
 
-      if (memOp === 'stats') {
-        const s = await memory.getStats(scopeId)
-        return [
-          `[当前群记忆统计]`,
-          `- 短期工作记忆：${s.workingMessages} 条（待提炼 ${s.unconsolidated} 条）`,
-          `- 活跃长期记忆：${s.totalActive} 条（清晰 ${s.vivid} / 模糊 ${s.hazy} / 沉睡 ${s.dormant} / 永久固定 ${s.pinned}）`,
-          `- 已自然遗忘归档：${s.archived} 条`,
-          `- 群友印象档案：${s.profiles} 份 | 群梗文化：${s.cultureNotes} 条`,
-        ].join('\n')
-      }
-
-      if (memOp === 'list') {
-        const items = await memory.listMemories(scopeId)
-        if (items.length === 0) return '当前群还没有生成长期记忆。'
-        return [
-          `当前群活跃记忆（按记忆清晰度排序，前 10 条）：`,
-          ...items.slice(0, 10).map((i) => {
-            const pct = Math.round(i.retrievability * 100)
-            const pinTag = i.memory.pinned ? '📌' : ''
-            return `- ${pinTag}[${i.memory.id}|${i.clarity} ${pct}%|${i.memory.type}] ${i.memory.summary}`
-          }),
-        ].join('\n')
-      }
-
-      if (memOp === 'search' && memArg) {
-        const recalled = await memory.recallForContext({
-          groupId: scopeId,
-          queryText: memArg,
-          activeUserIds: session.userId ? [session.userId] : [],
-          reinforce: false,
-        })
-        const all = [...recalled.vivid, ...recalled.hazy, ...recalled.reactivated]
-        if (all.length === 0) return `没有检索到与「${memArg}」相关的记忆。`
-        return [
-          `检索到 ${all.length} 条相关记忆：`,
-          ...all.map(
-            (i) =>
-              `- [${i.memory.id}|${i.clarity}${i.cueReactivated ? '·唤醒' : ''}] ${
-                i.clarity === 'hazy' ? i.memory.gist : i.memory.summary
-              }`,
-          ),
-        ].join('\n')
-      }
-
-      if (memOp === 'remember' && memArg) {
-        const node = await memory.addManualMemory({
-          groupId: scopeId,
-          summary: memArg,
-          type: 'fact',
-          importance: 9,
-          pinned: false,
-          participants: session.userId ? [session.userId] : [],
-        })
-        return `已记下这条记忆 [${node.id}]：${node.summary}`
-      }
-
-      if (memOp === 'pin' && memArg) {
-        const ok = await memory.pinMemory(scopeId, memArg, true)
-        return ok ? `已将记忆 ${memArg} 设为永久固定（不会自然遗忘）。` : `未找到记忆 ID：${memArg}`
-      }
-
-      if (memOp === 'forget' && memArg) {
-        const ok = await memory.forgetMemory(scopeId, memArg)
-        return ok ? `已手动遗忘并归档记忆 ${memArg}。` : `未找到记忆 ID：${memArg}`
-      }
-
-      if (memOp === 'consolidate') {
-        const res = await memory.consolidate(scopeId)
-        return `记忆提炼完成：新增 ${res.added} 条，强化合并 ${res.merged} 条，更新覆盖 ${res.superseded} 条，刷新群友档案 ${res.profilesUpdated} 份。`
-      }
-
-      if (memOp === 'sweep') {
-        const rep = await memory.runForgettingSweep(scopeId)
-        return `遗忘曲线维护完成：清晰 ${rep.vivid} / 模糊 ${rep.hazy} / 沉睡 ${rep.dormant} / 本次自然遗忘 ${rep.newlyForgotten} 条。`
-      }
-
-      if (memOp === 'profile') {
-        const uid = memArg || session.userId || ''
-        const profile = await memory.getMemberProfile(scopeId, uid)
-        if (!profile) return `暂无用户 ${uid} 的群友印象档案。`
-        return [
-          `[群友印象：${profile.displayName} (${profile.userId})]`,
-          `- 熟悉度：${profile.familiarity}/100 | 互动次数：${profile.interactionCount}`,
-          `- 性格印象：${profile.traits.join('、') || '暂无'}`,
-          `- 兴趣偏好：${profile.interests.join('、') || '暂无'}`,
-          `- 已知信息：${profile.notableFacts.join('；') || '暂无'}`,
-        ].join('\n')
-      }
-
-      return '用法：lg memory <stats|list|search <词>|remember <内容>|pin <id>|forget <id>|consolidate|sweep|profile [uid]>'
+  const operation = (argText || 'status').trim().toLowerCase()
+  if (operation === 'active' || operation === 'wake') {
+    const record = presence.enterActive(scopeId, 'manual_command')
+    return record
+      ? '已将当前群手动切换为「活跃水群 (Active)」状态，所有互动能力已就绪。'
+      : '当前群尚未观察到普通群聊消息，无法切换（发一条消息后再试）。'
+  }
+  if (operation === 'lurk' || operation === 'sleep') {
+    const record = presence.enterLurking(scopeId, 'manual_command')
+    return record
+      ? '已将当前群手动切换为「潜水窥屏 (Lurking)」状态。'
+      : '当前群尚未观察到普通群聊消息，默认即为潜水状态。'
+  }
+  if (operation === 'scan') {
+    if (!triggerLurkScan) return '当前未挂载窥屏扫描器。'
+    const outcome = await triggerLurkScan(scopeId)
+    if (!outcome.hasExecuted) {
+      return `本次手动窥屏未调用模型（原因：${outcome.reason ?? '无新消息且未达冷群阈值'}）。`
     }
+    return `手动窥屏完成：${outcome.hasSpoken ? 'AI 决定发言加入聊群' : 'AI 选择继续潜水沉默'} -> 当前状态：${outcome.mode === 'active' ? '活跃 (Active)' : '潜水 (Lurking)'}。`
+  }
 
-    if (action === 'sticker' || action === 'stickers') {
-      if (!stickers) return '表情包库尚未初始化。'
-      const parts = (arg ?? '').trim().split(/\s+/)
-      const op = (parts[0] || 'list').toLowerCase()
-      const target = parts.slice(1).join(' ').trim()
-      if (op === 'list') {
-        const list = await stickers.list()
-        if (list.length === 0) return '当前表情包库为空。可在 WebUI「LuckyGemini 工作台 -> 互动与表情包」中上传，或开启自动收集。'
-        return [
-          `表情包库共 ${list.length} 张（前 15 张）：`,
-          ...list.slice(0, 15).map((s) => `- [${s.id}] ${s.name} (${s.emotion}) 标签:${s.tags.join('/') || '无'} 使用:${s.usageCount}次`),
-        ].join('\n')
-      }
-      if ((op === 'del' || op === 'delete' || op === 'rm') && target) {
-        return (await stickers.remove(target)) ? `已删除表情包 ${target}。` : `未找到表情包 ${target}。`
-      }
-      return '用法：lg sticker <list|del <id>>'
+  const effectivePresenceConfig = workspaces?.resolvePresence(scopeId) ?? runtime.config.presence
+  const effectiveAffectConfig = workspaces?.resolveAffect(scopeId) ?? runtime.config.affect
+  const affectView =
+    affect && effectiveAffectConfig.enabled ? await affect.getEffectiveView(scopeId) : undefined
+  const snapshot = presence.getSnapshot(scopeId, Date.now(), affectView?.frequencyMultiplier ?? 1.0)
+  if (!snapshot) {
+    return `当前会话 (${scopeId}) 尚未建立群聊水群状态（拟真双态：${effectivePresenceConfig.enabled ? '已开启' : '已关闭'}）。`
+  }
+
+  const probability = snapshot.lurkProbability
+  return [
+    `[当前群水群状态：${snapshot.mode === 'active' ? '活跃水群 (Active)' : '潜水窥屏 (Lurking)'}]`,
+    `- 上次状态变更：${snapshot.lastTransitionReason}`,
+    `- 群聊静默时长：${snapshot.idleMinutes} 分钟（活跃冷群超时：${effectivePresenceConfig.activeIdleTimeoutMinutes} 分钟）`,
+    `- 距上次活跃：${probability.hoursSinceActive} 小时 | 本轮活跃发言数：${snapshot.activeTurns}`,
+    `- 当前潜水单次窥屏概率：${(probability.probability * 100).toFixed(2)}% = 基础 ${(probability.baseProbability * 100).toFixed(0)}% × 时段(${probability.hourMultiplier}) × 星期(${probability.weekdayMultiplier}) × 无聊(${probability.boredomMultiplier}) × 心境(${probability.affectMultiplier})`,
+    `- 判定周期：每 ${effectivePresenceConfig.lurkTickIntervalSec} 秒 | 作息曲线：${effectivePresenceConfig.circadianProfile}`,
+    '用法：lg mode <status|active|lurk|scan>',
+  ].join('\n')
+}
+
+async function handleModelsCommand({ deps }: CommandContext): Promise<string> {
+  try {
+    const models = await deps.driver.listModels({ forceRefresh: true })
+    if (models.length === 0) {
+      return 'agy models 未返回模型列表，请检查 agy-cli 是否已完成登录认证。'
     }
+    return [
+      `原生 agy-cli 可用模型 (${models.length})：`,
+      ...models.slice(0, MAX_MODELS_DISPLAY).map((model) => `- ${model.id}  (${model.label})`),
+    ].join('\n')
+  } catch (error) {
+    return `获取 agy 模型失败：${error instanceof Error ? error.message : String(error)}`
+  }
+}
 
-    if (action === 'reset') {
-      await memory.clearWorkingBuffer(scopeId)
-      return '已清空当前群短期工作记忆缓冲（长期记忆与群友档案已保留）。'
+async function handlePersonaCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { runtime, workspaces } = deps
+  const target = argText.trim()
+  const availablePresets = [
+    ...new Set([...Object.keys(BUILTIN_PERSONA_PRESETS), ...runtime.filePresets.keys()]),
+  ]
+
+  if (!target) {
+    const { persona } = resolveEffectivePersonaAndStyle(runtime, scopeId)
+    return [
+      `当前人设：${persona.name}`,
+      `设定：${persona.description.slice(0, MAX_PERSONA_DESC_PREVIEW)}`,
+      `可用预设：${availablePresets.join('、')}`,
+      '用法：lg persona <预设名> 或 lg persona reset',
+    ].join('\n')
+  }
+
+  if (!workspaces) return '工作区配置管理器尚未初始化，无法保存群人设覆写。'
+
+  if (target === 'reset') {
+    // Only clear persona overrides so per-group style overrides remain intact.
+    workspaces.unsetGroupOverrideField(scopeId, 'persona')
+    await workspaces.flush()
+    return '已恢复当前群聊为默认全局人设。'
+  }
+
+  if (runtime.filePresets.has(target) || target in BUILTIN_PERSONA_PRESETS) {
+    // Clear any stale custom persona fields (e.g. previous inline description) before applying preset.
+    workspaces.unsetGroupOverrideField(scopeId, 'persona')
+    workspaces.setGroupOverride(scopeId, { presetId: target })
+    await workspaces.flush()
+    const { persona } = resolveEffectivePersonaAndStyle(runtime, scopeId)
+    return `已将当前群聊人设切换为「${persona.name}」(预设: ${target})。`
+  }
+
+  workspaces.setGroupOverride(scopeId, { persona: { description: target } })
+  await workspaces.flush()
+  return '已动态更新当前群聊人设描述。'
+}
+
+async function handleStyleCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { runtime, workspaces } = deps
+  const target = argText.trim()
+  const builtinStyleNames = Object.keys(BUILTIN_STYLE_PRESETS)
+
+  if (!target) {
+    const { style } = resolveEffectivePersonaAndStyle(runtime, scopeId)
+    return [
+      `当前语言风格：${style.name}（语气：${style.tone}）`,
+      `内置风格预设：${builtinStyleNames.join('、')}`,
+      '用法：lg style <预设名> 或 lg style <自定义语气描述> 或 lg style reset',
+    ].join('\n')
+  }
+
+  if (!workspaces) return '工作区配置管理器尚未初始化，无法保存群风格覆写。'
+
+  if (target === 'reset') {
+    workspaces.unsetGroupOverrideField(scopeId, 'style')
+    await workspaces.flush()
+    return '已恢复当前群聊为默认语言风格。'
+  }
+
+  if (target in BUILTIN_STYLE_PRESETS) {
+    workspaces.unsetGroupOverrideField(scopeId, 'style')
+    workspaces.setGroupOverride(scopeId, {
+      stylePresetId: target,
+      style: { ...BUILTIN_STYLE_PRESETS[target] },
+    })
+    await workspaces.flush()
+    return `已将当前群聊语言风格切换为「${BUILTIN_STYLE_PRESETS[target].name}」。`
+  }
+
+  workspaces.setGroupOverride(scopeId, { style: { name: '自定义风格', tone: target } })
+  await workspaces.flush()
+  return `已将当前群聊语气基调调整为：${target}`
+}
+
+async function handleLoreCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { lorebook, reloadAssets } = deps
+  const { operation, restText } = parseSubcommandArgs(argText, 'list')
+
+  if (operation === 'list') {
+    const allBooks = lorebook.listBooks()
+    const activeBookIds = new Set(lorebook.getActiveBooksForScope(scopeId).map((book) => book.id))
+    if (allBooks.length === 0) {
+      return '当前未加载任何世界书。可将 SillyTavern 导出的 JSON 放入 lorebooks 目录后执行 `lg lore reload`。'
     }
+    return [
+      `已加载世界书 (${allBooks.length})：`,
+      ...allBooks.map(
+        (book) =>
+          `- ${book.id} (${book.name}, ${book.entries} 词条) ${activeBookIds.has(book.id) ? '[本群已挂载]' : '[未挂载]'}`,
+      ),
+    ].join('\n')
+  }
 
-    return `未知子命令 "${action}"，发送 \`lg help\` 查看帮助。`
-  })
+  if (operation === 'reload') {
+    const counts = await reloadAssets()
+    return `热重载完成：已加载 ${counts.lorebooks} 本世界书、${counts.presets} 份外部人设预设。`
+  }
+
+  if (operation === 'mount' && restText) {
+    return lorebook.mountForGroup(scopeId, restText)
+      ? `已在本群挂载世界书：${restText}`
+      : `未找到世界书 ID：${restText}`
+  }
+
+  if (operation === 'unmount' && restText) {
+    return lorebook.unmountForGroup(scopeId, restText)
+      ? `已在本群卸载世界书：${restText}`
+      : `本群未单独挂载该世界书：${restText}`
+  }
+
+  if (operation === 'test' && restText) {
+    const scanResult = lorebook.scan({ messages: [restText], scopeId, dryRun: true })
+    if (scanResult.activated.length === 0) return '测试文本未触发任何世界书词条。'
+    return [
+      `触发 ${scanResult.activated.length} 条词条（估算 ${scanResult.totalTokens} tokens）：`,
+      ...scanResult.activated.map(
+        (match) =>
+          `- [${match.matchedBy}|${match.entry.position}|order:${match.entry.order}] ${match.entry.comment}`,
+      ),
+    ].join('\n')
+  }
+
+  return '用法：lg lore <list|reload|mount <id>|unmount <id>|test <测试文本>>'
+}
+
+async function handleGlobalMemoryOp(
+  context: CommandContext,
+  globalArgText: string,
+): Promise<string> {
+  const { deps, session, scopeId } = context
+  const { memory, runtime } = deps
+  const { operation, restText } = parseSubcommandArgs(globalArgText, 'list')
+
+  if (operation === 'list' || operation === 'stats') {
+    const [globalItems, globalProfiles] = await Promise.all([
+      memory.listGlobalMemories(),
+      memory.listGlobalProfiles(),
+    ])
+    if (globalItems.length === 0 && globalProfiles.length === 0) {
+      return '全局记忆工作区当前为空（不同群记忆严格隔离，仅极重要或长期强烈印象会上升至此）。'
+    }
+    const lines = [
+      `[全局跨群记忆工作区] 记忆 ${globalItems.length} 条 | 跨群熟人 ${globalProfiles.length} 位`,
+    ]
+    for (const memoryItem of globalItems.slice(0, MAX_MEMORIES_DISPLAY)) {
+      lines.push(formatMemorySummaryLine(memoryItem, memoryItem.memory.promotionReason))
+    }
+    if (globalProfiles.length > 0) {
+      lines.push(
+        `跨群熟人：${globalProfiles
+          .slice(0, MAX_GLOBAL_PROFILES_DISPLAY)
+          .map(
+            (profile) =>
+              `QQ:${profile.userId}${profile.displayName && profile.displayName !== profile.userId ? `(${profile.displayName})` : ''}[熟悉度${Math.round(profile.familiarity)}]`,
+          )
+          .join('、')}`,
+      )
+    }
+    return lines.join('\n')
+  }
+
+  if ((operation === 'add' || operation === 'remember') && restText) {
+    const canonicalUserId = getCanonicalUserId(session, runtime)
+    const createdNode = await memory.addGlobalMemory({
+      summary: restText,
+      sourceGroupId: scopeId,
+      promotionReason: 'manual',
+      importance: MANUAL_MEMORY_IMPORTANCE,
+      participants: canonicalUserId ? [canonicalUserId] : [],
+    })
+    await memory.flushAll()
+    return `已写入全局记忆工作区 [${createdNode.id}]：${createdNode.summary}`
+  }
+
+  if (operation === 'pin' && restText) {
+    const isUpdated = await memory.pinGlobalMemory(restText, true)
+    if (isUpdated) await memory.flushAll()
+    return isUpdated ? `已永久固定全局记忆 ${restText}。` : `未找到全局记忆 ID：${restText}`
+  }
+
+  if (operation === 'forget' && restText) {
+    const isDeleted = await memory.forgetGlobalMemory(restText)
+    if (isDeleted) await memory.flushAll()
+    return isDeleted ? `已遗忘归档全局记忆 ${restText}。` : `未找到全局记忆 ID：${restText}`
+  }
+
+  return '用法：lg memory global <list|add <内容>|pin <id>|forget <id>>'
+}
+
+async function handleMemoryCommand(context: CommandContext): Promise<string> {
+  const { deps, session, scopeId, argText } = context
+  const { memory, runtime } = deps
+  const { operation, restText } = parseSubcommandArgs(argText, 'stats')
+
+  if (operation === 'stats') {
+    const [groupStats, globalStats] = await Promise.all([
+      memory.getStats(scopeId),
+      memory.getGlobalStats(),
+    ])
+    return [
+      `[当前群工作区记忆统计 (${scopeId})]`,
+      `- 短期工作记忆：${groupStats.workingMessages} 条（待提炼 ${groupStats.unconsolidated} 条）`,
+      `- 本群活跃记忆：${groupStats.totalActive} 条（清晰 ${groupStats.vivid} / 模糊 ${groupStats.hazy} / 沉睡 ${groupStats.dormant} / 永久固定 ${groupStats.pinned}）`,
+      `- 已自然遗忘归档：${groupStats.archived} 条 | 群友档案：${groupStats.profiles} 份 | 群梗文化：${groupStats.cultureNotes} 条`,
+      '[全局跨群工作区记忆统计]',
+      `- 全局核心记忆：${globalStats.totalActive} 条（清晰 ${globalStats.vivid} / 模糊 ${globalStats.hazy} / 永久固定 ${globalStats.pinned}） | 跨群熟人档案：${globalStats.profiles} 份`,
+    ].join('\n')
+  }
+
+  if (operation === 'promote' && restText) {
+    const promoted = await memory.promoteMemoryToGlobal(scopeId, restText, 'manual')
+    if (!promoted) return `未在当前群工作区找到记忆 ID：${restText}`
+    await memory.flushAll()
+    return `已将本群记忆 ${restText} 上升至全局记忆工作区 [${promoted.id}]：${promoted.summary}`
+  }
+
+  if (operation === 'global') {
+    return handleGlobalMemoryOp(context, restText)
+  }
+
+  if (operation === 'list') {
+    const memoryItems = await memory.listMemories(scopeId)
+    if (memoryItems.length === 0) return '当前群还没有生成长期记忆。'
+    return [
+      `当前群活跃记忆（按记忆清晰度排序，前 ${MAX_MEMORIES_DISPLAY} 条）：`,
+      ...memoryItems
+        .slice(0, MAX_MEMORIES_DISPLAY)
+        .map((memoryItem) => formatMemorySummaryLine(memoryItem, memoryItem.memory.type)),
+    ].join('\n')
+  }
+
+  if (operation === 'search' && restText) {
+    const canonicalUserId = getCanonicalUserId(session, runtime)
+    const recalled = await memory.recallForContext({
+      groupId: scopeId,
+      queryText: restText,
+      activeUserIds: canonicalUserId ? [canonicalUserId] : [],
+      reinforce: false,
+    })
+    const allRecalled = [...recalled.vivid, ...recalled.hazy, ...recalled.reactivated]
+    if (allRecalled.length === 0) return `没有检索到与「${restText}」相关的记忆。`
+    return [
+      `检索到 ${allRecalled.length} 条相关记忆：`,
+      ...allRecalled.map(
+        (memoryItem) =>
+          `- [${memoryItem.memory.id}|${memoryItem.clarity}${memoryItem.isCueReactivated ? '·唤醒' : ''}] ${
+            memoryItem.clarity === 'hazy' ? memoryItem.memory.gist : memoryItem.memory.summary
+          }`,
+      ),
+    ].join('\n')
+  }
+
+  if (operation === 'remember' && restText) {
+    const canonicalUserId = getCanonicalUserId(session, runtime)
+    const createdNode = await memory.addManualMemory({
+      groupId: scopeId,
+      summary: restText,
+      type: 'fact',
+      importance: MANUAL_MEMORY_IMPORTANCE,
+      isPinned: false,
+      participants: canonicalUserId ? [canonicalUserId] : [],
+    })
+    await memory.flushAll()
+    return `已记下这条记忆 [${createdNode.id}]：${createdNode.summary}`
+  }
+
+  if (operation === 'pin' && restText) {
+    const isUpdated = await memory.pinMemory(scopeId, restText, true)
+    if (isUpdated) await memory.flushAll()
+    return isUpdated
+      ? `已将记忆 ${restText} 设为永久固定（不会自然遗忘）。`
+      : `未找到记忆 ID：${restText}`
+  }
+
+  if (operation === 'forget' && restText) {
+    const isDeleted = await memory.forgetMemory(scopeId, restText)
+    if (isDeleted) await memory.flushAll()
+    return isDeleted ? `已手动遗忘并归档记忆 ${restText}。` : `未找到记忆 ID：${restText}`
+  }
+
+  if (operation === 'consolidate') {
+    const report = await memory.consolidate(scopeId)
+    return `记忆提炼完成：新增 ${report.added} 条，强化合并 ${report.merged} 条，更新覆盖 ${report.superseded} 条，刷新群友档案 ${report.profilesUpdated} 份${report.promotedToGlobal > 0 ? `，上升至全局记忆 ${report.promotedToGlobal} 条` : ''}。`
+  }
+
+  if (operation === 'sweep') {
+    const report = await memory.runForgettingSweep(scopeId)
+    return `遗忘曲线维护完成：清晰 ${report.vivid} / 模糊 ${report.hazy} / 沉睡 ${report.dormant} / 本次自然遗忘 ${report.newlyForgotten} 条。`
+  }
+
+  if (operation === 'profile') {
+    const rawUserId = restText || session.userId || ''
+    const canonicalUserId = rawUserId ? resolveSessionUserId(rawUserId, runtime) : ''
+    const profile = await memory.getMemberProfile(scopeId, canonicalUserId)
+    if (!profile) return `暂无 QQ:${canonicalUserId} 的群友印象档案。`
+    return [
+      `[群友印象：QQ:${profile.userId}]`,
+      `- 用户昵称：${profile.userNick || '（未知）'} | 群昵称：${profile.groupNick || '（无）'}${profile.aliases.length > 0 ? ` | 曾用名：${profile.aliases.join('、')}` : ''}`,
+      `- 熟悉度：${profile.familiarity}/100 | 互动次数：${profile.interactionCount}`,
+      `- 性格印象：${profile.traits.join('、') || '暂无'}`,
+      `- 兴趣偏好：${profile.interests.join('、') || '暂无'}`,
+      `- 已知信息：${profile.notableFacts.join('；') || '暂无'}`,
+    ].join('\n')
+  }
+
+  return '用法：lg memory <stats|list|search <词>|remember <内容>|pin <id>|forget <id>|consolidate|sweep|profile [uid]>'
+}
+
+async function handleStickerCommand({ deps, argText }: CommandContext): Promise<string> {
+  const { stickers } = deps
+  if (!stickers) return '表情包库尚未初始化。'
+
+  const { operation, restText } = parseSubcommandArgs(argText, 'list')
+  if (operation === 'list') {
+    const stickerList = await stickers.list()
+    if (stickerList.length === 0) {
+      return '当前表情包库为空。可在 WebUI「LuckyGemini 工作台 -> 互动与表情包」中上传，或开启自动收集。'
+    }
+    return [
+      `表情包库共 ${stickerList.length} 张（前 ${MAX_STICKERS_DISPLAY} 张）：`,
+      ...stickerList
+        .slice(0, MAX_STICKERS_DISPLAY)
+        .map(
+          (sticker) =>
+            `- [${sticker.id}] ${sticker.name} (${sticker.emotion}) 标签:${sticker.tags.join('/') || '无'} 使用:${sticker.usageCount}次`,
+        ),
+    ].join('\n')
+  }
+  if ((operation === 'del' || operation === 'delete' || operation === 'rm') && restText) {
+    const isRemoved = await stickers.remove(restText)
+    return isRemoved ? `已删除表情包 ${restText}。` : `未找到表情包 ${restText}。`
+  }
+  return '用法：lg sticker <list|del <id>>'
+}
+
+async function handleResetCommand({ deps, scopeId }: CommandContext): Promise<string> {
+  await deps.memory.clearWorkingBuffer(scopeId)
+  return '已清空当前群短期工作记忆缓冲（长期记忆与群友档案已保留）。'
+}
+
+const SUBCOMMAND_HANDLERS: Record<string, SubcommandHandler> = {
+  help: handleHelpCommand,
+  h: handleHelpCommand,
+  status: handleStatusCommand,
+  ws: handleWorkspaceCommand,
+  workspace: handleWorkspaceCommand,
+  group: handleWorkspaceCommand,
+  mood: handleMoodCommand,
+  affect: handleMoodCommand,
+  interest: handleMoodCommand,
+  mode: handleModeCommand,
+  state: handleModeCommand,
+  presence: handleModeCommand,
+  models: handleModelsCommand,
+  persona: handlePersonaCommand,
+  style: handleStyleCommand,
+  lore: handleLoreCommand,
+  memory: handleMemoryCommand,
+  mem: handleMemoryCommand,
+  sticker: handleStickerCommand,
+  stickers: handleStickerCommand,
+  reset: handleResetCommand,
+}
+
+/**
+ * Registers the unified `lg` command family for inspecting and managing LuckyGemini runtime state.
+ */
+export function registerLuckyGeminiCommands(deps: LuckyGeminiCommandDeps): void {
+  deps.ctx
+    .command('lg [subcommand:string] [arg:text]', 'LuckyGemini 状态与管理指令')
+    .action(async ({ session }, subcommand, arg) => {
+      const scopeId = resolveSessionScopeId(session, deps.runtime)
+      const action = (subcommand ?? 'status').trim().toLowerCase()
+      const handler = SUBCOMMAND_HANDLERS[action]
+      if (!handler) {
+        return `未知子命令 "${action}"，发送 \`lg help\` 查看帮助。`
+      }
+      return handler({ deps, session, scopeId, argText: arg ?? '' })
+    })
 }

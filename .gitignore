@@ -1,6 +1,7 @@
 node_modules/
 lib/
 dist/
+*.tgz
 coverage/
 .lucky-gemini-data/
 *.log

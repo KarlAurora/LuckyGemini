@@ -1,7 +1,13 @@
-import { readdir, readFile } from 'node:fs/promises'
-import { extname, join, basename } from 'node:path'
-import type { LanguageStyleConfig, PersonaConfig, PersonaPreset } from './types.js'
+import { loadJsonFilesFromDir } from '../utils/fs.js'
+import type { DialogueExample, LanguageStyleConfig, PersonaConfig, PersonaPreset } from './types.js'
 
+const ST_START_SPLIT_RE = /<START>/i
+const LINE_SPLIT_RE = /\r?\n/
+const ST_USER_LINE_RE = /^(?:\{\{user\}\}|user)\s*[:：]\s*(.+)$/i
+const ST_CHAR_LINE_RE = /^(?:\{\{char\}\}|char|assistant)\s*[:：]\s*(.+)$/i
+const CUSTOM_PRESET_ID = 'custom'
+
+/** Built-in default persona configuration (`莉莉娅`). */
 export const DEFAULT_PERSONA: PersonaConfig = {
   name: '莉莉娅',
   aliases: ['Lillia', '小莉', 'Gemini'],
@@ -19,6 +25,7 @@ export const DEFAULT_PERSONA: PersonaConfig = {
   ],
 }
 
+/** Built-in default casual group chat language style configuration. */
 export const DEFAULT_STYLE: LanguageStyleConfig = {
   name: '群聊自然风',
   tone: '口语化、自然松弛、有呼吸感，像真人在手机上打字聊天',
@@ -34,9 +41,10 @@ export const DEFAULT_STYLE: LanguageStyleConfig = {
     '总而言之',
   ],
   formattingRules: '尽量不用 Markdown 标题和冗长分点列表；除非对方在问技术/教程问题，否则像日常聊天一样简短自然地回复。',
-  antiAiCliché: true,
+  shouldAvoidAiCliche: true,
 }
 
+/** Catalog of built-in language style presets keyed by preset ID. */
 export const BUILTIN_STYLE_PRESETS: Record<string, LanguageStyleConfig> = {
   casual: DEFAULT_STYLE,
   witty: {
@@ -47,7 +55,7 @@ export const BUILTIN_STYLE_PRESETS: Record<string, LanguageStyleConfig> = {
     catchphrases: [],
     avoidPhrases: DEFAULT_STYLE.avoidPhrases,
     formattingRules: '短句为主，节奏利落，可以偶尔用省略号或反问增强语气，不要长篇大论。',
-    antiAiCliché: true,
+    shouldAvoidAiCliche: true,
   },
   gentle: {
     name: '温柔治愈风',
@@ -57,7 +65,7 @@ export const BUILTIN_STYLE_PRESETS: Record<string, LanguageStyleConfig> = {
     catchphrases: [],
     avoidPhrases: DEFAULT_STYLE.avoidPhrases,
     formattingRules: '措辞轻柔自然，适度使用波浪号或温柔的语气词，不要说教。',
-    antiAiCliché: true,
+    shouldAvoidAiCliche: true,
   },
   scholarly: {
     name: '理性考据风',
@@ -67,7 +75,7 @@ export const BUILTIN_STYLE_PRESETS: Record<string, LanguageStyleConfig> = {
     catchphrases: [],
     avoidPhrases: ['作为一名AI', '作为人工智能'],
     formattingRules: '需要解释复杂问题时可适当分段，但仍保持友好对话感，不堆砌套话。',
-    antiAiCliché: true,
+    shouldAvoidAiCliche: true,
   },
   nyan: {
     name: '元气猫娘风',
@@ -77,10 +85,11 @@ export const BUILTIN_STYLE_PRESETS: Record<string, LanguageStyleConfig> = {
     catchphrases: ['喵', '哼哼'],
     avoidPhrases: DEFAULT_STYLE.avoidPhrases,
     formattingRules: '句子轻快，可以自然地在句尾偶尔带一点点语气词（不要每句硬塞），可用少量颜文字。',
-    antiAiCliché: true,
+    shouldAvoidAiCliche: true,
   },
 }
 
+/** Catalog of built-in persona presets keyed by preset ID. */
 export const BUILTIN_PERSONA_PRESETS: Record<string, PersonaPreset> = {
   default: {
     id: 'default',
@@ -115,41 +124,182 @@ export const BUILTIN_PERSONA_PRESETS: Record<string, PersonaPreset> = {
 }
 
 /**
- * Supports loading either native LuckyGemini PersonaPreset JSON or
- * SillyTavern Character Card V2 JSON (`spec === 'chara_card_v2'`).
+ * Transparently migrates legacy `antiAiCliché` fields to `shouldAvoidAiCliche` on style objects.
+ */
+export function normalizeStylePartial(
+  raw: Record<string, unknown> | undefined,
+): { style?: Partial<LanguageStyleConfig>; wasMigrated: boolean } {
+  if (!raw || typeof raw !== 'object') return { style: undefined, wasMigrated: false }
+  const normalized: Record<string, unknown> = { ...raw }
+  let wasMigrated = false
+  if ('antiAiCliché' in normalized) {
+    if (
+      typeof normalized.shouldAvoidAiCliche !== 'boolean' &&
+      typeof normalized.antiAiCliché === 'boolean'
+    ) {
+      normalized.shouldAvoidAiCliche = normalized.antiAiCliché
+    }
+    delete normalized.antiAiCliché
+    wasMigrated = true
+  }
+  return { style: normalized as Partial<LanguageStyleConfig>, wasMigrated }
+}
+
+/**
+ * Resolves effective persona and style by layering base config, global presets,
+ * and optional per-scope workspace overrides.
+ */
+export function resolvePersonaAndStyleLayers(params: {
+  basePersona: PersonaConfig
+  baseStyle: LanguageStyleConfig & { antiAiCliché?: boolean }
+  globalPersonaPresetId?: string
+  globalStylePresetId?: string
+  filePresets: Map<string, PersonaPreset>
+  override?: {
+    presetId?: string
+    stylePresetId?: string
+    persona?: Partial<PersonaConfig>
+    style?: Partial<LanguageStyleConfig> & { antiAiCliché?: boolean }
+  }
+}): { persona: PersonaConfig; style: LanguageStyleConfig } {
+  const normalizedBaseStyle = normalizeStylePartial(
+    params.baseStyle as unknown as Record<string, unknown>,
+  ).style as LanguageStyleConfig
+
+  let persona: PersonaConfig = {
+    name: params.basePersona.name,
+    aliases: [...params.basePersona.aliases],
+    description: params.basePersona.description,
+    personality: params.basePersona.personality,
+    scenario: params.basePersona.scenario,
+    systemPrompt: params.basePersona.systemPrompt,
+    postHistoryInstructions: params.basePersona.postHistoryInstructions,
+    exampleDialogues: [...params.basePersona.exampleDialogues],
+  }
+
+  let style: LanguageStyleConfig = {
+    name: normalizedBaseStyle.name,
+    tone: normalizedBaseStyle.tone,
+    verbosity: normalizedBaseStyle.verbosity,
+    maxCharsHint: normalizedBaseStyle.maxCharsHint,
+    catchphrases: [...normalizedBaseStyle.catchphrases],
+    avoidPhrases: [...normalizedBaseStyle.avoidPhrases],
+    formattingRules: normalizedBaseStyle.formattingRules,
+    shouldAvoidAiCliche: normalizedBaseStyle.shouldAvoidAiCliche ?? true,
+    multiBubbleDelimiter: normalizedBaseStyle.multiBubbleDelimiter || undefined,
+  }
+
+  const applyPresetById = (presetId?: string) => {
+    if (!presetId || presetId === CUSTOM_PRESET_ID) return
+    const preset = params.filePresets.get(presetId) ?? BUILTIN_PERSONA_PRESETS[presetId]
+    if (!preset) return
+    persona = { ...persona, ...preset.persona }
+    if (preset.style) {
+      const { style: cleanPresetStyle } = normalizeStylePartial(
+        preset.style as unknown as Record<string, unknown>,
+      )
+      if (cleanPresetStyle) style = { ...style, ...cleanPresetStyle }
+    }
+  }
+
+  const applyStylePresetById = (stylePresetId?: string) => {
+    if (!stylePresetId || stylePresetId === CUSTOM_PRESET_ID) return
+    const preset = BUILTIN_STYLE_PRESETS[stylePresetId]
+    if (preset) style = { ...style, ...preset }
+  }
+
+  applyPresetById(params.globalPersonaPresetId)
+  applyStylePresetById(params.globalStylePresetId)
+
+  if (params.override) {
+    applyPresetById(params.override.presetId)
+    applyStylePresetById(params.override.stylePresetId)
+    if (params.override.persona) {
+      persona = { ...persona, ...params.override.persona }
+    }
+    if (params.override.style) {
+      const { style: cleanOverrideStyle } = normalizeStylePartial(
+        params.override.style as unknown as Record<string, unknown>,
+      )
+      if (cleanOverrideStyle) style = { ...style, ...cleanOverrideStyle }
+    }
+  }
+
+  return { persona, style }
+}
+
+function parseSillyTavernMesExample(mesExample: string): DialogueExample[] {
+  if (!mesExample.trim()) return []
+  const pairs: DialogueExample[] = []
+  const blocks = mesExample.split(ST_START_SPLIT_RE)
+
+  for (const block of blocks) {
+    const lines = block
+      .split(LINE_SPLIT_RE)
+      .map((line) => line.trim())
+      .filter(Boolean)
+    let pendingUser: string | undefined
+    for (const line of lines) {
+      const userMatch = line.match(ST_USER_LINE_RE)
+      if (userMatch) {
+        pendingUser = userMatch[1].trim()
+        continue
+      }
+      const charMatch = line.match(ST_CHAR_LINE_RE)
+      if (charMatch && pendingUser) {
+        pairs.push({ user: pendingUser, assistant: charMatch[1].trim() })
+        pendingUser = undefined
+      }
+    }
+  }
+
+  return pairs
+}
+
+/**
+ * Parses either a native LuckyGemini `PersonaPreset` JSON object or a
+ * SillyTavern Character Card V2 JSON object (`spec === 'chara_card_v2'`).
  */
 export function normalizePersonaPreset(raw: unknown, fallbackId: string): PersonaPreset | undefined {
   if (!raw || typeof raw !== 'object') return undefined
-  const obj = raw as Record<string, unknown>
+  const rawRecord = raw as Record<string, unknown>
 
   // SillyTavern Character Card V2 format
-  if (obj.spec === 'chara_card_v2' && obj.data && typeof obj.data === 'object') {
-    const data = obj.data as Record<string, unknown>
-    const name = typeof data.name === 'string' && data.name.trim() ? data.name.trim() : fallbackId
+  if (rawRecord.spec === 'chara_card_v2' && rawRecord.data && typeof rawRecord.data === 'object') {
+    const cardData = rawRecord.data as Record<string, unknown>
+    const name = typeof cardData.name === 'string' && cardData.name.trim() ? cardData.name.trim() : fallbackId
     const exampleDialogues = parseSillyTavernMesExample(
-      typeof data.mes_example === 'string' ? data.mes_example : '',
+      typeof cardData.mes_example === 'string' ? cardData.mes_example : '',
     )
     return {
       id: fallbackId,
       label: name,
       persona: {
         name,
-        description: typeof data.description === 'string' ? data.description : '',
-        personality: typeof data.personality === 'string' ? data.personality : '',
-        scenario: typeof data.scenario === 'string' ? data.scenario : '',
-        systemPrompt: typeof data.system_prompt === 'string' ? data.system_prompt : '',
+        aliases: [],
+        description: typeof cardData.description === 'string' ? cardData.description : '',
+        personality: typeof cardData.personality === 'string' ? cardData.personality : '',
+        scenario: typeof cardData.scenario === 'string' ? cardData.scenario : '',
+        systemPrompt: typeof cardData.system_prompt === 'string' ? cardData.system_prompt : '',
         postHistoryInstructions:
-          typeof data.post_history_instructions === 'string' ? data.post_history_instructions : '',
+          typeof cardData.post_history_instructions === 'string'
+            ? cardData.post_history_instructions
+            : '',
         exampleDialogues,
       },
     }
   }
 
   // Native LuckyGemini preset format
-  const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : fallbackId
-  const label = typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : id
-  const persona = (obj.persona && typeof obj.persona === 'object' ? obj.persona : obj) as Partial<PersonaConfig>
-  const style = obj.style && typeof obj.style === 'object' ? (obj.style as Partial<LanguageStyleConfig>) : undefined
+  const id = typeof rawRecord.id === 'string' && rawRecord.id.trim() ? rawRecord.id.trim() : fallbackId
+  const label = typeof rawRecord.label === 'string' && rawRecord.label.trim() ? rawRecord.label.trim() : id
+  const persona = (
+    rawRecord.persona && typeof rawRecord.persona === 'object' ? rawRecord.persona : rawRecord
+  ) as Partial<PersonaConfig>
+  const { style } =
+    rawRecord.style && typeof rawRecord.style === 'object'
+      ? normalizeStylePartial(rawRecord.style as Record<string, unknown>)
+      : { style: undefined }
 
   return {
     id,
@@ -170,51 +320,16 @@ export function normalizePersonaPreset(raw: unknown, fallbackId: string): Person
   }
 }
 
-export function parseSillyTavernMesExample(mesExample: string): Array<{ user: string; assistant: string }> {
-  if (!mesExample.trim()) return []
-  const pairs: Array<{ user: string; assistant: string }> = []
-  const blocks = mesExample.split(/<START>/i)
-  for (const block of blocks) {
-    const lines = block
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean)
-    let pendingUser: string | undefined
-    for (const line of lines) {
-      const userMatch = line.match(/^(?:\{\{user\}\}|user)\s*[:：]\s*(.+)$/i)
-      if (userMatch) {
-        pendingUser = userMatch[1].trim()
-        continue
-      }
-      const charMatch = line.match(/^(?:\{\{char\}\}|char|assistant)\s*[:：]\s*(.+)$/i)
-      if (charMatch && pendingUser) {
-        pairs.push({ user: pendingUser, assistant: charMatch[1].trim() })
-        pendingUser = undefined
-      }
-    }
-  }
-  return pairs
-}
-
+/**
+ * Loads all `.json` persona presets (native or SillyTavern V2 cards) from `dir` into an ID-keyed map.
+ */
 export async function loadPersonaPresetsFromDir(dir: string): Promise<Map<string, PersonaPreset>> {
-  const result = new Map<string, PersonaPreset>()
-  let entries: string[]
-  try {
-    entries = await readdir(dir)
-  } catch {
-    return result
+  const loaded = await loadJsonFilesFromDir(dir, (raw, fallbackId) =>
+    normalizePersonaPreset(raw, fallbackId),
+  )
+  const presetsById = new Map<string, PersonaPreset>()
+  for (const preset of loaded) {
+    presetsById.set(preset.id, preset)
   }
-  for (const file of entries) {
-    if (extname(file).toLowerCase() !== '.json') continue
-    try {
-      const content = await readFile(join(dir, file), 'utf8')
-      const parsed = JSON.parse(content)
-      const id = basename(file, extname(file))
-      const preset = normalizePersonaPreset(parsed, id)
-      if (preset) result.set(preset.id, preset)
-    } catch {
-      // ignore malformed preset file
-    }
-  }
-  return result
+  return presetsById
 }
