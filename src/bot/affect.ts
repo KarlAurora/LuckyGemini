@@ -658,6 +658,46 @@ function normalizePersistedAffectState(parsed: Record<string, unknown>): Persist
     }
   }
 
+  const validReflectionSources = new Set<AffectReflectionEntry['source']>([
+    'chat',
+    'memory_review',
+    'event',
+    'drift',
+    'manual',
+  ])
+  const sanitizedReflections: AffectReflectionEntry[] = []
+  if (Array.isArray(parsed.recentReflections)) {
+    for (const rawEntry of parsed.recentReflections) {
+      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue
+      const entry = rawEntry as Record<string, unknown>
+      if (typeof entry.thought !== 'string' || typeof entry.timestamp !== 'number') continue
+      const source = validReflectionSources.has(entry.source as AffectReflectionEntry['source'])
+        ? (entry.source as AffectReflectionEntry['source'])
+        : 'chat'
+      sanitizedReflections.push({
+        timestamp: entry.timestamp,
+        source,
+        ...(typeof entry.scopeId === 'string' ? { scopeId: entry.scopeId } : {}),
+        thought: entry.thought,
+        ...(Array.isArray(entry.memoryIds)
+          ? { memoryIds: entry.memoryIds.filter((id): id is string => typeof id === 'string') }
+          : {}),
+        ...(typeof entry.groupMoodDelta === 'number' && Number.isFinite(entry.groupMoodDelta)
+          ? { groupMoodDelta: entry.groupMoodDelta }
+          : {}),
+        ...(typeof entry.groupInterestDelta === 'number' && Number.isFinite(entry.groupInterestDelta)
+          ? { groupInterestDelta: entry.groupInterestDelta }
+          : {}),
+        ...(typeof entry.globalMoodDelta === 'number' && Number.isFinite(entry.globalMoodDelta)
+          ? { globalMoodDelta: entry.globalMoodDelta }
+          : {}),
+        ...(typeof entry.globalInterestDelta === 'number' && Number.isFinite(entry.globalInterestDelta)
+          ? { globalInterestDelta: entry.globalInterestDelta }
+          : {}),
+      })
+    }
+  }
+
   return {
     version: 1,
     global: {
@@ -667,9 +707,7 @@ function normalizePersistedAffectState(parsed: Record<string, unknown>): Persist
       updatedAt: typeof globalRaw.updatedAt === 'number' ? globalRaw.updatedAt : Date.now(),
     },
     groups,
-    recentReflections: Array.isArray(parsed.recentReflections)
-      ? (parsed.recentReflections as AffectReflectionEntry[])
-      : [],
+    recentReflections: sanitizedReflections,
   }
 }
 
@@ -891,14 +929,24 @@ export class AffectManager {
   }
 
   /**
-   * Synchronously computes the effective frequency multiplier for a group using cached state.
-   * Returns 1.0 if disabled or state not yet loaded.
+   * Synchronously computes the effective frequency multiplier for a group using cached state
+   * without mutating persisted state in-place. Returns 1.0 if disabled or state not yet loaded.
    */
   getCachedFrequencyMultiplier(scopeId?: string, nowMs = Date.now()): number {
     const effectiveConfig = this.getConfig(scopeId)
     if (!effectiveConfig.enabled || !this.state) return 1.0
-    this.applyDriftToState(this.state, nowMs, scopeId)
-    return this.buildViewSync(this.state, scopeId).frequencyMultiplier
+    const clonedGroups: Record<string, GroupAffectState> = {}
+    if (scopeId && this.state.groups[scopeId]) {
+      clonedGroups[scopeId] = { ...this.state.groups[scopeId] }
+    }
+    const ephemeralState: PersistedAffectState = {
+      version: this.state.version,
+      global: { ...this.state.global },
+      groups: clonedGroups,
+      recentReflections: this.state.recentReflections,
+    }
+    this.applyDriftToState(ephemeralState, nowMs, scopeId)
+    return this.buildViewSync(ephemeralState, scopeId).frequencyMultiplier
   }
 
   /**

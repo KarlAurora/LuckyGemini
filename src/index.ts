@@ -686,6 +686,7 @@ export function apply(
       rng,
       presence,
       affect,
+      (scopeId) => handler.tryAcquireScopeLock(scopeId),
     )
     eventHandler.register()
   })

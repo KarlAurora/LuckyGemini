@@ -35,7 +35,7 @@ const DEFAULT_SPEAKER_NAME = '群友'
 const QQ_OPENID_HEX_REGEX = /^[0-9A-F]{32}$/i
 const LG_COMMAND_PREFIX_REGEX = /^[!/／]?\s*lg(?:\s|$)/i
 const IMAGE_REF_PATTERN =
-  /图|截图|照片|表情包|画|转发|聊天记录|记录|总结|分析|看.{0,4}(?:这|那|上|刚)|评价|什么意思|怎么看/
+  /这张图|那张图|上图|配图|原图|看图|发图|截图|照片|表情包|画的|转发的|聊天记录|看看这|看看那|怎么看这|什么意思|评价一下/
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g
 const BRACKET_WRAPPER_REGEX = /^\[|\]$/g
 const INLINE_BRACKET_TAG_REGEX = /\[[^\]]+\]/g
@@ -93,11 +93,42 @@ interface ExplicitTriggerMatch {
 }
 
 function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
-  if (!map.has(key) && map.size >= maxSize) {
+  if (map.has(key)) {
+    map.delete(key)
+  } else if (map.size >= maxSize) {
     const oldestKey = map.keys().next().value
     if (oldestKey !== undefined) map.delete(oldestKey)
   }
   map.set(key, value)
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const ASCII_WORD_NAME_RE = /^[a-z0-9_-]+$/i
+
+function matchesPersonaNameMention(rawText: string, personaName: string): boolean {
+  const name = personaName.trim()
+  if (!name) return false
+  const lowerText = rawText.toLowerCase()
+  const lowerName = name.toLowerCase()
+
+  if (ASCII_WORD_NAME_RE.test(name)) {
+    const pattern = new RegExp(`(?<![a-z0-9_])${escapeRegExp(lowerName)}(?![a-z0-9_])`, 'i')
+    return pattern.test(rawText)
+  }
+
+  // Single-character CJK names/aliases must be addressed explicitly (exact or delimited),
+  // rather than matching every message containing that character as a substring.
+  if ([...name].length < 2) {
+    const trimmed = rawText.trim()
+    if (trimmed === name) return true
+    const delimited = new RegExp(`(?:^|[\\s,，。！？!?@、:：])${escapeRegExp(name)}(?:$|[\\s,，。！？!?、:：])`)
+    return delimited.test(trimmed)
+  }
+
+  return lowerText.includes(lowerName)
 }
 
 function getPersonaNames(persona: Pick<PersonaConfig, 'name' | 'aliases'>): string[] {
@@ -314,12 +345,15 @@ export class GroupChatHandler {
 
   private readonly lastReplyAt = new Map<string, number>()
   private readonly busyScopes = new Set<string>()
+  private readonly scopeLockTokens = new Map<string, symbol>()
   private readonly hasUnreadInActive = new Set<string>()
   private readonly pendingActiveBatches = new Map<string, PendingActiveBatch>()
   private readonly recentMediaCache = new Map<string, RecentGroupMedia[]>()
   private readonly recentForwardCache = new Map<string, RecentGroupForward[]>()
   private readonly recentIngressFingerprints = new Map<string, { at: number; botSid: string }>()
   private readonly pipelineDeps: ChatScanPipelineDeps
+  private isDisposed = false
+  private disposeAbortController = new AbortController()
 
   constructor(
     private readonly ctx: Context,
@@ -351,6 +385,9 @@ export class GroupChatHandler {
       stickers: this.stickers,
       affect: this.affect,
       busyScopes: this.busyScopes,
+      tryAcquireScopeLock: (scopeId) => this.tryAcquireScopeLock(scopeId),
+      isDisposed: () => this.isDisposed,
+      getAbortSignal: () => this.disposeAbortController.signal,
       hasUnreadInActive: this.hasUnreadInActive,
       resolveScopeConfig: (scopeId) => this.resolveScopeConfig(scopeId),
       collectMediaForMessages: (scopeId, messages) => this.collectMediaForMessages(scopeId, messages),
@@ -396,9 +433,28 @@ export class GroupChatHandler {
   }
 
   /**
-   * Cancels all pending active batch timers and clears transient unread flags.
+   * Synchronously acquires a token-guarded per-scope lock shared across scans and events.
+   * Returns a release callback when acquired, or `undefined` if the scope is already busy.
+   */
+  tryAcquireScopeLock(scopeId: string): (() => void) | undefined {
+    if (this.scopeLockTokens.has(scopeId)) return undefined
+    const token = Symbol(scopeId)
+    this.scopeLockTokens.set(scopeId, token)
+    this.busyScopes.add(scopeId)
+    return () => {
+      if (this.scopeLockTokens.get(scopeId) === token) {
+        this.scopeLockTokens.delete(scopeId)
+        this.busyScopes.delete(scopeId)
+      }
+    }
+  }
+
+  /**
+   * Cancels all pending active batch timers, aborts in-flight scans, and clears transient unread flags.
    */
   dispose(): void {
+    this.isDisposed = true
+    this.disposeAbortController.abort(new Error('GroupChatHandler disposed'))
     for (const batch of this.pendingActiveBatches.values()) {
       clearTimeout(batch.timer)
     }
@@ -491,6 +547,7 @@ export class GroupChatHandler {
 
     const results: Array<{ scopeId: string; outcome: ScanOutcome }> = []
     for (const { record } of candidates) {
+      if (this.isDisposed) break
       const outcome = await executeLurkScanTurn(this.pipelineDeps, record, nowMs)
       results.push({ scopeId: record.scopeId, outcome })
     }
@@ -829,18 +886,21 @@ export class GroupChatHandler {
     // Passively sense group atmosphere & update per-group + global mood/interest.
     if (!session.isDirect && this.affect && scopeCfg.affect.enabled) {
       const personaNames = getPersonaNames(scopeCfg.persona)
-      const lowerContent = observedContent.toLowerCase()
       const hasPersonaMention =
         Boolean(session.stripped.atSelf) ||
-        personaNames.some((name) => lowerContent.includes(name.toLowerCase()))
-      await this.affect.observeGroupMessage({
-        scopeId,
-        groupName,
-        content: observedContent,
-        mentionsPersona: hasPersonaMention,
-        personaKeywords: personaNames,
-        nowMs: messageTimestamp,
-      })
+        personaNames.some((name) => matchesPersonaNameMention(observedContent, name))
+      try {
+        await this.affect.observeGroupMessage({
+          scopeId,
+          groupName,
+          content: observedContent,
+          mentionsPersona: hasPersonaMention,
+          personaKeywords: personaNames,
+          nowMs: messageTimestamp,
+        })
+      } catch (error) {
+        this.ctx.logger('lucky-gemini').warn(`Failed updating affect state for ${scopeId}:`, error)
+      }
     }
   }
 
@@ -1152,9 +1212,8 @@ export class GroupChatHandler {
     }
 
     if (chatCfg.replyOnNameMention) {
-      const lowerText = rawText.toLowerCase()
       for (const name of getPersonaNames(persona)) {
-        if (lowerText.includes(name.toLowerCase())) {
+        if (matchesPersonaNameMention(rawText, name)) {
           return {
             isMatched: true,
             reason: 'name_mention',
@@ -1197,7 +1256,7 @@ export class GroupChatHandler {
     const lowerText = rawText.toLowerCase()
     if (chatCfg.replyOnNameMention) {
       for (const name of getPersonaNames(persona)) {
-        if (lowerText.includes(name.toLowerCase())) {
+        if (matchesPersonaNameMention(rawText, name)) {
           return { shouldReply: true, isExplicit: true, cleanInput: rawText }
         }
       }

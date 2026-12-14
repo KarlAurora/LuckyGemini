@@ -459,7 +459,12 @@ export class GroupPresenceManager {
    * Transitions a group back into `lurking` state.
    * Preserves `lastActiveAt` if already lurking so boredom accumulation is not accidentally reset.
    */
-  enterLurking(scopeId: string, reason: string, nowMs = Date.now()): GroupPresenceRecord | undefined {
+  enterLurking(
+    scopeId: string,
+    reason: string,
+    nowMs = Date.now(),
+    options: { advanceScanWatermark?: boolean } = {},
+  ): GroupPresenceRecord | undefined {
     const record = this.groups.get(scopeId)
     if (!record) return undefined
     const wasActive = record.mode === 'active'
@@ -468,7 +473,9 @@ export class GroupPresenceManager {
     if (wasActive) {
       record.lastActiveAt = nowMs
     }
-    record.lastScanAt = Math.max(record.lastScanAt, nowMs)
+    if (options.advanceScanWatermark !== false) {
+      record.lastScanAt = Math.max(record.lastScanAt, nowMs)
+    }
     record.consecutiveSilentScans = 0
     record.lastTransitionReason = reason
     record.lastTransitionAt = nowMs
@@ -526,7 +533,9 @@ export class GroupPresenceManager {
     const groupConfig = this.getConfig(scopeId)
     const timeoutMs = Math.max(1, groupConfig.activeIdleTimeoutMinutes) * MS_PER_MINUTE
     if (nowMs - getLastActivityAt(record) >= timeoutMs) {
-      this.enterLurking(scopeId, 'idle_timeout', nowMs)
+      // Do not push `lastScanAt` to `nowMs` here: the message that triggered idle-expiration
+      // check may have a timestamp <= nowMs and must remain visible to the next lurking scan.
+      this.enterLurking(scopeId, 'idle_timeout', nowMs, { advanceScanWatermark: false })
       return true
     }
     return false

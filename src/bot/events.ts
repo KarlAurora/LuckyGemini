@@ -16,11 +16,13 @@ import {
 } from './actions.js'
 import type { AffectConfig, AffectManager, EffectiveAffectView } from './affect.js'
 import {
+  formatSpokenSummaryForMemory,
   isGroupAllowedByConfig,
   observeBotSelfMessage,
   resolveParticipantFromRoster,
   sendBubbleStickers,
   sleep,
+  splitBubbleTextForDelivery,
   type ParticipantRosterEntry,
 } from './chat-delivery.js'
 import {
@@ -266,6 +268,18 @@ function buildEventParticipantRoster(
   return roster
 }
 
+const MAX_EVENT_COOLDOWN_SCOPES = 200
+
+function setBoundedTimestamp(map: Map<string, number>, key: string, value: number): void {
+  if (map.has(key)) {
+    map.delete(key)
+  } else if (map.size >= MAX_EVENT_COOLDOWN_SCOPES) {
+    const oldestKey = map.keys().next().value
+    if (oldestKey !== undefined) map.delete(oldestKey)
+  }
+  map.set(key, value)
+}
+
 /**
  * Handles non-message interactive events: QQ Poke (戳一戳) and Emoji Reactions (贴表情).
  */
@@ -283,7 +297,14 @@ export class BotEventHandler {
     private readonly rng: () => number = Math.random,
     private readonly presence?: GroupPresenceManager,
     private readonly affect?: AffectManager,
+    private readonly tryAcquireScopeLock?: (scopeId: string) => (() => void) | undefined,
   ) {}
+
+  /** Clears per-scope cooldown entries when a group workspace is deleted or merged. */
+  clearScopeCaches(scopeId: string): void {
+    this.lastPokeAt.delete(scopeId)
+    this.lastReactionAt.delete(scopeId)
+  }
 
   /**
    * Registers the `bot/event` listener handling QQ poke and emoji reaction events.
@@ -464,19 +485,26 @@ export class BotEventHandler {
     for (const bubble of actions.bubbles) {
       const cleanedText = cleanModelReply(bubble.text, personaName)
       if (cleanedText) {
-        if (bubbleIndex > 0 && delayMs > 0) {
-          await sleep(delayMs)
-        }
-        const elements = renderBubbleElements(cleanedText, {
-          supportsFace,
-          resolveAtTarget: (query) => resolveParticipantFromRoster(query, roster),
-        })
-        if (elements.length > 0) {
-          const sentMessages = await session.bot.sendMessage(channelId, elements)
-          const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
-          if (sentId) sentMessageIds.push(sentId)
-          spokenSummaries.push(cleanedText)
-          bubbleIndex++
+        const chunks = splitBubbleTextForDelivery(cleanedText)
+        for (const chunkText of chunks) {
+          if (bubbleIndex > 0 && delayMs > 0) {
+            await sleep(delayMs)
+          }
+          const elements = renderBubbleElements(chunkText, {
+            supportsFace,
+            resolveAtTarget: (query) => resolveParticipantFromRoster(query, roster),
+          })
+          if (elements.length > 0) {
+            try {
+              const sentMessages = await session.bot.sendMessage(channelId, elements)
+              const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
+              if (sentId) sentMessageIds.push(sentId)
+              spokenSummaries.push(formatSpokenSummaryForMemory(chunkText, roster))
+              bubbleIndex++
+            } catch {
+              // Isolate individual bubble send failure
+            }
+          }
         }
       }
 
@@ -525,6 +553,12 @@ export class BotEventHandler {
     const { session, resolvedScope, actorIdentity, actorDisplay, nowMs } = params
     const { scopeId, canonicalActorId, scopeChat, scopePresence, scopeAffect } = resolvedScope
 
+    // Participate in the shared per-scope lock so event replies never race with group chat scans.
+    const releaseLock = this.tryAcquireScopeLock ? this.tryAcquireScopeLock(scopeId) : undefined
+    if (this.tryAcquireScopeLock && !releaseLock) {
+      return
+    }
+
     try {
       const { persona, style } = resolveEffectivePersonaAndStyle(this.runtime, scopeId)
       const latestRecentMessages = await this.memory.getRecentWorkingMessages(
@@ -545,7 +579,10 @@ export class BotEventHandler {
         nowMs,
       })
       const stickerCatalog = scopeChat.allowModelStickers
-        ? await this.stickers.buildCatalogPrompt(EVENT_STICKER_CATALOG_LIMIT)
+        ? await this.stickers.buildCatalogPrompt(EVENT_STICKER_CATALOG_LIMIT).catch((err) => {
+            this.ctx.logger('lucky-gemini').warn('Sticker catalog unavailable in event reply:', err)
+            return ''
+          })
         : ''
       const supportsNativeFace = Boolean(session.bot.features?.includes('message.face'))
       const effectiveAffect =
@@ -647,6 +684,8 @@ export class BotEventHandler {
       this.ctx
         .logger('lucky-gemini')
         .warn(`Failed to respond to ${params.eventKind} event:`, error)
+    } finally {
+      releaseLock?.()
     }
   }
 
@@ -658,7 +697,7 @@ export class BotEventHandler {
     const nowMs = Date.now()
     const lastPokedAt = this.lastPokeAt.get(resolvedScope.scopeId) ?? 0
     if (nowMs - lastPokedAt < resolvedScope.scopeChat.pokeCooldownMs) return
-    this.lastPokeAt.set(resolvedScope.scopeId, nowMs)
+    setBoundedTimestamp(this.lastPokeAt, resolvedScope.scopeId, nowMs)
 
     const { actorIdentity, actorDisplay } = this.enrichActorIdentity(
       poke,
@@ -780,7 +819,7 @@ export class BotEventHandler {
       return
     }
 
-    this.lastReactionAt.set(resolvedScope.scopeId, nowMs)
+    setBoundedTimestamp(this.lastReactionAt, resolvedScope.scopeId, nowMs)
 
     await this.runEventReplyPipeline({
       session,

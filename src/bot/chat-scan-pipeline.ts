@@ -28,9 +28,12 @@ import type { AffectManager } from './affect.js'
 import {
   buildParticipantRoster,
   deliverAutonomousActions,
+  formatSpokenSummaryForMemory,
   inferParticipantIdsForSummary,
+  MAX_CHAT_STICKERS_PER_TURN,
   observeBotSelfMessage,
   resolveParticipantFromRoster,
+  splitBubbleTextForDelivery,
   type ParticipantRosterEntry,
 } from './chat-delivery.js'
 import type { ChatRuntimeState } from './chat-handler.js'
@@ -86,6 +89,9 @@ export interface ChatScanPipelineDeps {
   stickers?: StickerManager
   affect?: AffectManager
   busyScopes: Set<string>
+  tryAcquireScopeLock?: (scopeId: string) => (() => void) | undefined
+  isDisposed?: () => boolean
+  getAbortSignal?: () => AbortSignal | undefined
   hasUnreadInActive: Set<string>
   resolveScopeConfig: (scopeId?: string) => ResolvedWorkspaceConfig
   collectMediaForMessages: (scopeId: string, messages: WorkingMessage[]) => IncomingMediaRef[]
@@ -216,6 +222,35 @@ export function buildPromptCapabilities(params: {
   }
 }
 
+function acquirePipelineScopeLock(
+  deps: ChatScanPipelineDeps,
+  scopeId: string,
+): (() => void) | undefined {
+  if (deps.tryAcquireScopeLock) {
+    return deps.tryAcquireScopeLock(scopeId)
+  }
+  if (deps.busyScopes.has(scopeId)) return undefined
+  deps.busyScopes.add(scopeId)
+  return () => {
+    deps.busyScopes.delete(scopeId)
+  }
+}
+
+async function safeBuildStickerCatalogPrompt(
+  stickers: StickerManager | undefined,
+  enabled: boolean,
+  limit: number,
+  onWarn: (message: string, error: unknown) => void,
+): Promise<string> {
+  if (!enabled || !stickers) return ''
+  try {
+    return await stickers.buildCatalogPrompt(limit)
+  } catch (error) {
+    onWarn('Sticker catalog unavailable, continuing without stickers:', error)
+    return ''
+  }
+}
+
 /**
  * Executes the LLM turn, parses structured action tags, and applies any `[[affect:...]]` self-feedback.
  */
@@ -225,6 +260,7 @@ export async function runLlmAndApplyMetaActions(params: {
   enableWebSearch: boolean
   prompt: string
   stagedDir?: string
+  signal?: AbortSignal
   multiBubbleDelimiter?: string
   affect?: AffectManager
   isAffectEnabled: boolean
@@ -236,6 +272,7 @@ export async function runLlmAndApplyMetaActions(params: {
     model: params.model || undefined,
     enableWebSearch: params.enableWebSearch,
     ...(params.stagedDir ? { addDirs: [params.stagedDir] } : {}),
+    ...(params.signal ? { signal: params.signal } : {}),
   })
 
   const actions = parseModelActions(llmResult.text, {
@@ -290,43 +327,47 @@ export async function executeLurkScanTurn(
   record: GroupPresenceRecord,
   nowMs: number,
 ): Promise<ScanOutcome> {
-  if (deps.busyScopes.has(record.scopeId)) {
+  if (deps.isDisposed?.()) {
+    return createSkippedScanOutcome(record.mode, 'disposed')
+  }
+  // Acquire the per-scope lock synchronously BEFORE any await to eliminate TOCTOU races.
+  const releaseLock = acquirePipelineScopeLock(deps, record.scopeId)
+  if (!releaseLock) {
     return createSkippedScanOutcome(record.mode, 'busy')
   }
 
-  const scopeCfg = deps.resolveScopeConfig(record.scopeId)
-  const workingMessages = await deps.memory.getRecentWorkingMessages(record.scopeId)
-  const shortContext = selectLurkShortContext(
-    workingMessages,
-    record.lastScanAt,
-    nowMs,
-    scopeCfg.presence,
-  )
-  const hasRecentHumanMessages = shortContext.some((message) => !message.isBot)
-  const effectiveAffect =
-    deps.affect && scopeCfg.affect.enabled
-      ? await deps.affect.getEffectiveView(record.scopeId, nowMs)
-      : undefined
-  const isTooDownToRevive = Boolean(
-    effectiveAffect &&
-      effectiveAffect.effectiveMood < LOW_AFFECT_COLD_REVIVE_THRESHOLD &&
-      effectiveAffect.effectiveInterest < LOW_AFFECT_COLD_REVIVE_THRESHOLD,
-  )
-  const canColdRevive =
-    !hasRecentHumanMessages &&
-    !isTooDownToRevive &&
-    deps.presence.canColdRevive(record.scopeId, nowMs)
-
-  if (!hasRecentHumanMessages && !canColdRevive) {
-    deps.presence.markScanned(record.scopeId, nowMs)
-    return createSkippedScanOutcome(
-      'lurking',
-      isTooDownToRevive ? 'low_mood_skip_cold_revive' : 'no_new_messages_and_not_cold',
-    )
-  }
-
-  deps.busyScopes.add(record.scopeId)
   try {
+    const scopeCfg = deps.resolveScopeConfig(record.scopeId)
+    const workingMessages = await deps.memory.getRecentWorkingMessages(record.scopeId)
+    const shortContext = selectLurkShortContext(
+      workingMessages,
+      record.lastScanAt,
+      nowMs,
+      scopeCfg.presence,
+    )
+    const hasRecentHumanMessages = shortContext.some((message) => !message.isBot)
+    const effectiveAffect =
+      deps.affect && scopeCfg.affect.enabled
+        ? await deps.affect.getEffectiveView(record.scopeId, nowMs)
+        : undefined
+    const isTooDownToRevive = Boolean(
+      effectiveAffect &&
+        effectiveAffect.effectiveMood < LOW_AFFECT_COLD_REVIVE_THRESHOLD &&
+        effectiveAffect.effectiveInterest < LOW_AFFECT_COLD_REVIVE_THRESHOLD,
+    )
+    const canColdRevive =
+      !hasRecentHumanMessages &&
+      !isTooDownToRevive &&
+      deps.presence.canColdRevive(record.scopeId, nowMs)
+
+    if (!hasRecentHumanMessages && !canColdRevive) {
+      deps.presence.markScanned(record.scopeId, nowMs)
+      return createSkippedScanOutcome(
+        'lurking',
+        isTooDownToRevive ? 'low_mood_skip_cold_revive' : 'no_new_messages_and_not_cold',
+      )
+    }
+
     const { persona, style } = scopeCfg
     const isColdGroup = !hasRecentHumanMessages && canColdRevive
     const indexedMessages: PromptMessageRef[] = isColdGroup
@@ -385,10 +426,12 @@ export async function executeLurkScanTurn(
 
     try {
       const supportsNativeFace = Boolean(record.bot.features?.includes('message.face'))
-      const stickerCatalog =
-        scopeCfg.chat.allowModelStickers && deps.stickers
-          ? await deps.stickers.buildCatalogPrompt(LURK_STICKER_CATALOG_LIMIT)
-          : ''
+      const stickerCatalog = await safeBuildStickerCatalogPrompt(
+        deps.stickers,
+        scopeCfg.chat.allowModelStickers,
+        LURK_STICKER_CATALOG_LIMIT,
+        (msg, err) => deps.ctx.logger('lucky-gemini').warn(msg, err),
+      )
 
       const participants = buildParticipantRoster(
         isColdGroup ? workingMessages.slice(-COLD_GROUP_ROSTER_SLICE) : shortContext,
@@ -441,6 +484,7 @@ export async function executeLurkScanTurn(
         enableWebSearch: deps.runtime.config.agy.enableWebSearch,
         prompt: assembledPrompt.prompt,
         stagedDir: stagedMedia?.dir,
+        signal: deps.getAbortSignal?.(),
         multiBubbleDelimiter: style.multiBubbleDelimiter,
         affect: deps.affect,
         isAffectEnabled: scopeCfg.affect.enabled,
@@ -448,11 +492,14 @@ export async function executeLurkScanTurn(
         groupName: record.groupName,
       })
 
+      if (deps.isDisposed?.()) {
+        return createSkippedScanOutcome(record.mode, 'disposed')
+      }
+
       const latestMessageTimestamp = shortContext.reduce(
         (maxTimestamp, message) => Math.max(maxTimestamp, message.timestamp),
         0,
       )
-      deps.presence.markScanned(record.scopeId, Math.max(nowMs, latestMessageTimestamp))
 
       await promoteGlobalMemories({
         memory: deps.memory,
@@ -473,6 +520,10 @@ export async function executeLurkScanTurn(
         memory: deps.memory,
         stickers: deps.stickers,
       })
+
+      if (actions.isSilent || delivered.hasSpoken || !delivered.hasDeliveryFailure) {
+        deps.presence.markScanned(record.scopeId, Math.max(nowMs, latestMessageTimestamp))
+      }
 
       if (delivered.hasSpoken) {
         const hasEnteredActive = !actions.shouldLeaveActive
@@ -510,8 +561,10 @@ export async function executeLurkScanTurn(
     deps.ctx.logger('lucky-gemini').warn(`Lurking scan failed for ${record.scopeId}:`, error)
     return createSkippedScanOutcome(record.mode, 'error')
   } finally {
-    deps.busyScopes.delete(record.scopeId)
-    deps.drainUnreadActiveScan(record.scopeId)
+    releaseLock()
+    if (!deps.isDisposed?.()) {
+      deps.drainUnreadActiveScan(record.scopeId)
+    }
   }
 }
 
@@ -532,12 +585,15 @@ export async function executeActiveScanTurn(
     notifyErrorOnExplicit?: boolean
   },
 ): Promise<ScanOutcome> {
-  if (deps.busyScopes.has(record.scopeId)) {
+  if (deps.isDisposed?.()) {
+    return createSkippedScanOutcome(record.mode, 'disposed')
+  }
+  const releaseLock = acquirePipelineScopeLock(deps, record.scopeId)
+  if (!releaseLock) {
     deps.hasUnreadInActive.add(record.scopeId)
     return createSkippedScanOutcome(record.mode, 'busy')
   }
 
-  deps.busyScopes.add(record.scopeId)
   const nowMs = options.nowMs
 
   try {
@@ -618,10 +674,12 @@ export async function executeActiveScanTurn(
 
     try {
       const supportsNativeFace = Boolean(record.bot.features?.includes('message.face'))
-      const stickerCatalog =
-        scopeCfg.chat.allowModelStickers && deps.stickers
-          ? await deps.stickers.buildCatalogPrompt(ACTIVE_STICKER_CATALOG_LIMIT)
-          : ''
+      const stickerCatalog = await safeBuildStickerCatalogPrompt(
+        deps.stickers,
+        scopeCfg.chat.allowModelStickers,
+        ACTIVE_STICKER_CATALOG_LIMIT,
+        (msg, err) => deps.ctx.logger('lucky-gemini').warn(msg, err),
+      )
       const participants = buildParticipantRoster(fullHistory, recalledMemories.profiles)
       const silenceMinutes = Math.max(0, (nowMs - record.lastGroupMessageAt) / MS_PER_MINUTE)
       const effectiveAffect =
@@ -667,6 +725,7 @@ export async function executeActiveScanTurn(
         enableWebSearch: deps.runtime.config.agy.enableWebSearch,
         prompt: assembledPrompt.prompt,
         stagedDir: stagedMedia?.dir,
+        signal: deps.getAbortSignal?.(),
         multiBubbleDelimiter: style.multiBubbleDelimiter,
         affect: deps.affect,
         isAffectEnabled: scopeCfg.affect.enabled,
@@ -674,11 +733,14 @@ export async function executeActiveScanTurn(
         groupName: record.groupName,
       })
 
+      if (deps.isDisposed?.()) {
+        return createSkippedScanOutcome(record.mode, 'disposed')
+      }
+
       const latestMessageTimestamp = fullHistory.reduce(
         (maxTimestamp, message) => Math.max(maxTimestamp, message.timestamp),
         0,
       )
-      deps.presence.markScanned(record.scopeId, Math.max(nowMs, latestMessageTimestamp))
 
       await promoteGlobalMemories({
         memory: deps.memory,
@@ -701,6 +763,10 @@ export async function executeActiveScanTurn(
         defaultMessageId: options.triggerMessageId,
         defaultUserId: options.triggerUserId,
       })
+
+      if (actions.isSilent || delivered.hasSpoken || !delivered.hasDeliveryFailure) {
+        deps.presence.markScanned(record.scopeId, Math.max(nowMs, latestMessageTimestamp))
+      }
 
       if (delivered.hasSpoken) {
         deps.presence.recordBotMessage(record.scopeId, Date.now())
@@ -769,8 +835,10 @@ export async function executeActiveScanTurn(
     }
     return createSkippedScanOutcome(record.mode, 'error')
   } finally {
-    deps.busyScopes.delete(record.scopeId)
-    deps.drainUnreadActiveScan(record.scopeId)
+    releaseLock()
+    if (!deps.isDisposed?.()) {
+      deps.drainUnreadActiveScan(record.scopeId)
+    }
   }
 }
 
@@ -859,10 +927,12 @@ export async function executeDirectReplyTurn(
 
   const scopeCfg = deps.resolveScopeConfig(params.scopeId)
   const supportsNativeFace = Boolean(params.session.bot.features?.includes('message.face'))
-  const stickerCatalog =
-    scopeCfg.chat.allowModelStickers && deps.stickers
-      ? await deps.stickers.buildCatalogPrompt(DIRECT_STICKER_CATALOG_LIMIT)
-      : ''
+  const stickerCatalog = await safeBuildStickerCatalogPrompt(
+    deps.stickers,
+    scopeCfg.chat.allowModelStickers,
+    DIRECT_STICKER_CATALOG_LIMIT,
+    (msg, err) => deps.ctx.logger('lucky-gemini').warn(msg, err),
+  )
 
   try {
     const effectiveAffect =
@@ -909,12 +979,15 @@ export async function executeDirectReplyTurn(
       enableWebSearch: deps.runtime.config.agy.enableWebSearch,
       prompt: assembledPrompt.prompt,
       stagedDir: stagedMedia?.dir,
+      signal: deps.getAbortSignal?.(),
       multiBubbleDelimiter: params.style.multiBubbleDelimiter,
       affect: deps.affect,
       isAffectEnabled: scopeCfg.affect.enabled,
       scopeId: params.scopeId,
       groupName: params.groupName,
     })
+
+    if (deps.isDisposed?.()) return
 
     const executedReactions: string[] = []
     if (scopeCfg.chat.allowModelReactions && actions.reactions.length > 0) {
@@ -937,22 +1010,30 @@ export async function executeDirectReplyTurn(
 
     const replyText = actions.isSilent ? '' : cleanModelReply(actions.cleanText, params.persona.name)
     let firstSentMessageId: string | undefined
+    const spokenMemoryChunks: string[] = []
 
     if (replyText) {
       const cleanedBubbles = actions.bubbles
         .map((bubble) => cleanModelReply(bubble.text, params.persona.name))
         .filter(Boolean)
-      const effectiveBubbles = cleanedBubbles.length > 0 ? cleanedBubbles : [replyText]
+        .flatMap((bubbleText) => splitBubbleTextForDelivery(bubbleText))
+      const effectiveBubbles =
+        cleanedBubbles.length > 0 ? cleanedBubbles : splitBubbleTextForDelivery(replyText)
 
       if (effectiveBubbles.length === 1) {
         const fragment = renderBubbleElements(effectiveBubbles[0], {
           supportsFace: supportsNativeFace,
           resolveAtTarget: resolveDirectAtTarget,
         })
-        const sentMessages = scopeCfg.chat.quoteReply
-          ? await params.session.reply(fragment)
-          : await params.session.send(fragment)
-        firstSentMessageId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
+        try {
+          const sentMessages = scopeCfg.chat.quoteReply
+            ? await params.session.reply(fragment)
+            : await params.session.send(fragment)
+          firstSentMessageId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
+          spokenMemoryChunks.push(formatSpokenSummaryForMemory(effectiveBubbles[0], roster))
+        } catch {
+          // Preserve turn completion on single-bubble delivery failure
+        }
       } else {
         const delayMs = scopeCfg.chat.multiBubbleDelayMs
         for (let index = 0; index < effectiveBubbles.length; index++) {
@@ -960,37 +1041,51 @@ export async function executeDirectReplyTurn(
             supportsFace: supportsNativeFace,
             resolveAtTarget: resolveDirectAtTarget,
           })
-          const sentMessages =
-            index === 0 && scopeCfg.chat.quoteReply
-              ? await params.session.reply(fragment)
-              : await params.session.sendQueued(fragment, delayMs)
-          if (!firstSentMessageId && sentMessages?.[0]?.id) {
-            firstSentMessageId = String(sentMessages[0].id)
+          try {
+            const sentMessages =
+              index === 0 && scopeCfg.chat.quoteReply
+                ? await params.session.reply(fragment)
+                : await params.session.sendQueued(fragment, delayMs)
+            if (!firstSentMessageId && sentMessages?.[0]?.id) {
+              firstSentMessageId = String(sentMessages[0].id)
+            }
+            spokenMemoryChunks.push(formatSpokenSummaryForMemory(effectiveBubbles[index], roster))
+          } catch {
+            // Continue sending remaining bubbles even if one fails
           }
         }
       }
     }
 
     const sentStickers: string[] = []
+    const usedStickerIds: string[] = []
     if (!actions.isSilent && scopeCfg.chat.allowModelStickers && actions.stickers.length > 0 && deps.stickers) {
       for (const stickerQuery of actions.stickers) {
+        if (sentStickers.length >= MAX_CHAT_STICKERS_PER_TURN) break
         const matchedSticker = await deps.stickers.findBestMatch(stickerQuery)
         if (!matchedSticker) continue
         const dataUrl = await deps.stickers.readStickerDataUrl(matchedSticker.id)
         if (!dataUrl) continue
-        const sentMessages = replyText
-          ? await params.session.sendQueued(h.image(dataUrl), DIRECT_STICKER_QUEUE_DELAY_MS)
-          : await params.session.send(h.image(dataUrl))
-        if (!firstSentMessageId && sentMessages?.[0]?.id) {
-          firstSentMessageId = String(sentMessages[0].id)
+        try {
+          const sentMessages = replyText
+            ? await params.session.sendQueued(h.image(dataUrl), DIRECT_STICKER_QUEUE_DELAY_MS)
+            : await params.session.send(h.image(dataUrl))
+          if (!firstSentMessageId && sentMessages?.[0]?.id) {
+            firstSentMessageId = String(sentMessages[0].id)
+          }
+          sentStickers.push(stickerQuery)
+          usedStickerIds.push(matchedSticker.id)
+        } catch {
+          // Continue on single sticker send error
         }
-        sentStickers.push(stickerQuery)
-        await deps.stickers.recordUsage(matchedSticker.id)
+      }
+      if (usedStickerIds.length > 0) {
+        await deps.stickers.recordUsageBatch(usedStickerIds).catch(() => {})
       }
     }
 
     const memorySummary = [
-      replyText,
+      ...spokenMemoryChunks,
       ...sentStickers.map((sticker) => `[发表情包:${sticker}]`),
       ...executedReactions.map((emoji) => `[贴表情:${emoji}]`),
     ]

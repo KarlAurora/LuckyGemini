@@ -19,9 +19,59 @@ import type { StickerManager } from './stickers.js'
 const MAX_PARTICIPANT_ROSTER_SIZE = 16
 const MAX_STICKER_BUBBLE_DELAY_MS = 500
 const MIN_SUMMARY_NAME_MATCH_LENGTH = 2
+export const MAX_CHAT_STICKERS_PER_TURN = 2
+export const MAX_BUBBLE_TEXT_CHARS = 1500
 const LEADING_HASH_REGEX = /^#/
 const LEADING_AT_REGEX = /^@/
 const SUMMARY_USER_ID_PATTERN = /(?:QQ|qq|uid)\s*[:：]\s*([A-Za-z0-9_-]+)/g
+const INLINE_AT_TAG_REGEX = /\[\[\s*at\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+const INLINE_FACE_TAG_REGEX = /\[\[\s*face\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+
+/**
+ * Splits overly long bubble text along natural boundaries so platform message length limits
+ * do not abort the entire turn.
+ */
+export function splitBubbleTextForDelivery(text: string, maxChars = MAX_BUBBLE_TEXT_CHARS): string[] {
+  const trimmed = text.trim()
+  if (!trimmed) return []
+  if (trimmed.length <= maxChars) return [trimmed]
+
+  const chunks: string[] = []
+  let remaining = trimmed
+  while (remaining.length > maxChars) {
+    let splitAt = remaining.lastIndexOf('\n', maxChars)
+    if (splitAt < Math.floor(maxChars * 0.5)) {
+      splitAt = remaining.lastIndexOf('。', maxChars)
+    }
+    if (splitAt < Math.floor(maxChars * 0.5)) {
+      splitAt = maxChars
+    } else {
+      splitAt += 1
+    }
+    const piece = remaining.slice(0, splitAt).trim()
+    if (piece) chunks.push(piece)
+    remaining = remaining.slice(splitAt).trim()
+  }
+  if (remaining) chunks.push(remaining)
+  return chunks
+}
+
+/**
+ * Renders inline `[[at:...]]` and `[[face:...]]` action tags into human-readable chat notation
+ * before saving the bot's own reply into working memory so prompts do not echo raw control tags.
+ */
+export function formatSpokenSummaryForMemory(
+  text: string,
+  roster: ParticipantRosterEntry[],
+): string {
+  return text
+    .replace(INLINE_AT_TAG_REGEX, (_, target: string) => {
+      const resolved = resolveParticipantFromRoster(target, roster)
+      return resolved ? `@${resolved.name ?? resolved.userId}` : `@${target.trim()}`
+    })
+    .replace(INLINE_FACE_TAG_REGEX, (_, face: string) => `[QQ表情:${face.trim()}]`)
+    .trim()
+}
 
 /**
  * Participant entry in a turn's mention/poke/memory-attribution roster.
@@ -39,6 +89,7 @@ export interface ParticipantRosterEntry {
  */
 export interface AutonomousDeliveryResult {
   hasSpoken: boolean
+  hasDeliveryFailure: boolean
   sentMessageIds: string[]
   executedReactions: string[]
 }
@@ -249,8 +300,9 @@ export async function sendBubbleStickers(params: {
 }> {
   const sentMessageIds: string[] = []
   const spokenSummaries: string[] = []
+  const usedStickerIds: string[] = []
   let { sentStickersCount, bubbleIndex } = params
-  const cap = params.maxTotalStickers
+  const cap = params.maxTotalStickers ?? MAX_CHAT_STICKERS_PER_TURN
 
   for (const stickerQuery of params.stickerQueries) {
     if (cap !== undefined && sentStickersCount >= cap) break
@@ -261,13 +313,21 @@ export async function sendBubbleStickers(params: {
     if (bubbleIndex > 0) {
       await sleep(Math.min(MAX_STICKER_BUBBLE_DELAY_MS, Math.max(0, params.delayMs)))
     }
-    const sentMessages = await params.bot.sendMessage(params.channelId, h.image(dataUrl))
-    const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
-    if (sentId) sentMessageIds.push(sentId)
-    spokenSummaries.push(`[发表情包:${stickerQuery}]`)
-    await params.stickers.recordUsage(matchedSticker.id)
-    sentStickersCount++
-    bubbleIndex++
+    try {
+      const sentMessages = await params.bot.sendMessage(params.channelId, h.image(dataUrl))
+      const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
+      if (sentId) sentMessageIds.push(sentId)
+      spokenSummaries.push(`[发表情包:${stickerQuery}]`)
+      usedStickerIds.push(matchedSticker.id)
+      sentStickersCount++
+      bubbleIndex++
+    } catch {
+      // Continue delivering remaining actions even if a single sticker upload fails
+    }
+  }
+
+  if (usedStickerIds.length > 0) {
+    await params.stickers.recordUsageBatch(usedStickerIds).catch(() => {})
   }
 
   return { sentMessageIds, spokenSummaries, sentStickersCount, bubbleIndex }
@@ -368,6 +428,7 @@ export async function deliverAutonomousActions(params: {
   const delayMs = Math.max(0, chatCfg.multiBubbleDelayMs)
   let bubbleIndex = 0
   let sentStickersCount = 0
+  let hasDeliveryFailure = false
 
   if (!actions.isSilent) {
     for (const bubble of actions.bubbles) {
@@ -378,20 +439,28 @@ export async function deliverAutonomousActions(params: {
         : undefined
 
       if (cleanedText) {
-        if (bubbleIndex > 0 && delayMs > 0) {
-          await sleep(delayMs)
-        }
-        const elements = renderBubbleElements(cleanedText, {
-          supportsFace: supportsNativeFace,
-          quoteMessageId,
-          resolveAtTarget: (query) => resolveParticipantFromRoster(query, roster),
-        })
-        if (elements.length > 0) {
-          const sentMessages = await record.bot.sendMessage(record.channelId, elements)
-          const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
-          if (sentId) sentMessageIds.push(sentId)
-          spokenSummaries.push(cleanedText)
-          bubbleIndex++
+        const textChunks = splitBubbleTextForDelivery(cleanedText)
+        for (let chunkIdx = 0; chunkIdx < textChunks.length; chunkIdx++) {
+          const chunkText = textChunks[chunkIdx]
+          if (bubbleIndex > 0 && delayMs > 0) {
+            await sleep(delayMs)
+          }
+          const elements = renderBubbleElements(chunkText, {
+            supportsFace: supportsNativeFace,
+            quoteMessageId: chunkIdx === 0 ? quoteMessageId : undefined,
+            resolveAtTarget: (query) => resolveParticipantFromRoster(query, roster),
+          })
+          if (elements.length > 0) {
+            try {
+              const sentMessages = await record.bot.sendMessage(record.channelId, elements)
+              const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
+              if (sentId) sentMessageIds.push(sentId)
+              spokenSummaries.push(formatSpokenSummaryForMemory(chunkText, roster))
+              bubbleIndex++
+            } catch {
+              hasDeliveryFailure = true
+            }
+          }
         }
       }
 
@@ -401,6 +470,7 @@ export async function deliverAutonomousActions(params: {
           channelId: record.channelId,
           stickers: params.stickers,
           stickerQueries: bubble.stickers,
+          maxTotalStickers: MAX_CHAT_STICKERS_PER_TURN,
           sentStickersCount,
           bubbleIndex,
           delayMs,
@@ -435,5 +505,5 @@ export async function deliverAutonomousActions(params: {
     })
   }
 
-  return { hasSpoken, sentMessageIds, executedReactions }
+  return { hasSpoken, hasDeliveryFailure, sentMessageIds, executedReactions }
 }

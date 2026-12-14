@@ -118,20 +118,26 @@ export class StickerManager {
 
   private async ensureLoaded(): Promise<void> {
     if (this.isLoaded) return
-    // Memoize the cold-start load promise so concurrent callers do not clobber each other.
+    // Memoize the cold-start load promise so concurrent callers do not clobber each other;
+    // clear the memoized promise on failure so transient disk errors never permanently poison replies.
     if (!this.loadPromise) {
       this.loadPromise = (async () => {
-        const dir = await this.ensureDir()
-        const indexPath = join(dir, STICKER_INDEX_FILENAME)
         try {
-          const parsed = JSON.parse(await readFile(indexPath, 'utf8')) as StickerIndexFile
-          if (parsed && Array.isArray(parsed.stickers)) {
-            this.stickers = parsed.stickers
+          const dir = await this.ensureDir()
+          const indexPath = join(dir, STICKER_INDEX_FILENAME)
+          try {
+            const parsed = JSON.parse(await readFile(indexPath, 'utf8')) as StickerIndexFile
+            if (parsed && Array.isArray(parsed.stickers)) {
+              this.stickers = parsed.stickers
+            }
+          } catch {
+            this.stickers = []
           }
-        } catch {
-          this.stickers = []
+          this.isLoaded = true
+        } catch (error) {
+          this.loadPromise = undefined
+          throw error
         }
-        this.isLoaded = true
       })()
     }
     await this.loadPromise
@@ -329,11 +335,25 @@ export class StickerManager {
    * Increments usage count for a sticker and persists the updated index.
    */
   async recordUsage(id: string): Promise<void> {
+    await this.recordUsageBatch([id])
+  }
+
+  /**
+   * Increments usage counts for one or more stickers and persists the index once.
+   */
+  async recordUsageBatch(ids: string[]): Promise<void> {
+    if (ids.length === 0) return
     await this.ensureLoaded()
-    const entry = this.stickers.find((sticker) => sticker.id === id)
-    if (!entry) return
-    entry.usageCount++
-    await this.persistIndex()
+    let updated = false
+    for (const id of ids) {
+      const entry = this.stickers.find((sticker) => sticker.id === id)
+      if (!entry) continue
+      entry.usageCount++
+      updated = true
+    }
+    if (updated) {
+      await this.persistIndex()
+    }
   }
 
   /**
