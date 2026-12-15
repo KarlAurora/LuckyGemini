@@ -148,7 +148,16 @@ export type {
 } from './bot/affect.js'
 export { GroupChatHandler } from './bot/chat-handler.js'
 export type { ScanOutcome } from './bot/chat-handler.js'
-export { BotEventHandler, detectPokeEvent, detectReactionEvent } from './bot/events.js'
+export {
+  BotEventHandler,
+  detectPokeEvent,
+  detectReactionEvent,
+  parseNTGroupNudge,
+  parseNTFriendNudge,
+} from './bot/events.js'
+export type { NTFriendNudgePayload, NTGroupNudgePayload } from './bot/events.js'
+export { getQQInternal, isNTQQPlatform } from './bot/platform.js'
+export type { NTQQNativeGroups, QQInternalApi } from './bot/platform.js'
 export { resolveEmojiSpec, describeEmojiId, QQ_EMOJI_CATALOG } from './bot/emoji-catalog.js'
 
 /** Optional dependency overrides and test hooks accepted by `apply()`. */

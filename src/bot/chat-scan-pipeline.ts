@@ -1,4 +1,4 @@
-import { h, internalOf, type Context, type Session } from '@luckylillia/plugin-sdk'
+import { h, type Context, type Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
@@ -25,6 +25,7 @@ import {
   type ParsedModelActions,
 } from './actions.js'
 import type { AffectManager } from './affect.js'
+import { getQQInternal } from './platform.js'
 import {
   buildParticipantRoster,
   deliverAutonomousActions,
@@ -147,7 +148,7 @@ export function createSkippedScanOutcome(
 export function buildMediaResolveFileId(
   bot: Session['bot'],
 ): ((fileId: string) => Promise<ResolvedFileResult | undefined>) | undefined {
-  const internal = internalOf(bot, 'luckylillia')
+  const internal = getQQInternal(bot)
   if (!internal || (!internal.getImage && !internal.getFile)) return undefined
 
   return async (fileId: string) => {

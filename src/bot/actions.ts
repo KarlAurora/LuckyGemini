@@ -1,7 +1,8 @@
-import { h, internalOf, type Bot } from '@luckylillia/plugin-sdk'
+import { h, type Bot } from '@luckylillia/plugin-sdk'
 import { dedupeWithLimit } from '../utils/collections.js'
 import type { ModelAffectFeedback } from './affect.js'
 import { QQ_EMOJI_CATALOG, resolveEmojiSpec } from './emoji-catalog.js'
+import { getQQInternal } from './platform.js'
 
 const MAX_VIBE_CHARS = 24
 const MAX_THOUGHT_CHARS = 80
@@ -540,8 +541,8 @@ export async function executeBotReaction(params: {
   const emojiId = spec?.id ?? emojiInput.trim()
   if (!emojiId) return { ok: false }
 
-  // Prefer LuckyLillia QQ native `setMsgEmojiLike` when on luckylillia platform
-  const internal = internalOf(bot, 'luckylillia')
+  // Prefer NTQQ / OneBot11 `setMsgEmojiLike` when on NTQQ (`ntqq` or legacy `luckylillia`)
+  const internal = getQQInternal(bot)
   if (internal?.setMsgEmojiLike) {
     try {
       await internal.setMsgEmojiLike({
@@ -566,8 +567,14 @@ export async function executeBotReaction(params: {
   return { ok: false, emojiId, emojiName: spec?.name }
 }
 
+function isNTQQNativeErrorResult(result: unknown): boolean {
+  if (!result || typeof result !== 'object') return false
+  const errorCode = (result as { errorCode?: unknown }).errorCode
+  return typeof errorCode === 'number' && errorCode !== 0
+}
+
 /**
- * Pokes a user back in group or private chat using LuckyLillia internal APIs.
+ * Pokes a user back in group or private chat using NTQQ native or OneBot-compatible internal APIs.
  */
 export async function executeBotPoke(params: {
   bot: Bot
@@ -575,10 +582,37 @@ export async function executeBotPoke(params: {
   guildId?: string
   isDirect?: boolean
 }): Promise<boolean> {
-  const internal = internalOf(params.bot, 'luckylillia')
+  const internal = getQQInternal(params.bot)
   if (!internal) return false
 
   const isGroupPoke = !params.isDirect && Boolean(params.guildId)
+  const numericUserId = Number(params.userId)
+  const numericGuildId = isGroupPoke ? Number(params.guildId) : Number.NaN
+
+  // 1. Prefer LLBot 9.0.12+ NTQQ native capability groups (`internal.groups.sendGroupNudge` / `internal.friends.sendFriendNudge`)
+  if (
+    isGroupPoke &&
+    internal.groups?.sendGroupNudge &&
+    Number.isFinite(numericGuildId) &&
+    Number.isFinite(numericUserId)
+  ) {
+    try {
+      const result = await internal.groups.sendGroupNudge(numericGuildId, numericUserId)
+      if (!isNTQQNativeErrorResult(result)) return true
+    } catch {
+      // Fall through to OneBot-compatible poke methods
+    }
+  }
+  if (!isGroupPoke && internal.friends?.sendFriendNudge && Number.isFinite(numericUserId)) {
+    try {
+      const result = await internal.friends.sendFriendNudge(numericUserId, false)
+      if (!isNTQQNativeErrorResult(result)) return true
+    } catch {
+      // Fall through to OneBot-compatible poke methods
+    }
+  }
+
+  // 2. Fallback to OneBot-compatible root methods (`groupPoke` / `friendPoke` / `sendPoke`)
   try {
     if (isGroupPoke && internal.groupPoke) {
       await internal.groupPoke({ group_id: params.guildId!, user_id: params.userId })

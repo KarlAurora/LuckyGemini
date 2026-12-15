@@ -1,6 +1,7 @@
-import { internalOf, type Session } from '@luckylillia/plugin-sdk'
+import type { Bot, Session } from '@luckylillia/plugin-sdk'
 import type { UserIdentity, WorkingMessage } from '../memory/types.js'
 import { unwrapOneBotPayload } from '../utils/collections.js'
+import { getQQInternal } from './platform.js'
 
 const IDENTITY_CACHE_TTL_MS = 5 * 60_000
 const MAX_IDENTITY_CACHE_SIZE = 500
@@ -209,17 +210,17 @@ export function getCachedIdentity(
   return entry.identity
 }
 
-async function lookupRemoteSessionIdentity(params: {
-  session: Session
+async function lookupRemoteUserIdentity(params: {
+  bot: Bot
   guildId?: string
   rawUserId: string
   userNick: string
   groupNick: string
   hasExplicitEmptyGroupNick: boolean
 }): Promise<{ userNick: string; groupNick: string }> {
-  const { session, guildId, rawUserId, hasExplicitEmptyGroupNick } = params
+  const { bot, guildId, rawUserId, hasExplicitEmptyGroupNick } = params
   let { userNick, groupNick } = params
-  const internal = internalOf(session.bot, 'luckylillia')
+  const internal = getQQInternal(bot)
 
   const isMissingGroupNick = () => Boolean(guildId) && !groupNick && !hasExplicitEmptyGroupNick
 
@@ -240,9 +241,9 @@ async function lookupRemoteSessionIdentity(params: {
     }
   }
 
-  if (guildId && (!userNick || isMissingGroupNick()) && session.bot.getGuildMember) {
+  if (guildId && (!userNick || isMissingGroupNick()) && bot.getGuildMember) {
     try {
-      const member = await session.bot.getGuildMember(guildId, rawUserId)
+      const member = await bot.getGuildMember(guildId, rawUserId)
       if (!userNick) userNick = cleanIdentityString(member?.user?.name ?? member?.user?.nick)
       if (!groupNick) groupNick = cleanIdentityString(member?.nick)
     } catch {
@@ -260,9 +261,9 @@ async function lookupRemoteSessionIdentity(params: {
     }
   }
 
-  if (!userNick && session.bot.getUser) {
+  if (!userNick && bot.getUser) {
     try {
-      const user = await session.bot.getUser(rawUserId)
+      const user = await bot.getUser(rawUserId)
       userNick = cleanIdentityString(user?.name ?? user?.nick)
     } catch {
       // Unobtainable userNick remains empty
@@ -270,6 +271,50 @@ async function lookupRemoteSessionIdentity(params: {
   }
 
   return { userNick, groupNick }
+}
+
+/**
+ * Resolves triple identity for a user from a `Bot` handle (used by non-session events
+ * such as NTQQ `nt/group-nudge` / `nt/friend-nudge` that only carry raw QQ UINs).
+ * Never throws; any unobtainable field stays `""`.
+ */
+export async function resolveBotUserIdentity(params: {
+  bot: Bot
+  guildId?: string
+  rawUserId: string
+  canonicalUserId?: string
+  userNick?: string
+  groupNick?: string
+  allowRemoteLookup?: boolean
+  nowMs?: number
+}): Promise<UserIdentity> {
+  const nowMs = params.nowMs ?? Date.now()
+  const userId = cleanIdentityString(params.canonicalUserId ?? params.rawUserId)
+  if (!userId) return { userId: '', userNick: '', groupNick: '' }
+
+  const guildId = params.guildId ? cleanIdentityString(params.guildId) || undefined : undefined
+  const cached = getCachedIdentity(guildId, userId, nowMs)
+  let userNick = cleanIdentityString(params.userNick) || cached?.userNick || ''
+  let groupNick = guildId ? cleanIdentityString(params.groupNick) || cached?.groupNick || '' : ''
+
+  const shouldLookupRemote =
+    params.allowRemoteLookup !== false && (!userNick || (Boolean(guildId) && !groupNick))
+  if (shouldLookupRemote) {
+    const lookedUp = await lookupRemoteUserIdentity({
+      bot: params.bot,
+      guildId,
+      rawUserId: cleanIdentityString(params.rawUserId) || userId,
+      userNick,
+      groupNick,
+      hasExplicitEmptyGroupNick: false,
+    })
+    userNick = lookedUp.userNick
+    groupNick = lookedUp.groupNick
+  }
+
+  const resolved: UserIdentity = { userId, userNick, groupNick }
+  rememberCachedIdentity(guildId, resolved, nowMs)
+  return resolved
 }
 
 /**
@@ -312,8 +357,8 @@ export async function resolveSessionIdentity(
     (!userNick || (Boolean(guildId) && !groupNick && !hasExplicitEmptyGroupNick))
 
   if (shouldLookupRemote) {
-    const lookedUp = await lookupRemoteSessionIdentity({
-      session,
+    const lookedUp = await lookupRemoteUserIdentity({
+      bot: session.bot,
       guildId,
       rawUserId: cleanIdentityString(session.userId ?? baseIdentity.userId),
       userNick,

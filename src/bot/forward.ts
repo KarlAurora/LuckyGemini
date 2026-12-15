@@ -1,4 +1,4 @@
-import { h, internalOf, type Bot, type NeutralResource } from '@luckylillia/plugin-sdk'
+import { h, type Bot, type NeutralResource } from '@luckylillia/plugin-sdk'
 import type { IncomingMediaRef } from '../media/staging.js'
 import type { UserIdentity } from '../memory/types.js'
 import { unwrapOneBotPayload } from '../utils/collections.js'
@@ -9,6 +9,7 @@ import {
   getPreferredDisplayName,
   hasAnyIdentityField,
 } from './identity.js'
+import { getQQInternal } from './platform.js'
 
 const QQ_STICKER_SUBTYPES = new Set([1, 2, 11])
 const EPOCH_MS_THRESHOLD = 1e12
@@ -610,7 +611,7 @@ async function fetchAndUnpackForwardViaInternal(params: {
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
 }): Promise<boolean> {
-  const internal = internalOf(params.bot, 'luckylillia')
+  const internal = getQQInternal(params.bot)
   if (!internal?.getForwardMsg) return false
 
   let response: unknown
@@ -668,7 +669,7 @@ async function fetchRemoteQuote(params: {
   }
 
   if (fetchedElements.length === 0) {
-    const internal = internalOf(params.bot, 'luckylillia')
+    const internal = getQQInternal(params.bot)
     if (internal?.getMsg) {
       try {
         const response = await internal.getMsg({ message_id: params.quoteId })
