@@ -244,8 +244,13 @@ function detectAvailableSections(sections: LuckyGeminiBackupSections): BackupSec
 
 function sanitizeExportConfig(config: Config, includeSecrets: boolean): Config {
   const cloned = structuredClone(config)
-  if (!includeSecrets && cloned.openaiBridge) {
-    cloned.openaiBridge.apiKey = ''
+  if (!includeSecrets) {
+    if (cloned.openaiBridge) {
+      cloned.openaiBridge.apiKey = ''
+    }
+    if (cloned.bilibili) {
+      cloned.bilibili.sessdata = ''
+    }
   }
   return cloned
 }
@@ -281,19 +286,28 @@ export function resolveImportedConfig(
     lorebook: mergeConfigSection(currentConfig.lorebook, incoming.lorebook),
     memory: mergeConfigSection(currentConfig.memory, incoming.memory),
     openaiBridge: mergeConfigSection(currentConfig.openaiBridge, incoming.openaiBridge),
+    bilibili: mergeConfigSection(currentConfig.bilibili, incoming.bilibili),
   }
 
-  // Keep existing local OpenAI bridge API key when the backup omitted secrets.
+  // Keep existing local secrets when the backup omitted them.
   const incomingBridge = isPlainObject(incoming.openaiBridge) ? incoming.openaiBridge : undefined
   const incomingApiKey = typeof incomingBridge?.apiKey === 'string' ? incomingBridge.apiKey : ''
   if (!incomingApiKey && currentConfig.openaiBridge.apiKey) {
     ;(mergedRaw.openaiBridge as Record<string, unknown>).apiKey = currentConfig.openaiBridge.apiKey
+  }
+  const incomingBili = isPlainObject(incoming.bilibili) ? incoming.bilibili : undefined
+  const incomingSessdata = typeof incomingBili?.sessdata === 'string' ? incomingBili.sessdata : ''
+  if (!incomingSessdata && currentConfig.bilibili?.sessdata) {
+    ;(mergedRaw.bilibili as Record<string, unknown>).sessdata = currentConfig.bilibili.sessdata
   }
 
   if (preserveLocalPaths) {
     ;(mergedRaw.agy as Record<string, unknown>).binaryPath = currentConfig.agy.binaryPath
     ;(mergedRaw.persona as Record<string, unknown>).presetsDir = currentConfig.persona.presetsDir
     ;(mergedRaw.lorebook as Record<string, unknown>).lorebooksDir = currentConfig.lorebook.lorebooksDir
+    if (currentConfig.bilibili?.ffmpegPath) {
+      ;(mergedRaw.bilibili as Record<string, unknown>).ffmpegPath = currentConfig.bilibili.ffmpegPath
+    }
   }
 
   return Config(mergedRaw as unknown as Config)
@@ -412,7 +426,11 @@ export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | st
       (isPlainObject(sections.config) &&
         isPlainObject(sections.config.openaiBridge) &&
         typeof sections.config.openaiBridge.apiKey === 'string' &&
-        sections.config.openaiBridge.apiKey.trim().length > 0),
+        sections.config.openaiBridge.apiKey.trim().length > 0) ||
+      (isPlainObject(sections.config) &&
+        isPlainObject(sections.config.bilibili) &&
+        typeof sections.config.bilibili.sessdata === 'string' &&
+        sections.config.bilibili.sessdata.trim().length > 0),
   )
   const includesStickers = Boolean(
     Array.isArray(sections.stickers) && sections.stickers.length > 0,

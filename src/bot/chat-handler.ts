@@ -3,6 +3,11 @@ import { h, type Context, type Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
+import {
+  DEFAULT_BILIBILI_CONFIG,
+  extractBilibiliLinks,
+  type BilibiliVideoCache,
+} from '../media/bilibili.js'
 import type { IncomingMediaRef, MediaStager } from '../media/staging.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import type { UserIdentity, WorkingMessage } from '../memory/types.js'
@@ -366,6 +371,7 @@ export class GroupChatHandler {
     private readonly rng: () => number = Math.random,
     presenceManager?: GroupPresenceManager,
     private readonly affect?: AffectManager,
+    private readonly bilibiliCache?: BilibiliVideoCache,
   ) {
     this.presence =
       presenceManager ??
@@ -382,6 +388,7 @@ export class GroupChatHandler {
       memory: this.memory,
       presence: this.presence,
       mediaStager: this.mediaStager,
+      bilibiliCache: this.bilibiliCache,
       stickers: this.stickers,
       affect: this.affect,
       busyScopes: this.busyScopes,
@@ -410,6 +417,7 @@ export class GroupChatHandler {
       hasOverride: false,
       overrideKeys: [],
       chat: this.runtime.config.chat,
+      bilibili: { ...DEFAULT_BILIBILI_CONFIG, ...(this.runtime.config.bilibili ?? {}) },
       presence: this.runtime.config.presence,
       affect: this.runtime.config.affect,
       memory: this.runtime.config.memory,
@@ -471,6 +479,7 @@ export class GroupChatHandler {
     this.lastReplyAt.delete(scopeId)
     this.recentMediaCache.delete(scopeId)
     this.recentForwardCache.delete(scopeId)
+    void this.bilibiliCache?.clearScopeSightings(scopeId).catch(() => {})
   }
 
   /**
@@ -637,6 +646,7 @@ export class GroupChatHandler {
     if (
       !richContent.text &&
       richContent.media.length === 0 &&
+      richContent.cardLinks.length === 0 &&
       !richContent.forwardTranscript &&
       !richContent.quoteText
     ) {
@@ -691,6 +701,24 @@ export class GroupChatHandler {
       scopeCfg,
     })
 
+    // Background parse & cache any Bilibili video links / QQ mini-program cards for on-demand multimodal recall.
+    if (scopeCfg.bilibili.enabled && this.bilibiliCache) {
+      const bilibiliLinks = extractBilibiliLinks({
+        text: richContent.text,
+        quoteText: richContent.quoteText,
+        forwardTranscript: richContent.forwardTranscript,
+        cardLinks: richContent.cardLinks,
+      })
+      if (bilibiliLinks.length > 0) {
+        this.bilibiliCache.enqueueBackgroundResolve(bilibiliLinks, {
+          scopeId,
+          messageId: session.messageId,
+          sharedBy: speakerName,
+          nowMs: messageTimestamp,
+        })
+      }
+    }
+
     // Branch A: Private / Direct Chat OR Legacy Mode (`presence.enabled === false`)
     if (session.isDirect || !scopeCfg.presence.enabled) {
       return this.handleDirectOrLegacyMessage({
@@ -701,6 +729,7 @@ export class GroupChatHandler {
         senderIdentity,
         speakerName,
         richContent,
+        quoteId,
         effectiveMedia,
         effectiveForwardTranscript,
         scopeCfg,
@@ -926,6 +955,7 @@ export class GroupChatHandler {
     senderIdentity: UserIdentity
     speakerName: string
     richContent: ExtractedMessageContent
+    quoteId?: string
     effectiveMedia: IncomingMediaRef[]
     effectiveForwardTranscript?: string
     scopeCfg: ResolvedWorkspaceConfig
@@ -938,6 +968,7 @@ export class GroupChatHandler {
       senderIdentity,
       speakerName,
       richContent,
+      quoteId,
       effectiveMedia,
       effectiveForwardTranscript,
       scopeCfg,
@@ -970,6 +1001,7 @@ export class GroupChatHandler {
         cleanInput: trigger.cleanInput || richContent.text || '[发送了媒体/表情包]',
         replyToUser: richContent.quoteAuthor,
         replyToIdentity: richContent.quoteIdentity,
+        quoteId,
         quoteText: richContent.quoteText,
         persona: scopeCfg.persona,
         style: scopeCfg.style,
@@ -1059,6 +1091,7 @@ export class GroupChatHandler {
         explicitTriggerNote: explicitMatch.note,
         triggerMessageId: session.messageId,
         triggerUserId: canonicalUserId,
+        quoteId,
         extraMedia: effectiveMedia,
         extraForwardTranscript: effectiveForwardTranscript,
         notifyErrorOnExplicit: true,
@@ -1074,6 +1107,7 @@ export class GroupChatHandler {
         explicitTriggerNote: explicitMatch.note,
         triggerMessageId: session.messageId,
         triggerUserId: canonicalUserId,
+        quoteId,
         extraMedia: effectiveMedia,
         extraForwardTranscript: effectiveForwardTranscript,
         notifyErrorOnExplicit: true,
@@ -1087,6 +1121,7 @@ export class GroupChatHandler {
         nowMs,
         triggerMessageId: session.messageId,
         triggerUserId: canonicalUserId,
+        quoteId,
         extraMedia: effectiveMedia,
         extraForwardTranscript: effectiveForwardTranscript,
       })

@@ -2,6 +2,11 @@ import { Schema } from '@luckylillia/plugin-sdk'
 import type { AgyEffort } from './agy/types.js'
 import { DEFAULT_AFFECT_CONFIG, type AffectConfig, type ReflectionMode } from './bot/affect.js'
 import { DEFAULT_PRESENCE_CONFIG, type CircadianProfile, type PresenceConfig } from './bot/presence.js'
+import {
+  DEFAULT_BILIBILI_CONFIG,
+  type BilibiliConfig,
+  type BilibiliMaxQuality,
+} from './media/bilibili.js'
 import { DEFAULT_MEMORY_CONFIG } from './memory/manager.js'
 import { DEFAULT_PERSONA, DEFAULT_STYLE } from './persona/presets.js'
 import type { DialogueExample, VerbosityLevel } from './persona/types.js'
@@ -50,6 +55,7 @@ export interface GroupWorkspaceConfigEntry {
   allowModelReactions: 'inherit' | 'on' | 'off'
   allowModelStickers: 'inherit' | 'on' | 'off'
   respondToPoke: 'inherit' | 'on' | 'off'
+  bilibiliEnabled: 'inherit' | 'on' | 'off'
   globalPromotionEnabled: 'inherit' | 'on' | 'off'
   personaPreset: string
   stylePreset: string
@@ -178,6 +184,7 @@ export interface Config {
     apiKey: string
     applyPersonaToBridge: boolean
   }
+  bilibili: BilibiliConfig
 }
 
 const DialogueExampleSchema: Schema<DialogueExample> = Schema.object({
@@ -247,6 +254,7 @@ const GroupWorkspaceEntrySchema: Schema<GroupWorkspaceConfigEntry> = Schema.obje
   allowModelReactions: InheritTriStateSchema.description('允许在本群主动贴表情'),
   allowModelStickers: InheritTriStateSchema.description('允许在本群发表情包'),
   respondToPoke: InheritTriStateSchema.description('允许在本群回应戳一戳'),
+  bilibiliEnabled: InheritTriStateSchema.description('本群 B 站链接/小程序视频解析缓存开关（默认继承全局）'),
   globalPromotionEnabled: InheritTriStateSchema.description('允许本群高价值/长期强烈印象晋升到全局记忆'),
   personaPreset: Schema.string().default('').description('本群人设预设 ID（留空继承全局）'),
   stylePreset: Schema.string().default('').description('本群语言风格预设 ID（留空继承全局）'),
@@ -450,4 +458,57 @@ export const Config: Schema<Config> = Schema.object({
     apiKey: Schema.string().role('secret').default('').description('可选鉴权 Bearer Key（留空不校验）'),
     applyPersonaToBridge: Schema.boolean().default(false).description('桥接请求是否自动附带当前人设、语言风格与世界书'),
   }).description('可选 OpenAI 兼容本地桥接服务'),
+
+  bilibili: Schema.object({
+    enabled: Schema.boolean()
+      .default(DEFAULT_BILIBILI_CONFIG.enabled)
+      .description('启用 B 站视频链接与 QQ 小程序卡片解析缓存，并在后续聊天按需传入 agy-cli 观看'),
+    cacheTtlDays: Schema.number()
+      .min(0.5)
+      .max(90)
+      .step(0.5)
+      .default(DEFAULT_BILIBILI_CONFIG.cacheTtlDays)
+      .description('本地缓存保留时长（天，默认 3 天；超期自动清理）'),
+    maxQuality: Schema.union([
+      Schema.const(1080 as BilibiliMaxQuality).description('1080P 高清（推荐，最高清晰度）'),
+      Schema.const(720 as BilibiliMaxQuality).description('720P 高清（体积更小）'),
+      Schema.const(480 as BilibiliMaxQuality).description('480P 清晰（省流量）'),
+      Schema.const(360 as BilibiliMaxQuality).description('360P 流畅（极速缓存）'),
+    ])
+      .default(DEFAULT_BILIBILI_CONFIG.maxQuality)
+      .description('视频解析最高清晰度上限（默认最高 1080P）'),
+    maxVideoSizeMb: Schema.natural()
+      .min(5)
+      .max(1024)
+      .default(DEFAULT_BILIBILI_CONFIG.maxVideoSizeMb)
+      .description('单个缓存视频最大体积上限（MB，超出时自动降清晰度或跳过）'),
+    maxVideoDurationMinutes: Schema.natural()
+      .min(0)
+      .max(180)
+      .default(DEFAULT_BILIBILI_CONFIG.maxVideoDurationMinutes)
+      .description('单个缓存视频最大时长（分钟，默认 15 分钟，0 表示不限）'),
+    maxCacheSizeMb: Schema.natural()
+      .min(50)
+      .max(20480)
+      .default(DEFAULT_BILIBILI_CONFIG.maxCacheSizeMb)
+      .description('B 站视频缓存目录总容量上限（MB，超出时按最久未访问自动淘汰）'),
+    maxVideosPerTurn: Schema.natural()
+      .min(1)
+      .max(4)
+      .default(DEFAULT_BILIBILI_CONFIG.maxVideosPerTurn)
+      .description('单次对话最多按需挂载给 agy-cli 的 B 站缓存视频数量'),
+    parseWaitTimeoutMs: Schema.natural()
+      .role('ms')
+      .min(0)
+      .max(60_000)
+      .default(DEFAULT_BILIBILI_CONFIG.parseWaitTimeoutMs)
+      .description('回复前等待正在下载中的 B 站视频的最长毫秒数（超时不阻塞，后台继续缓存）'),
+    sessdata: Schema.string()
+      .role('secret')
+      .default(DEFAULT_BILIBILI_CONFIG.sessdata)
+      .description('可选 B 站登录 Cookie（SESSDATA），填写后可稳定获取 1080P 流；留空使用游客 WBI 尽力解析'),
+    ffmpegPath: Schema.string()
+      .default(DEFAULT_BILIBILI_CONFIG.ffmpegPath)
+      .description('ffmpeg 可执行文件路径（用于无损合并 1080P DASH 音视频流；未安装时自动降级单流 MP4）'),
+  }).description('B 站视频链接与小程序解析缓存（多模态视频理解）'),
 })

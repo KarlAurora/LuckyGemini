@@ -1,6 +1,7 @@
 import type { Context, Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
+import { formatBilibiliVideoSummary, type BilibiliVideoCache } from '../media/bilibili.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import type { MemoryClarity, MemoryNode } from '../memory/types.js'
 import { listLocalBackups, saveLocalBackupSnapshot } from '../migration/manager.js'
@@ -59,6 +60,7 @@ export interface LuckyGeminiCommandDeps {
   lorebook: LorebookEngine
   memory: GroupMemoryManager
   stickers?: StickerManager
+  bilibiliCache?: BilibiliVideoCache
   presence?: GroupPresenceManager
   affect?: AffectManager
   workspaces?: WorkspaceConfigManager
@@ -269,6 +271,16 @@ const WORKSPACE_SETTING_SPECS: readonly WorkspaceSettingSpec[] = [
     },
   },
   {
+    aliases: ['bilibili', 'bili'],
+    section: 'chat',
+    field: 'bilibiliEnabled',
+    helpLabel: 'bilibili(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { chat: { bilibiliEnabled: enabled } } : undefined
+    },
+  },
+  {
     aliases: ['global_promote'],
     section: 'memory',
     field: 'globalPromotionEnabled',
@@ -342,18 +354,20 @@ function handleHelpCommand(): string {
     '- lg lore <list|reload|mount|unmount|test> [参数]：管理类 SillyTavern 世界书',
     '- lg backup [list]：一键导出本地迁移包快照到 backups/ 目录或查看历史快照',
     '- lg memory <stats|list|search|remember|pin|forget|promote|global|consolidate|sweep|profile> [参数]：管理群工作区与全局跨群记忆',
+    '- lg bili [status|list|all|prune|clear]：查看或管理 B 站视频解析本地缓存',
     '- lg sticker <list|del <id>>：查看或管理表情包库',
     '- lg reset：清空当前群短期工作缓冲（保留长期记忆）',
   ].join('\n')
 }
 
 async function handleStatusCommand({ deps, scopeId }: CommandContext): Promise<string> {
-  const { runtime, provider, lorebook, memory, presence, affect, workspaces } = deps
+  const { runtime, provider, lorebook, memory, presence, affect, workspaces, bilibiliCache } = deps
   const resolvedWorkspace = workspaces?.resolve(scopeId)
   const { persona, style } = resolvedWorkspace ?? resolveEffectivePersonaAndStyle(runtime, scopeId)
-  const [groupMemoryStats, globalMemoryStats] = await Promise.all([
+  const [groupMemoryStats, globalMemoryStats, biliStats] = await Promise.all([
     memory.getStats(scopeId),
     memory.getGlobalStats(),
+    bilibiliCache ? bilibiliCache.getStats() : Promise.resolve(undefined),
   ])
   const mountedBooks = lorebook.getActiveBooksForScope(scopeId)
   const primaryService = provider.list()[0]
@@ -384,6 +398,11 @@ async function handleStatusCommand({ deps, scopeId }: CommandContext): Promise<s
     ? `- 心境与兴致：综合心情 ${affectView.effectiveMood}/100 (${affectView.moodLabel}) | 发言兴趣 ${affectView.effectiveInterest}/100 (${affectView.interestLabel}) | 频率倍率 ×${affectView.frequencyMultiplier} | 群氛围：${affectView.atmosphere}`
     : '- 心境与兴致：未启用'
 
+  const effectiveBiliEnabled = resolvedWorkspace?.bilibili.enabled ?? runtime.config.bilibili.enabled
+  const biliLine = effectiveBiliEnabled
+    ? `- B站视频解析：已启用（最高 ${runtime.config.bilibili.maxQuality}P / 缓存 ${runtime.config.bilibili.cacheTtlDays} 天${biliStats ? ` / 已缓存 ${biliStats.count} 个, ${(biliStats.totalBytes / (1024 * 1024)).toFixed(1)} MB` : ''}）`
+    : '- B站视频解析：未启用'
+
   return [
     '[LuckyGemini 状态]',
     `- AI 服务源：${primaryService?.name ?? 'agy-cli'} (模型: ${runtime.config.agy.defaultModel || 'agy 默认'})`,
@@ -391,6 +410,7 @@ async function handleStatusCommand({ deps, scopeId }: CommandContext): Promise<s
     workspaceLine,
     presenceLine,
     affectLine,
+    biliLine,
     `- 当前人设：${persona.name} | 风格：${style.name} (${style.verbosity})`,
     `- 已挂载世界书：${mountedBooks.length} 本 (${mountedBooks.map((book) => `${book.name}[${book.entries.length}]`).join('、') || '无'})`,
     `- 本群记忆：活跃 ${groupMemoryStats.totalActive} 条（清晰 ${groupMemoryStats.vivid} / 模糊 ${groupMemoryStats.hazy} / 沉睡 ${groupMemoryStats.dormant} / 固定 ${groupMemoryStats.pinned}），群友档案 ${groupMemoryStats.profiles} 份`,
@@ -1030,6 +1050,57 @@ async function handleBackupCommand({ deps, argText }: CommandContext): Promise<s
   ].join('\n')
 }
 
+async function handleBilibiliCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { bilibiliCache, runtime, workspaces } = deps
+  if (!bilibiliCache) return 'B 站视频缓存服务未初始化。'
+  const { operation } = parseSubcommandArgs(argText, 'status')
+  const effectiveCfg = workspaces ? workspaces.resolveBilibili(scopeId) : runtime.config.bilibili
+
+  if (operation === 'status') {
+    const [stats, scopeVideos] = await Promise.all([
+      bilibiliCache.getStats(),
+      bilibiliCache.listCachedVideos(scopeId),
+    ])
+    const mb = (stats.totalBytes / (1024 * 1024)).toFixed(1)
+    return [
+      '[B 站视频解析缓存状态]',
+      `- 当前群开关：${effectiveCfg.enabled ? '已开启' : '已关闭'}（全局：${runtime.config.bilibili.enabled ? '开启' : '关闭'}）`,
+      `- 清晰度上限：最高 ${effectiveCfg.maxQuality}P | 保留时长：${effectiveCfg.cacheTtlDays} 天 | 单视频上限：${effectiveCfg.maxVideoSizeMb} MB / ${effectiveCfg.maxVideoDurationMinutes || '不限'} 分钟`,
+      `- 全局缓存：${stats.count} 个视频，共 ${mb} MB（总上限 ${effectiveCfg.maxCacheSizeMb} MB）`,
+      `- 本群可见缓存：${scopeVideos.length} 个（发送 \`lg bili list\` 查看详情，\`lg ws set bilibili on|off\` 可单独开关本群）`,
+    ].join('\n')
+  }
+
+  if (operation === 'list' || operation === 'ls' || operation === 'all') {
+    const videos = await bilibiliCache.listCachedVideos(operation === 'all' ? undefined : scopeId)
+    if (videos.length === 0) {
+      return operation === 'all' ? '全局暂无缓存的 B 站视频。' : '本群暂无缓存的 B 站视频。'
+    }
+    return [
+      `${operation === 'all' ? '全局' : '本群'}已缓存 B 站视频（共 ${videos.length} 个）：`,
+      ...videos.slice(0, 12).map((item) => {
+        const mb = (item.sizeBytes / (1024 * 1024)).toFixed(1)
+        const remainHours = Math.max(0, Math.round((item.expiresAt - Date.now()) / 3_600_000))
+        return `- ${formatBilibiliVideoSummary(item)} | ${mb} MB | 剩余 ${remainHours}h`
+      }),
+    ].join('\n')
+  }
+
+  if (operation === 'prune') {
+    const result = await bilibiliCache.pruneExpired()
+    const freedMb = (result.freedBytes / (1024 * 1024)).toFixed(1)
+    return `已清理过期/失效的 B 站视频缓存：移除 ${result.removedCount} 项，释放 ${freedMb} MB。`
+  }
+
+  if (operation === 'clear') {
+    const result = await bilibiliCache.clearAll()
+    const freedMb = (result.freedBytes / (1024 * 1024)).toFixed(1)
+    return `已清空全部 B 站视频缓存：移除 ${result.removedCount} 项，释放 ${freedMb} MB。`
+  }
+
+  return '用法：lg bili <status|list|all|prune|clear>'
+}
+
 async function handleResetCommand({ deps, scopeId }: CommandContext): Promise<string> {
   await deps.memory.clearWorkingBuffer(scopeId)
   return '已清空当前群短期工作记忆缓冲（长期记忆与群友档案已保留）。'
@@ -1056,6 +1127,8 @@ const SUBCOMMAND_HANDLERS: Record<string, SubcommandHandler> = {
   mem: handleMemoryCommand,
   sticker: handleStickerCommand,
   stickers: handleStickerCommand,
+  bili: handleBilibiliCommand,
+  bilibili: handleBilibiliCommand,
   backup: handleBackupCommand,
   export: handleBackupCommand,
   reset: handleResetCommand,

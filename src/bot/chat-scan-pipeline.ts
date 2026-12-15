@@ -2,11 +2,18 @@ import { h, type Context, type Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
+import {
+  formatBilibiliVideoSummary,
+  type BilibiliConfig,
+  type BilibiliSelectedVideo,
+  type BilibiliVideoCache,
+} from '../media/bilibili.js'
 import type {
   IncomingMediaRef,
   MediaStager,
   ResolvedFileResult,
   StagedMediaBundle,
+  TrustedLocalMediaFile,
 } from '../media/staging.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import type { MemorySystemConfig, UserIdentity, WorkingMessage } from '../memory/types.js'
@@ -87,6 +94,7 @@ export interface ChatScanPipelineDeps {
   memory: GroupMemoryManager
   presence: GroupPresenceManager
   mediaStager?: MediaStager
+  bilibiliCache?: BilibiliVideoCache
   stickers?: StickerManager
   affect?: AffectManager
   busyScopes: Set<string>
@@ -116,6 +124,7 @@ export interface DirectReplyTurnParams {
   cleanInput: string
   replyToUser?: string
   replyToIdentity?: UserIdentity
+  quoteId?: string
   quoteText?: string
   persona: PersonaConfig
   style: LanguageStyleConfig
@@ -171,21 +180,96 @@ export function buildMediaResolveFileId(
 }
 
 /**
- * Stages multimodal attachments into a temporary turn directory when multimodal support is enabled.
+ * Resolves any in-flight Bilibili downloads for `scopeId` (up to `parseWaitTimeoutMs`) and
+ * selects relevant cached Bilibili videos on demand for `agy-cli` video multimodal inspection.
+ */
+async function resolveBilibiliVideosForTurn(params: {
+  deps: ChatScanPipelineDeps
+  scopeId: string
+  scopeBilibili: BilibiliConfig
+  messages: WorkingMessage[]
+  unreadMessages?: WorkingMessage[]
+  currentText?: string
+  quoteId?: string
+  quoteText?: string
+  triggerMessageId?: string
+  nowMs: number
+}): Promise<BilibiliSelectedVideo[]> {
+  if (
+    !params.deps.runtime.config.agy.enableMultimodal ||
+    !params.scopeBilibili.enabled ||
+    !params.deps.bilibiliCache
+  ) {
+    return []
+  }
+
+  try {
+    await params.deps.bilibiliCache.waitForScopeInflight(
+      params.scopeId,
+      params.scopeBilibili.parseWaitTimeoutMs,
+    )
+    return await params.deps.bilibiliCache.selectVideosForContext({
+      scopeId: params.scopeId,
+      messages: params.messages,
+      unreadMessages: params.unreadMessages,
+      currentText: params.currentText,
+      quoteId: params.quoteId,
+      quoteText: params.quoteText,
+      triggerMessageId: params.triggerMessageId,
+      maxVideos: params.scopeBilibili.maxVideosPerTurn,
+      nowMs: params.nowMs,
+    })
+  } catch (error) {
+    params.deps.ctx
+      .logger('lucky-gemini')
+      .warn(`Failed selecting cached Bilibili videos for ${params.scopeId}:`, error)
+    return []
+  }
+}
+
+function toTrustedVideoMediaFiles(videos: BilibiliSelectedVideo[]): TrustedLocalMediaFile[] {
+  return videos.map((item) => {
+    const latestSighting = item.entry.sightings[item.entry.sightings.length - 1]
+    const sharedByTag = latestSighting?.sharedBy ? `·${latestSighting.sharedBy}分享` : ''
+    return {
+      kind: 'video',
+      localPath: item.filePath,
+      mime: item.entry.mime,
+      sizeBytes: item.entry.sizeBytes,
+      label: item.entry.title,
+      source: `B站视频${sharedByTag}`,
+      inspectionMode: item.inspectionMode,
+      metadataSummary: formatBilibiliVideoSummary(item.entry),
+    }
+  })
+}
+
+/**
+ * Stages multimodal attachments (and zero-copy hardlinked cached Bilibili videos) into a
+ * temporary turn directory when multimodal support is enabled.
  */
 export async function stageMediaForTurn(params: {
   config: Config
   mediaRefs: IncomingMediaRef[]
+  bilibiliVideos?: BilibiliSelectedVideo[]
   mediaStager?: MediaStager
   bot: Session['bot']
   onWarn: (message: string) => void
 }): Promise<StagedMediaBundle | undefined> {
-  if (!params.config.agy.enableMultimodal || params.mediaRefs.length === 0 || !params.mediaStager) {
+  const trustedLocalFiles = params.bilibiliVideos?.length
+    ? toTrustedVideoMediaFiles(params.bilibiliVideos)
+    : []
+  if (
+    !params.config.agy.enableMultimodal ||
+    (params.mediaRefs.length === 0 && trustedLocalFiles.length === 0) ||
+    !params.mediaStager
+  ) {
     return undefined
   }
   return params.mediaStager.stage(params.mediaRefs, {
     maxFiles: params.config.agy.maxMediaPerTurn,
     maxBytesPerFile: params.config.agy.maxMediaSizeMb * BYTES_PER_MEGABYTE,
+    trustedLocalFiles,
     resolveFileId: buildMediaResolveFileId(params.bot),
     onWarn: params.onWarn,
   })
@@ -418,9 +502,21 @@ export async function executeLurkScanTurn(
       nowMs,
     })
 
+    const bilibiliVideos = isColdGroup
+      ? []
+      : await resolveBilibiliVideosForTurn({
+          deps,
+          scopeId: record.scopeId,
+          scopeBilibili: scopeCfg.bilibili,
+          messages: shortContext,
+          unreadMessages: shortContext,
+          nowMs,
+        })
+
     const stagedMedia = await stageMediaForTurn({
       config: deps.runtime.config,
       mediaRefs,
+      bilibiliVideos,
       mediaStager: deps.mediaStager,
       bot: record.bot,
       onWarn: (message) => deps.ctx.logger('lucky-gemini').warn(message),
@@ -585,6 +681,7 @@ export async function executeActiveScanTurn(
     explicitTriggerNote?: string
     triggerMessageId?: string
     triggerUserId?: string
+    quoteId?: string
     extraMedia?: IncomingMediaRef[]
     extraForwardTranscript?: string
     notifyErrorOnExplicit?: boolean
@@ -662,19 +759,31 @@ export async function executeActiveScanTurn(
       nowMs,
     })
 
+    const bilibiliVideos = await resolveBilibiliVideosForTurn({
+      deps,
+      scopeId: record.scopeId,
+      scopeBilibili: scopeCfg.bilibili,
+      messages: fullHistory,
+      unreadMessages,
+      quoteId: options.quoteId,
+      triggerMessageId: options.triggerMessageId,
+      nowMs,
+    })
+
     const stagedMedia = await stageMediaForTurn({
       config: deps.runtime.config,
       mediaRefs,
+      bilibiliVideos,
       mediaStager: deps.mediaStager,
       bot: record.bot,
       onWarn: (message) => deps.ctx.logger('lucky-gemini').warn(message),
     })
 
-    if (mediaRefs.length > 0 || forwardTranscript) {
+    if (mediaRefs.length > 0 || bilibiliVideos.length > 0 || forwardTranscript) {
       deps.ctx
         .logger('lucky-gemini')
         .info(
-          `Rich input (active) -> forward=${forwardTranscript ? 'yes' : 'no'}, mediaDetected=${mediaRefs.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}`,
+          `Rich input (active) -> forward=${forwardTranscript ? 'yes' : 'no'}, mediaDetected=${mediaRefs.length}, biliVideos=${bilibiliVideos.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}`,
         )
     }
 
@@ -918,23 +1027,36 @@ export async function executeDirectReplyTurn(
     nowMs,
   })
 
+  const scopeCfg = deps.resolveScopeConfig(params.scopeId)
+  const bilibiliVideos = await resolveBilibiliVideosForTurn({
+    deps,
+    scopeId: params.scopeId,
+    scopeBilibili: scopeCfg.bilibili,
+    messages: recentMessages,
+    currentText: params.cleanInput,
+    quoteId: params.quoteId,
+    quoteText: params.quoteText,
+    triggerMessageId: params.session.messageId,
+    nowMs,
+  })
+
   const stagedMedia = await stageMediaForTurn({
     config: deps.runtime.config,
     mediaRefs: params.media,
+    bilibiliVideos,
     mediaStager: deps.mediaStager,
     bot: params.session.bot,
     onWarn: (message) => deps.ctx.logger('lucky-gemini').warn(message),
   })
 
-  if (params.media.length > 0 || params.forwardTranscript) {
+  if (params.media.length > 0 || bilibiliVideos.length > 0 || params.forwardTranscript) {
     deps.ctx
       .logger('lucky-gemini')
       .info(
-        `Rich input (direct) -> forward=${params.forwardTranscript ? 'yes' : 'no'}, mediaDetected=${params.media.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}`,
+        `Rich input (direct) -> forward=${params.forwardTranscript ? 'yes' : 'no'}, mediaDetected=${params.media.length}, biliVideos=${bilibiliVideos.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}`,
       )
   }
 
-  const scopeCfg = deps.resolveScopeConfig(params.scopeId)
   const supportsNativeFace = Boolean(params.session.bot.features?.includes('message.face'))
   const stickerCatalog = await safeBuildStickerCatalogPrompt(
     deps.stickers,

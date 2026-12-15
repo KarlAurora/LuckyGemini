@@ -3,6 +3,7 @@ import { join } from 'node:path'
 import type { AffectConfig } from '../bot/affect.js'
 import type { PresenceConfig } from '../bot/presence.js'
 import type { Config } from '../config.js'
+import { DEFAULT_BILIBILI_CONFIG, type BilibiliConfig } from '../media/bilibili.js'
 import type { MemorySystemConfig } from '../memory/types.js'
 import { normalizeStylePartial, resolvePersonaAndStyleLayers } from '../persona/presets.js'
 import type { LanguageStyleConfig, PersonaConfig, PersonaPreset } from '../persona/types.js'
@@ -33,6 +34,7 @@ export interface GroupChatOverride {
   reactionReplyProbability?: number
   allowModelReactions?: boolean
   allowModelStickers?: boolean
+  bilibiliEnabled?: boolean
 }
 
 /** Per-group memory overrides layered on top of global `config.memory`. */
@@ -64,6 +66,7 @@ export interface ResolvedWorkspaceConfig {
   hasOverride: boolean
   overrideKeys: string[]
   chat: Config['chat']
+  bilibili: BilibiliConfig
   presence: PresenceConfig
   affect: AffectConfig
   memory: MemorySystemConfig
@@ -210,6 +213,7 @@ function buildStaticGroupOverride(item: StaticGroupEntry): GroupWorkspaceOverrid
     allowModelReactions: parseTriState(item.allowModelReactions),
     allowModelStickers: parseTriState(item.allowModelStickers),
     respondToPoke: parseTriState(item.respondToPoke),
+    bilibiliEnabled: parseTriState(item.bilibiliEnabled),
   })
 
   const memory = stripUndefined<GroupMemoryOverride>({
@@ -605,6 +609,13 @@ export class WorkspaceConfigManager {
     return override ? { ...this.config.chat, ...override } : { ...this.config.chat }
   }
 
+  /** Resolves effective Bilibili video parsing & cache configuration for `scopeId`. */
+  resolveBilibili(scopeId?: string): BilibiliConfig {
+    const base: BilibiliConfig = { ...DEFAULT_BILIBILI_CONFIG, ...(this.config.bilibili ?? {}) }
+    const overrideEnabled = this.getOverride(scopeId)?.chat?.bilibiliEnabled
+    return overrideEnabled !== undefined ? { ...base, enabled: overrideEnabled } : base
+  }
+
   /** Resolves effective memory system configuration for `scopeId`. */
   resolveMemory(scopeId?: string): MemorySystemConfig {
     const override = this.getOverride(scopeId)?.memory
@@ -635,6 +646,7 @@ export class WorkspaceConfigManager {
       hasOverride: overrideKeys.length > 0,
       overrideKeys,
       chat: this.resolveChat(scopeId),
+      bilibili: this.resolveBilibili(scopeId),
       presence: this.resolvePresence(scopeId),
       affect: this.resolveAffect(scopeId),
       memory: this.resolveMemory(scopeId),

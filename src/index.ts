@@ -17,6 +17,7 @@ import { OpenAIBridgeServer, type OpenAIBridgeConfig } from './bridge/openai-ser
 import { Config } from './config.js'
 import { LorebookEngine } from './lorebook/engine.js'
 import { loadLorebooksFromDir, normalizeLoreEntry } from './lorebook/loader.js'
+import { BilibiliVideoCache } from './media/bilibili.js'
 import { MediaStager } from './media/staging.js'
 import { GroupMemoryManager } from './memory/manager.js'
 import { compilePersonaBlock, compileStyleBlock } from './persona/compiler.js'
@@ -92,6 +93,29 @@ export type {
 } from './provider/service.js'
 export { OpenAIBridgeServer } from './bridge/openai-server.js'
 export { MediaStager } from './media/staging.js'
+export {
+  BilibiliVideoCache,
+  DEFAULT_BILIBILI_CONFIG,
+  computeWbiMixinKey,
+  extractBilibiliLinks,
+  formatBilibiliVideoSummary,
+  parseBilibiliUrl,
+  selectDashStreams,
+  signWbiParams,
+} from './media/bilibili.js'
+export type {
+  BilibiliCachedVideo,
+  BilibiliConfig,
+  BilibiliDashPayload,
+  BilibiliDashStream,
+  BilibiliLinkCandidate,
+  BilibiliMaxQuality,
+  BilibiliResolveResult,
+  BilibiliScopeSighting,
+  BilibiliSelectedVideo,
+  BilibiliVideoCacheOptions,
+  ExtractedCardLink,
+} from './media/bilibili.js'
 export { StickerManager } from './bot/stickers.js'
 export { extractRichMessageContent } from './bot/forward.js'
 export {
@@ -196,6 +220,8 @@ export type {
 export interface LuckyGeminiApplyOptions {
   /** Optional custom AgyExecutor override (primarily for tests) */
   executor?: AgyExecutor
+  /** Optional custom BilibiliVideoCache override (primarily for tests) */
+  bilibiliCache?: BilibiliVideoCache
   /** Optional fallback data directory when `ctx.storage` is absent */
   dataDir?: string
   /** Optional deterministic RNG override (primarily for tests) */
@@ -207,6 +233,7 @@ export interface LuckyGeminiApplyOptions {
     workspaces: WorkspaceConfigManager
     memory: GroupMemoryManager
     lorebook: LorebookEngine
+    bilibiliCache: BilibiliVideoCache
     chatHandler: GroupChatHandler
   }) => void
 }
@@ -317,6 +344,7 @@ function registerMaintenanceTimers(params: {
   memory: GroupMemoryManager
   affect: AffectManager
   mediaStager: MediaStager
+  bilibiliCache: BilibiliVideoCache
   rng: () => number
   getChatHandler: () => GroupChatHandler | undefined
 }): MaintenanceTimerControls {
@@ -333,6 +361,7 @@ function registerMaintenanceTimers(params: {
         MS_PER_MINUTE
       stopSweepInterval = timerCtx.interval(() => {
         void params.mediaStager.pruneExpired().catch(() => {})
+        void params.bilibiliCache.pruneExpired().catch(() => {})
         if (!params.runtime.config.memory.enabled) return
         void params.memory
           .runGlobalForgettingSweep()
@@ -602,6 +631,14 @@ export function apply(
     mediaStager.setHttp(httpCtx.http)
     httpCtx.effect(() => () => mediaStager.setHttp(undefined))
   })
+  const bilibiliCache =
+    options.bilibiliCache ??
+    new BilibiliVideoCache({
+      dataDir: getDataDir,
+      config: config.bilibili,
+      logger,
+    })
+  void bilibiliCache.pruneExpired().catch(() => {})
   const stickers = new StickerManager(getDataDir)
 
   const reloadAssets = createAssetReloader({ getDataDir, runtime, workspaces, lorebook })
@@ -625,6 +662,7 @@ export function apply(
     memory,
     affect,
     mediaStager,
+    bilibiliCache,
     rng,
     getChatHandler: () => activeChatHandler,
   })
@@ -648,6 +686,7 @@ export function apply(
     timers.rescheduleReflection()
     lorebook.updateConfig(buildLorebookConfig(next.lorebook))
     memory.updateConfig(next.memory)
+    bilibiliCache.updateConfig(next.bilibili)
     bridgeController.update(next)
     if (options?.reloadAssets !== false) {
       void reloadAssets().catch((err) => logger.warn('Failed reloading assets:', err))
@@ -662,9 +701,14 @@ export function apply(
     applyRuntimeConfigUpdate(next, { reloadAssets: true })
   })
 
-  // Flush memories, workspace overrides & affect state cleanly on plugin disposal
+  // Flush memories, workspace overrides, affect state & Bilibili cache index cleanly on plugin disposal
   ctx.effect(() => () => {
-    void Promise.allSettled([memory.flushAll(), affect.flush(), workspaces.flush()]).then((results) => {
+    void Promise.allSettled([
+      memory.flushAll(),
+      affect.flush(),
+      workspaces.flush(),
+      bilibiliCache.flush(),
+    ]).then((results) => {
       for (const result of results) {
         if (result.status === 'rejected') {
           logger.warn('Failed flushing persisted state on disposal:', result.reason)
@@ -685,6 +729,7 @@ export function apply(
         lorebook,
         memory,
         stickers,
+        bilibiliCache,
         presence,
         affect,
         workspaces,
@@ -710,6 +755,7 @@ export function apply(
       rng,
       presence,
       affect,
+      bilibiliCache,
     )
     handler.register()
     activeChatHandler = handler
@@ -719,6 +765,7 @@ export function apply(
       workspaces,
       memory,
       lorebook,
+      bilibiliCache,
       chatHandler: handler,
     })
     botCtx.effect(() => () => {
@@ -752,6 +799,7 @@ export function apply(
       lorebook,
       memory,
       stickers,
+      bilibiliCache,
       presence,
       affect,
       workspaces,

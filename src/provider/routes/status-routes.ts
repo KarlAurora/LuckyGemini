@@ -13,10 +13,11 @@ export async function handleStatusRoutes(
   deps: LuckyGeminiWebUiDeps,
 ): Promise<Response | undefined> {
   if (path === '/api/luckygemini/status' && request.method === 'GET') {
-    const [groups, stickerList, affectSnapshot] = await Promise.all([
+    const [groups, stickerList, affectSnapshot, bilibiliCacheStats] = await Promise.all([
       deps.memory.listGroupIds(),
       deps.stickers.list(),
       deps.affect ? deps.affect.getSnapshot() : Promise.resolve(undefined),
+      deps.bilibiliCache ? deps.bilibiliCache.getStats() : Promise.resolve(undefined),
     ])
     return jsonOk({
       service: deps.provider.list()[0],
@@ -24,6 +25,7 @@ export async function handleStatusRoutes(
       lorebooks: deps.lorebook.listBooks(),
       groups,
       stickersCount: stickerList.length,
+      bilibiliCache: bilibiliCacheStats,
       presence:
         deps.presence?.listSnapshots(
           Date.now(),
@@ -34,6 +36,7 @@ export async function handleStatusRoutes(
       capabilities: {
         webSearch: deps.runtime.config.agy.enableWebSearch,
         multimodal: deps.runtime.config.agy.enableMultimodal,
+        bilibiliParse: deps.runtime.config.bilibili.enabled,
         presenceMode: deps.runtime.config.presence.enabled,
         affectMode: deps.runtime.config.affect.enabled,
         forwardMessages: deps.runtime.config.chat.readForwardMessages,

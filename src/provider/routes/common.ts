@@ -5,6 +5,7 @@ import type { StickerManager } from '../../bot/stickers.js'
 import type { AgyDriver } from '../../agy/driver.js'
 import type { Config } from '../../config.js'
 import type { LorebookEngine } from '../../lorebook/engine.js'
+import type { BilibiliVideoCache } from '../../media/bilibili.js'
 import type { GroupMemoryManager } from '../../memory/manager.js'
 import type { WorkspaceConfigManager } from '../../workspace/config.js'
 import type { AgyAiProviderService } from '../service.js'
@@ -28,6 +29,7 @@ export interface LuckyGeminiWebUiDeps {
   lorebook: LorebookEngine
   memory: GroupMemoryManager
   stickers: StickerManager
+  bilibiliCache?: BilibiliVideoCache
   presence?: GroupPresenceManager
   affect?: AffectManager
   workspaces?: WorkspaceConfigManager

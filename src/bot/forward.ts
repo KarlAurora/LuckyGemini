@@ -1,4 +1,5 @@
 import { h, type Bot, type NeutralResource } from '@luckylillia/plugin-sdk'
+import type { ExtractedCardLink } from '../media/bilibili.js'
 import type { IncomingMediaRef } from '../media/staging.js'
 import type { UserIdentity } from '../memory/types.js'
 import { unwrapOneBotPayload } from '../utils/collections.js'
@@ -60,6 +61,8 @@ export interface ExtractedMessageContent {
   forwardMessageCount: number
   /** Whether the message contained stickers/memes */
   hasSticker: boolean
+  /** Structured links extracted from QQ mini-program/JSON/XML/share/anchor cards */
+  cardLinks: ExtractedCardLink[]
 }
 
 interface PendingForwardTarget {
@@ -70,6 +73,7 @@ interface PendingForwardTarget {
 interface InlineExtractionResult {
   text: string
   media: IncomingMediaRef[]
+  cardLinks: ExtractedCardLink[]
   forwardNodes: h[]
   quoteNodes: h[]
   mentionedIdentities: UserIdentity[]
@@ -146,12 +150,179 @@ function dedupeIdentities(identities: UserIdentity[]): UserIdentity[] {
   return deduped
 }
 
+function dedupeCardLinks(links: ExtractedCardLink[]): ExtractedCardLink[] {
+  const seen = new Set<string>()
+  const deduped: ExtractedCardLink[] = []
+  for (const link of links) {
+    const normalized = link.url.trim()
+    if (!normalized || seen.has(normalized)) continue
+    seen.add(normalized)
+    deduped.push({ ...link, url: normalized })
+  }
+  return deduped
+}
+
+const RAW_CARD_URL_RE = /(?:https?:\/\/[^\s"'<>\\]+|pages\/video\/video\?[^\s"'<>\\]+)/gi
+const BILIBILI_URL_HINT_RE = /(?:bilibili\.com|b23\.tv|bili2233\.cn|b22\.top|pages\/video\/video\?)/i
+
+function collectStringsFromJson(value: unknown, out: string[], depth = 0): void {
+  if (depth > 8 || out.length >= 120) return
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed) out.push(trimmed)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringsFromJson(item, out, depth + 1)
+    return
+  }
+  if (value && typeof value === 'object') {
+    for (const entry of Object.values(value as Record<string, unknown>)) {
+      collectStringsFromJson(entry, out, depth + 1)
+    }
+  }
+}
+
+function extractNodeRawText(node: h): string {
+  const parts: string[] = []
+  const visit = (nodes: h[]) => {
+    for (const child of nodes) {
+      if (child.type === 'text') parts.push(String(child.attrs?.content ?? ''))
+      else if (child.children?.length) visit(child.children)
+    }
+  }
+  if (node.children?.length) visit(node.children)
+  return parts.join('')
+}
+
+function extractJsonCardInfo(
+  rawPayload: string,
+  source?: string,
+): { summary: string; links: ExtractedCardLink[] } {
+  const decoded = decodeHtmlEntities(rawPayload).trim()
+  if (!decoded) return { summary: '', links: [] }
+
+  const candidateUrls: string[] = []
+  const pushUrl = (raw?: unknown) => {
+    if (typeof raw !== 'string') return
+    const cleaned = raw.trim().replace(/\\\//g, '/')
+    if (!cleaned) return
+    if (/^(?:https?:\/\/|pages\/video\/video\?)/i.test(cleaned)) {
+      candidateUrls.push(cleaned)
+      return
+    }
+    for (const match of cleaned.matchAll(RAW_CARD_URL_RE)) {
+      candidateUrls.push(match[0].replace(/\\\//g, '/'))
+    }
+  }
+
+  let appLabel = ''
+  let cardTitle = ''
+  let cardDesc = ''
+
+  try {
+    const parsed = JSON.parse(decoded) as Record<string, unknown>
+    const meta = (parsed.meta && typeof parsed.meta === 'object' ? parsed.meta : {}) as Record<
+      string,
+      unknown
+    >
+    const detail = (
+      meta.detail_1 && typeof meta.detail_1 === 'object' ? meta.detail_1 : undefined
+    ) as Record<string, unknown> | undefined
+    const news = (meta.news && typeof meta.news === 'object' ? meta.news : undefined) as
+      | Record<string, unknown>
+      | undefined
+
+    appLabel = String(detail?.title ?? news?.tag ?? parsed.desc ?? parsed.prompt ?? '').trim()
+    cardTitle = String(news?.title ?? detail?.desc ?? '').trim()
+    cardDesc = String(news?.desc ?? '').trim()
+    if (!cardTitle && typeof parsed.prompt === 'string') {
+      cardTitle = parsed.prompt.trim()
+    }
+
+    pushUrl(detail?.qqdocurl)
+    pushUrl(detail?.url)
+    pushUrl(detail?.path)
+    pushUrl(news?.jumpUrl)
+    pushUrl(news?.pcJumpUrl)
+    pushUrl(news?.url)
+
+    const allStrings: string[] = []
+    collectStringsFromJson(parsed, allStrings)
+    for (const text of allStrings) {
+      if (BILIBILI_URL_HINT_RE.test(text) || /^https?:\/\//i.test(text)) {
+        pushUrl(text)
+      }
+    }
+  } catch {
+    for (const match of decoded.matchAll(RAW_CARD_URL_RE)) {
+      candidateUrls.push(match[0].replace(/\\\//g, '/'))
+    }
+  }
+
+  const uniqueUrls = [...new Set(candidateUrls)]
+  // Prefer Bilibili video URLs first so `summary` exposes the actionable URL
+  uniqueUrls.sort((a, b) => Number(BILIBILI_URL_HINT_RE.test(b)) - Number(BILIBILI_URL_HINT_RE.test(a)))
+  const primaryUrl = uniqueUrls[0]
+  const links: ExtractedCardLink[] = uniqueUrls.map((url) => ({
+    url,
+    title: cardTitle || appLabel || undefined,
+    source: source ?? '小程序卡片',
+  }))
+
+  const labelParts: string[] = []
+  if (appLabel && appLabel !== cardTitle) labelParts.push(appLabel)
+  if (cardTitle) labelParts.push(cardTitle)
+  if (cardDesc && cardDesc !== cardTitle) labelParts.push(cardDesc)
+  const labelText = labelParts.join(' · ').slice(0, 140)
+  const summary = labelText || primaryUrl
+    ? `[分享卡片${labelText ? `:${labelText}` : ''}${primaryUrl ? ` (${primaryUrl})` : ''}]`
+    : '[分享卡片]'
+
+  return { summary, links }
+}
+
+function extractXmlCardInfo(
+  rawPayload: string,
+  source?: string,
+): { summary: string; links: ExtractedCardLink[] } {
+  const decoded = decodeHtmlEntities(rawPayload).trim()
+  if (!decoded) return { summary: '', links: [] }
+
+  const titleMatch = decoded.match(/<title[^>]*>([^<]+)<\/title>/i)
+  const briefMatch = decoded.match(/\bbrief="([^"]+)"/i)
+  const urlAttrMatch = decoded.match(/\burl="([^"]+)"/i)
+  const title = (titleMatch?.[1] ?? briefMatch?.[1] ?? '').trim()
+
+  const urls: string[] = []
+  if (urlAttrMatch?.[1]) urls.push(urlAttrMatch[1].trim())
+  for (const match of decoded.matchAll(RAW_CARD_URL_RE)) {
+    urls.push(match[0].replace(/\\\//g, '/'))
+  }
+  const uniqueUrls = [...new Set(urls)]
+  uniqueUrls.sort((a, b) => Number(BILIBILI_URL_HINT_RE.test(b)) - Number(BILIBILI_URL_HINT_RE.test(a)))
+  const primaryUrl = uniqueUrls[0]
+
+  const links: ExtractedCardLink[] = uniqueUrls.map((url) => ({
+    url,
+    title: title || undefined,
+    source: source ?? '分享卡片',
+  }))
+
+  const summary =
+    title || primaryUrl
+      ? `[分享卡片${title ? `:${title.slice(0, 120)}` : ''}${primaryUrl ? ` (${primaryUrl})` : ''}]`
+      : '[分享卡片]'
+  return { summary, links }
+}
+
 function extractInlineElementTextAndMedia(
   elements: h[],
   options: { selfId?: string; source?: string },
 ): InlineExtractionResult {
   const textParts: string[] = []
   const media: IncomingMediaRef[] = []
+  const cardLinks: ExtractedCardLink[] = []
   const forwardNodes: h[] = []
   const quoteNodes: h[] = []
   const mentionedIdentities: UserIdentity[] = []
@@ -222,6 +393,36 @@ function extractInlineElementTextAndMedia(
         if (url || fileId) {
           media.push({ kind: 'file', url, fileId, label: fileName, source: options.source })
         }
+      } else if (node.type === 'json' || node.type === 'ark' || node.type === 'lightapp') {
+        const rawJson = String(node.attrs?.data ?? node.attrs?.content ?? extractNodeRawText(node)).trim()
+        const parsedCard = extractJsonCardInfo(rawJson, options.source)
+        if (parsedCard.summary) textParts.push(parsedCard.summary)
+        if (parsedCard.links.length > 0) cardLinks.push(...parsedCard.links)
+      } else if (node.type === 'xml') {
+        const rawXml = String(node.attrs?.data ?? node.attrs?.content ?? extractNodeRawText(node)).trim()
+        const parsedCard = extractXmlCardInfo(rawXml, options.source)
+        if (parsedCard.summary) textParts.push(parsedCard.summary)
+        if (parsedCard.links.length > 0) cardLinks.push(...parsedCard.links)
+      } else if (node.type === 'share') {
+        const shareUrl = decodeHtmlEntities(String(node.attrs?.url ?? node.attrs?.href ?? '').trim())
+        const shareTitle = String(node.attrs?.title ?? node.attrs?.content ?? '').trim()
+        if (shareUrl) {
+          cardLinks.push({ url: shareUrl, title: shareTitle || undefined, source: options.source ?? '链接分享' })
+        }
+        textParts.push(
+          `[分享${shareTitle ? `:${shareTitle.slice(0, 120)}` : ''}${shareUrl ? ` (${shareUrl})` : ''}]`,
+        )
+      } else if (node.type === 'a') {
+        const href = decodeHtmlEntities(String(node.attrs?.href ?? '').trim())
+        const label = extractNodeRawText(node).trim()
+        if (href) {
+          cardLinks.push({ url: href, title: label || undefined, source: options.source })
+        }
+        if (label && href && !label.includes(href)) {
+          textParts.push(`${label} (${href})`)
+        } else {
+          textParts.push(label || href)
+        }
       } else if (
         node.type === 'forward' ||
         (node.type === 'message' &&
@@ -242,6 +443,7 @@ function extractInlineElementTextAndMedia(
   return {
     text: textParts.join('').replace(COLLAPSE_WHITESPACE_REGEX, ' ').trim(),
     media,
+    cardLinks: dedupeCardLinks(cardLinks),
     forwardNodes,
     quoteNodes,
     mentionedIdentities: dedupeIdentities(mentionedIdentities),
@@ -265,7 +467,7 @@ function parseOneBotSegmentsToElements(rawContent: unknown): h[] {
   if (typeof rawContent === 'string') {
     // Parse supported CQ codes directly into Satori elements without running raw user text through
     // `h.parse`, preventing crafted `<forward id="..."/>` or `<img src="..."/>` XML tag injection.
-    const cqTokenRegex = /\[CQ:(image|mface|face|forward),([^\]]+)\]/gi
+    const cqTokenRegex = /\[CQ:(image|mface|face|forward|json|xml|share),([^\]]+)\]/gi
     const elements: h[] = []
     let cursor = 0
 
@@ -304,6 +506,18 @@ function parseOneBotSegmentsToElements(rawContent: unknown): h[] {
         elements.push(
           h('forward', {
             id: params.id ?? params.resid ?? '',
+          }),
+        )
+      } else if (cqType === 'json') {
+        elements.push(h('json', { data: params.data ?? '' }))
+      } else if (cqType === 'xml') {
+        elements.push(h('xml', { data: params.data ?? '' }))
+      } else if (cqType === 'share') {
+        elements.push(
+          h('share', {
+            url: params.url ?? '',
+            title: params.title ?? '',
+            content: params.content ?? '',
           }),
         )
       }
@@ -381,6 +595,18 @@ function parseOneBotSegmentsToElements(rawContent: unknown): h[] {
           name: String(data.name ?? '文件'),
         }),
       )
+    } else if (type === 'json') {
+      elements.push(h('json', { data: String(data.data ?? data.content ?? '') }))
+    } else if (type === 'xml') {
+      elements.push(h('xml', { data: String(data.data ?? data.content ?? '') }))
+    } else if (type === 'share') {
+      elements.push(
+        h('share', {
+          url: String(data.url ?? ''),
+          title: String(data.title ?? ''),
+          content: String(data.content ?? ''),
+        }),
+      )
     }
   }
   return elements
@@ -394,6 +620,7 @@ async function unpackRawOneBotForwardItems(params: {
   maxMessages: number
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
+  cardLinks: ExtractedCardLink[]
 }): Promise<void> {
   for (const rawItem of params.rawItems) {
     if (params.lines.length >= params.maxMessages) break
@@ -429,6 +656,7 @@ async function unpackRawOneBotForwardItems(params: {
       source: `合并转发·${sender}`,
     })
     params.media.push(...extracted.media)
+    params.cardLinks.push(...extracted.cardLinks)
 
     if (extracted.text) {
       params.lines.push({
@@ -449,6 +677,7 @@ async function unpackRawOneBotForwardItems(params: {
         maxMessages: params.maxMessages,
         lines: params.lines,
         media: params.media,
+        cardLinks: params.cardLinks,
       })
     }
   }
@@ -463,9 +692,11 @@ async function unpackPreExpandedSatoriForward(params: {
   maxMessages: number
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
+  cardLinks: ExtractedCardLink[]
 }): Promise<void> {
   const previewLines: UnpackedForwardMessage[] = []
   const previewMedia: IncomingMediaRef[] = []
+  const previewCardLinks: ExtractedCardLink[] = []
   const nestedNodes: h[] = []
 
   for (const messageNode of params.childMessages) {
@@ -498,6 +729,7 @@ async function unpackPreExpandedSatoriForward(params: {
       source: `合并转发·${sender}`,
     })
     previewMedia.push(...extracted.media)
+    previewCardLinks.push(...extracted.cardLinks)
     if (extracted.text) {
       previewLines.push({ identity, sender, content: extracted.text, depth: params.depth })
     }
@@ -519,12 +751,14 @@ async function unpackPreExpandedSatoriForward(params: {
       maxMessages: params.maxMessages,
       lines: params.lines,
       media: params.media,
+      cardLinks: params.cardLinks,
     })
     if (didFetchFull) return
   }
 
   params.lines.push(...previewLines)
   params.media.push(...previewMedia)
+  params.cardLinks.push(...previewCardLinks)
   for (const nestedNode of nestedNodes) {
     await unpackForwardNode({
       node: nestedNode,
@@ -534,6 +768,7 @@ async function unpackPreExpandedSatoriForward(params: {
       maxMessages: params.maxMessages,
       lines: params.lines,
       media: params.media,
+      cardLinks: params.cardLinks,
     })
   }
 }
@@ -547,6 +782,7 @@ async function unpackForwardNode(params: {
   maxMessages: number
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
+  cardLinks: ExtractedCardLink[]
 }): Promise<void> {
   if (params.depth > params.maxDepth || params.lines.length >= params.maxMessages) return
 
@@ -561,6 +797,7 @@ async function unpackForwardNode(params: {
       maxMessages: params.maxMessages,
       lines: params.lines,
       media: params.media,
+      cardLinks: params.cardLinks,
     })
     return
   }
@@ -585,6 +822,7 @@ async function unpackForwardNode(params: {
       maxMessages: params.maxMessages,
       lines: params.lines,
       media: params.media,
+      cardLinks: params.cardLinks,
     })
     return
   }
@@ -599,6 +837,7 @@ async function unpackForwardNode(params: {
     maxMessages: params.maxMessages,
     lines: params.lines,
     media: params.media,
+    cardLinks: params.cardLinks,
   })
 }
 
@@ -610,6 +849,7 @@ async function fetchAndUnpackForwardViaInternal(params: {
   maxMessages: number
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
+  cardLinks: ExtractedCardLink[]
 }): Promise<boolean> {
   const internal = getQQInternal(params.bot)
   if (!internal?.getForwardMsg) return false
@@ -640,6 +880,7 @@ async function fetchAndUnpackForwardViaInternal(params: {
     maxMessages: params.maxMessages,
     lines: params.lines,
     media: params.media,
+    cardLinks: params.cardLinks,
   })
   return true
 }
@@ -813,6 +1054,7 @@ export async function extractRichMessageContent(params: {
 }): Promise<ExtractedMessageContent> {
   const baseExtraction = extractInlineElementTextAndMedia(params.elements, { selfId: params.selfId })
   const media: IncomingMediaRef[] = [...baseExtraction.media]
+  const cardLinks: ExtractedCardLink[] = [...baseExtraction.cardLinks]
   const pendingForwardTargets: PendingForwardTarget[] = baseExtraction.forwardNodes.map((node) => ({
     node,
     fallbackMessageId: params.messageId,
@@ -833,6 +1075,7 @@ export async function extractRichMessageContent(params: {
     if (resolvedQuote.extracted.text) quoteText = resolvedQuote.extracted.text
     if (resolvedQuote.extracted.hasSticker) hasSticker = true
     media.push(...resolvedQuote.extracted.media)
+    cardLinks.push(...resolvedQuote.extracted.cardLinks)
     for (const forwardNode of resolvedQuote.extracted.forwardNodes) {
       pendingForwardTargets.push({
         node: forwardNode,
@@ -859,16 +1102,19 @@ export async function extractRichMessageContent(params: {
         maxMessages,
         lines: forwardLines,
         media,
+        cardLinks,
       })
     }
   }
 
   const dedupedMedia = dedupeMediaRefs(media)
+  const dedupedCardLinks = dedupeCardLinks(cardLinks)
   const forwardIdentities = dedupeIdentities(forwardLines.map((line) => line.identity))
 
   return {
     text: baseExtraction.text,
     media: dedupedMedia,
+    cardLinks: dedupedCardLinks,
     quoteText,
     quoteAuthor: resolvedQuote.quoteAuthor,
     quoteIdentity: resolvedQuote.quoteIdentity,

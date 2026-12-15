@@ -438,6 +438,7 @@ function OverviewTab({ draft, patchDraft, schema, errors, status, reloadStatus }
 
   const agy = draft?.agy ?? {}
   const chat = draft?.chat ?? {}
+  const bilibili = draft?.bilibili ?? {}
   const stats = status?.stats ?? { calls: 0, failures: 0 }
   const successRate =
     stats.calls > 0 ? `${Math.round(((stats.calls - stats.failures) / stats.calls) * 100)}%` : '—'
@@ -621,6 +622,14 @@ function OverviewTab({ draft, patchDraft, schema, errors, status, reloadStatus }
           onToggle: (value) => patchDraft((cur) => ({ ...cur, agy: { ...cur.agy, enableMultimodal: value } })),
         }),
         h(ToggleCard, {
+          icon: 'video',
+          title: 'B 站视频解析缓存',
+          desc: `解析聊天中的 B 站链接与小程序卡片，缓存最高 ${bilibili.maxQuality ?? 1080}P 视频（${bilibili.cacheTtlDays ?? 3} 天）供 agy-cli 按需观看`,
+          checked: bilibili.enabled !== false,
+          onToggle: (value) =>
+            patchDraft((cur) => ({ ...cur, bilibili: { ...(cur.bilibili ?? {}), enabled: value } })),
+        }),
+        h(ToggleCard, {
           icon: 'messages-square',
           title: '合并转发聊天记录读取',
           desc: '递归展开群聊合并转发卡片（含嵌套转发与附图）',
@@ -663,12 +672,12 @@ function OverviewTab({ draft, patchDraft, schema, errors, status, reloadStatus }
     ),
 
     h(CollapsibleSchemaSection, {
-      title: '高级服务参数 & 本地 OpenAI 桥接设置',
+      title: '高级服务参数、B 站视频缓存 & 本地 OpenAI 桥接设置',
       schema,
       value: draft,
       onChange: (next) => patchDraft(() => next),
       errors,
-      fields: ['agy', 'openaiBridge'],
+      fields: ['agy', 'bilibili', 'openaiBridge'],
     }),
   )
 }
@@ -4202,6 +4211,7 @@ function DashboardOverviewCard() {
       { style: { display: 'flex', flexWrap: 'wrap', gap: 6 } },
       caps.webSearch && h(PillBadge, { label: '联网搜索', tone: 'green' }),
       caps.multimodal && h(PillBadge, { label: '原生多模态', tone: 'green' }),
+      caps.bilibiliParse && h(PillBadge, { label: 'B站视频解析', tone: 'blue' }),
       caps.presenceMode && h(PillBadge, { label: '拟真双态水群', tone: 'blue' }),
       caps.affectMode && h(PillBadge, { label: '动态心情兴趣', tone: 'purple' }),
       caps.forwardMessages && h(PillBadge, { label: '合并转发', tone: 'purple' }),

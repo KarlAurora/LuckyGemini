@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { lookup } from 'node:dns/promises'
-import { mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, link, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -72,6 +72,22 @@ export interface StagedMediaFile {
   sizeBytes: number
   label?: string
   source?: string
+  /** Whether the model should inspect this media directly or only on demand */
+  inspectionMode?: 'required' | 'on_demand'
+  /** Optional structured metadata (e.g. cached Bilibili video title/UP主/duration/quality) */
+  metadataSummary?: string
+}
+
+/** Pre-cached trusted local media file (e.g. Bilibili cache MP4) linked into a turn directory. */
+export interface TrustedLocalMediaFile {
+  kind: MediaKind
+  localPath: string
+  mime: string
+  sizeBytes: number
+  label?: string
+  source?: string
+  inspectionMode?: 'required' | 'on_demand'
+  metadataSummary?: string
 }
 
 export interface StagedMediaBundle {
@@ -378,6 +394,7 @@ export class MediaStager {
     options: {
       maxFiles?: number
       maxBytesPerFile?: number
+      trustedLocalFiles?: TrustedLocalMediaFile[]
       resolveFileId?: (fileId: string) => Promise<ResolvedFileResult | undefined>
       onWarn?: (message: string) => void
     } = {},
@@ -385,8 +402,9 @@ export class MediaStager {
     const maxFiles = Math.max(1, options.maxFiles ?? DEFAULT_MAX_STAGED_FILES)
     const maxBytes = Math.max(MIN_MAX_BYTES_PER_FILE, options.maxBytesPerFile ?? DEFAULT_MAX_BYTES_PER_FILE)
     const candidates = refs.slice(0, maxFiles)
+    const trustedLocalFiles = options.trustedLocalFiles ?? []
 
-    if (candidates.length === 0) {
+    if (candidates.length === 0 && trustedLocalFiles.length === 0) {
       return { files: [], cleanup: async () => {} }
     }
 
@@ -425,6 +443,37 @@ export class MediaStager {
       } catch (err) {
         options.onWarn?.(
           `Failed staging media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+
+    // Zero-copy hardlink trusted local cached files (e.g. cached Bilibili videos) into turnDir
+    // so agy-cli only receives sandboxed access to this turn's selected files.
+    for (let index = 0; index < trustedLocalFiles.length; index++) {
+      const trusted = trustedLocalFiles[index]
+      try {
+        const rawExt = extname(trusted.localPath).toLowerCase()
+        const ext = VALID_EXT_REGEX.test(rawExt) ? rawExt : MIME_TO_EXT[trusted.mime] ?? '.mp4'
+        const filename = `cached_${trusted.kind}_${index + 1}${ext}`
+        const localPath = join(turnDir, filename)
+        try {
+          await link(trusted.localPath, localPath)
+        } catch {
+          await copyFile(trusted.localPath, localPath)
+        }
+        files.push({
+          kind: trusted.kind,
+          localPath,
+          mime: trusted.mime,
+          sizeBytes: trusted.sizeBytes,
+          label: trusted.label,
+          source: trusted.source,
+          inspectionMode: trusted.inspectionMode,
+          metadataSummary: trusted.metadataSummary,
+        })
+      } catch (err) {
+        options.onWarn?.(
+          `Failed linking cached media [${trusted.kind}] (${trusted.source ?? trusted.label ?? 'unknown'}): ${err instanceof Error ? err.message : String(err)}`,
         )
       }
     }
