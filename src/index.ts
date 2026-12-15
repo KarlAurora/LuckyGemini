@@ -159,6 +159,38 @@ export type { NTFriendNudgePayload, NTGroupNudgePayload } from './bot/events.js'
 export { getQQInternal, isNTQQPlatform } from './bot/platform.js'
 export type { NTQQNativeGroups, QQInternalApi } from './bot/platform.js'
 export { resolveEmojiSpec, describeEmojiId, QQ_EMOJI_CATALOG } from './bot/emoji-catalog.js'
+export {
+  BACKUP_FORMAT,
+  BACKUP_SCHEMA_VERSION,
+  BACKUP_SECTION_KEYS,
+  buildBackupFilename,
+  computeSectionsChecksum,
+  decodeAndValidateBackupBundle,
+  encodeBackupBundle,
+  exportMigrationBundle,
+  getMigrationSummary,
+  importMigrationBundle,
+  listLocalBackups,
+  readLocalBackupFile,
+  resolveImportedConfig,
+  saveLocalBackupSnapshot,
+} from './migration/manager.js'
+export type {
+  BackupAssetFile,
+  BackupCounts,
+  BackupExportOptions,
+  BackupImportMode,
+  BackupImportOptions,
+  BackupImportResult,
+  BackupInspectionReport,
+  BackupSectionKey,
+  BackupStickerItem,
+  LocalBackupFileInfo,
+  LuckyGeminiBackupBundle,
+  LuckyGeminiBackupSections,
+  MigrationDeps,
+  MigrationSummary,
+} from './migration/manager.js'
 
 /** Optional dependency overrides and test hooks accepted by `apply()`. */
 export interface LuckyGeminiApplyOptions {
@@ -599,11 +631,7 @@ export function apply(
 
   const bridgeController = setupOpenAIBridge({ ctx, logger, executor, runtime, lorebook })
 
-  // Live config hot-update without restarting dependent plugins
-  const configEventBus = ctx as unknown as {
-    on(event: 'internal/update', listener: (next: Config) => void): void
-  }
-  configEventBus.on('internal/update', (next: Config) => {
+  const applyRuntimeConfigUpdate = (next: Config, options?: { reloadAssets?: boolean }) => {
     const previousSweepMinutes = runtime.config.memory.sweepIntervalMinutes
     runtime.config = next
     workspaces.updateGlobalConfig(next)
@@ -621,7 +649,17 @@ export function apply(
     lorebook.updateConfig(buildLorebookConfig(next.lorebook))
     memory.updateConfig(next.memory)
     bridgeController.update(next)
-    void reloadAssets().catch((err) => logger.warn('Failed reloading assets:', err))
+    if (options?.reloadAssets !== false) {
+      void reloadAssets().catch((err) => logger.warn('Failed reloading assets:', err))
+    }
+  }
+
+  // Live config hot-update without restarting dependent plugins
+  const configEventBus = ctx as unknown as {
+    on(event: 'internal/update', listener: (next: Config) => void): void
+  }
+  configEventBus.on('internal/update', (next: Config) => {
+    applyRuntimeConfigUpdate(next, { reloadAssets: true })
   })
 
   // Flush memories, workspace overrides & affect state cleanly on plugin disposal
@@ -654,6 +692,7 @@ export function apply(
         runtime,
         getDataDir,
         reloadAssets,
+        applyConfigInRuntime: (next) => applyRuntimeConfigUpdate(next, { reloadAssets: false }),
       }),
     )
   })
@@ -731,6 +770,7 @@ export function apply(
         activeChatHandler
           ? activeChatHandler.runMemoryReflection(scopeId)
           : affect.runMemoryReflectionCycle({ memory, scopeId, rng }),
+      getDataDir,
       reloadAssets,
     })
   })

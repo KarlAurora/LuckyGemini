@@ -1258,6 +1258,68 @@ export class AffectManager {
     return this.buildViewSync(state, scopeId)
   }
 
+  /**
+   * Exports a deep-cloned persisted affect state snapshot (`global`, `groups`, and `recentReflections`).
+   */
+  async exportSnapshot(nowMs = Date.now()): Promise<PersistedAffectState> {
+    const state = await this.ensureLoaded(nowMs)
+    await this.flush()
+    return structuredClone(state)
+  }
+
+  /**
+   * Imports a persisted affect state snapshot in either `replace` or `merge` mode and persists immediately.
+   */
+  async importSnapshot(
+    rawState: unknown,
+    mode: 'replace' | 'merge',
+    nowMs = Date.now(),
+  ): Promise<{ groupsImported: number; reflectionsImported: number }> {
+    if (!rawState || typeof rawState !== 'object' || Array.isArray(rawState)) {
+      throw new Error('Invalid affect state payload')
+    }
+    const normalized = normalizePersistedAffectState(rawState as Record<string, unknown>)
+    if (!normalized) {
+      throw new Error('Invalid affect state schema')
+    }
+
+    const current = await this.ensureLoaded(nowMs)
+    await this.flush()
+
+    if (mode === 'replace') {
+      this.state = structuredClone(normalized)
+    } else {
+      if (normalized.global.updatedAt >= current.global.updatedAt) {
+        current.global = structuredClone(normalized.global)
+      }
+      for (const [scopeId, incomingGroup] of Object.entries(normalized.groups)) {
+        const existingGroup = current.groups[scopeId]
+        if (!existingGroup || incomingGroup.updatedAt >= existingGroup.updatedAt) {
+          current.groups[scopeId] = structuredClone(incomingGroup)
+        }
+      }
+      const seenReflectionKeys = new Set<string>()
+      const mergedReflections: AffectReflectionEntry[] = []
+      for (const entry of [...current.recentReflections, ...normalized.recentReflections].sort(
+        (left, right) => left.timestamp - right.timestamp,
+      )) {
+        const key = `${entry.timestamp}|${entry.scopeId ?? ''}|${entry.thought}`
+        if (seenReflectionKeys.has(key)) continue
+        seenReflectionKeys.add(key)
+        mergedReflections.push(structuredClone(entry))
+      }
+      current.recentReflections = mergedReflections.slice(-MAX_STORED_REFLECTIONS)
+      this.state = current
+    }
+
+    this.markDirty()
+    await this.flush()
+    return {
+      groupsImported: Object.keys(normalized.groups).length,
+      reflectionsImported: normalized.recentReflections.length,
+    }
+  }
+
   private async collectWeightedMemories(
     memory: GroupMemoryManager,
     candidateGroups: string[],

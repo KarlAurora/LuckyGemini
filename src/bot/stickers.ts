@@ -376,4 +376,129 @@ export class StickerManager {
     })
     return lines.join('\n')
   }
+
+  /**
+   * Exports all stored stickers along with their base64-encoded image payloads.
+   */
+  async exportSnapshot(): Promise<Array<{ entry: StickerEntry; dataBase64: string }>> {
+    await this.ensureLoaded()
+    await this.writeChain.catch(() => {})
+    const dir = await this.ensureDir()
+    const items: Array<{ entry: StickerEntry; dataBase64: string }> = []
+    for (const sticker of this.stickers) {
+      try {
+        const bytes = await readFile(join(dir, sticker.filename))
+        items.push({
+          entry: structuredClone(sticker),
+          dataBase64: bytes.toString('base64'),
+        })
+      } catch {
+        // Skip entries whose backing image file is missing on disk
+      }
+    }
+    return items
+  }
+
+  /**
+   * Imports sticker metadata and image files in either `replace` (clean restore) or `merge` (SHA-256 deduplicated) mode.
+   */
+  async importSnapshot(
+    items: Array<{ entry?: Partial<StickerEntry>; dataBase64?: string }>,
+    mode: 'replace' | 'merge',
+    maxBytesPerSticker = 8 * 1024 * 1024,
+  ): Promise<{ imported: number; deduplicated: number; skipped: number }> {
+    await this.ensureLoaded()
+    await this.writeChain.catch(() => {})
+    const dir = await this.ensureDir()
+
+    if (mode === 'replace') {
+      const oldEntries = [...this.stickers]
+      this.stickers = []
+      await Promise.all(
+        oldEntries.map((entry) => rm(join(dir, entry.filename), { force: true }).catch(() => {})),
+      )
+    }
+
+    const usedIds = new Set(this.stickers.map((item) => item.id))
+    let imported = 0
+    let deduplicated = 0
+    let skipped = 0
+
+    for (const item of items) {
+      if (!item || typeof item.dataBase64 !== 'string' || !item.dataBase64.trim()) {
+        skipped++
+        continue
+      }
+      const bytes = Buffer.from(item.dataBase64, 'base64')
+      if (bytes.length === 0 || bytes.length > maxBytesPerSticker) {
+        skipped++
+        continue
+      }
+
+      const sha256 = createHash('sha256').update(bytes).digest('hex')
+      const rawEntry = item.entry && typeof item.entry === 'object' ? item.entry : {}
+      const cleanTags = normalizeStickerTags(rawEntry.tags)
+
+      const existing = this.stickers.find((sticker) => sticker.sha256 === sha256)
+      if (existing) {
+        if (cleanTags.length > 0) {
+          existing.tags = mergeUniqueStrings(existing.tags, cleanTags, MAX_STICKER_TAGS)
+        }
+        deduplicated++
+        continue
+      }
+
+      const { mime, ext } = sniffMimeAndExt(
+        bytes,
+        typeof rawEntry.mime === 'string' ? rawEntry.mime : undefined,
+        typeof rawEntry.name === 'string' ? rawEntry.name : undefined,
+      )
+
+      const candidateId =
+        typeof rawEntry.id === 'string' && /^[a-zA-Z0-9_-]{3,40}$/.test(rawEntry.id)
+          ? rawEntry.id
+          : `${STICKER_ID_PREFIX}${randomUUID().slice(0, STICKER_ID_RANDOM_CHARS)}`
+      const id = usedIds.has(candidateId)
+        ? `${STICKER_ID_PREFIX}${randomUUID().slice(0, STICKER_ID_RANDOM_CHARS)}`
+        : candidateId
+      usedIds.add(id)
+
+      const filename = `${id}${ext}`
+      await writeFile(join(dir, filename), bytes)
+
+      const entry: StickerEntry = {
+        id,
+        filename,
+        mime,
+        sha256,
+        name: (
+          (typeof rawEntry.name === 'string' ? rawEntry.name.trim() : '') ||
+          cleanTags[0] ||
+          id
+        ).slice(0, MAX_STICKER_NAME_CHARS),
+        tags: cleanTags,
+        emotion: (
+          (typeof rawEntry.emotion === 'string' ? rawEntry.emotion.trim() : '') ||
+          DEFAULT_STICKER_EMOTION
+        ).slice(0, MAX_STICKER_EMOTION_CHARS),
+        description: (
+          typeof rawEntry.description === 'string' ? rawEntry.description.trim() : ''
+        ).slice(0, MAX_STICKER_DESCRIPTION_CHARS),
+        source: rawEntry.source === 'collected' ? 'collected' : 'manual',
+        usageCount:
+          typeof rawEntry.usageCount === 'number' && Number.isFinite(rawEntry.usageCount) && rawEntry.usageCount >= 0
+            ? Math.round(rawEntry.usageCount)
+            : 0,
+        createdAt:
+          typeof rawEntry.createdAt === 'number' && Number.isFinite(rawEntry.createdAt)
+            ? rawEntry.createdAt
+            : Date.now(),
+      }
+      this.stickers.push(entry)
+      imported++
+    }
+
+    await this.persistIndex()
+    return { imported, deduplicated, skipped }
+  }
 }

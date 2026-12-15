@@ -30,7 +30,7 @@ import {
   promoteProfileToGlobalState,
 } from './promotion.js'
 import { computeTokenOverlapSimilarity, retrieveGroupMemories } from './retriever.js'
-import { MemoryStore } from './store.js'
+import { MemoryStore, sanitizeGroupMemoryState } from './store.js'
 import {
   GLOBAL_MEMORY_SCOPE,
   MEMORY_LIMITS,
@@ -1517,5 +1517,156 @@ export class GroupMemoryManager {
   /** Flushes all pending memory store writes to disk. */
   async flushAll(): Promise<void> {
     await this.store.flushAll()
+  }
+
+  /**
+   * Exports a consistent deep-cloned snapshot of the global memory workspace and all stored group workspaces.
+   */
+  async exportSnapshot(): Promise<{
+    global: GroupMemoryState
+    groups: Record<string, GroupMemoryState>
+  }> {
+    await this.store.flushAll()
+    const [globalState, groupIds] = await Promise.all([
+      this.store.loadGlobal(),
+      this.store.listStoredGroupIds(),
+    ])
+    const groups: Record<string, GroupMemoryState> = {}
+    for (const groupId of [...groupIds].sort()) {
+      const state = await this.store.load(groupId)
+      groups[groupId] = structuredClone(state)
+    }
+    return {
+      global: structuredClone(globalState),
+      groups,
+    }
+  }
+
+  /**
+   * Imports a memory snapshot (global + isolated group workspaces) using either full replacement (`replace`)
+   * or deduplicated state merge (`merge`).
+   */
+  async importSnapshot(
+    snapshot: {
+      global?: unknown
+      groups?: Record<string, unknown>
+    },
+    mode: 'replace' | 'merge',
+    nowMs = Date.now(),
+  ): Promise<{
+    globalMemories: number
+    globalProfiles: number
+    groupsImported: number
+    groupsRemoved: number
+    totalMemories: number
+    totalProfiles: number
+  }> {
+    await this.store.flushAll()
+
+    let globalMemories = 0
+    let globalProfiles = 0
+    if (snapshot.global !== undefined) {
+      const sanitizedGlobal = sanitizeGroupMemoryState(
+        snapshot.global,
+        GLOBAL_MEMORY_SCOPE,
+        '全局工作区',
+        nowMs,
+      )
+      if (sanitizedGlobal) {
+        if (mode === 'replace') {
+          const saved = await this.store.replaceState(GLOBAL_MEMORY_SCOPE, sanitizedGlobal.state, nowMs)
+          globalMemories = saved.memories.length
+          globalProfiles = Object.keys(saved.profiles).length
+        } else {
+          const currentGlobal = await this.store.loadGlobal()
+          mergeGroupWorkspaceStates(sanitizedGlobal.state, currentGlobal, {
+            targetGroupId: GLOBAL_MEMORY_SCOPE,
+            maxWorkingSize: this.config.workingBufferSize,
+            nowMs,
+          })
+          this.enforceCapacity(currentGlobal, nowMs)
+          this.store.markDirty(GLOBAL_MEMORY_SCOPE)
+          await this.store.flushGroup(GLOBAL_MEMORY_SCOPE)
+          globalMemories = currentGlobal.memories.length
+          globalProfiles = Object.keys(currentGlobal.profiles).length
+        }
+      }
+    }
+
+    const incomingGroups =
+      snapshot.groups && typeof snapshot.groups === 'object' && !Array.isArray(snapshot.groups)
+        ? snapshot.groups
+        : {}
+
+    const incomingGroupIds = new Set<string>()
+    for (const rawGroupId of Object.keys(incomingGroups)) {
+      const groupId = rawGroupId.trim()
+      if (!groupId || groupId === GLOBAL_MEMORY_SCOPE) continue
+      incomingGroupIds.add(groupId)
+    }
+
+    let groupsRemoved = 0
+    if (mode === 'replace') {
+      const existingGroupIds = await this.store.listStoredGroupIds()
+      for (const existingId of existingGroupIds) {
+        if (!incomingGroupIds.has(existingId)) {
+          const deleted = await this.store.deleteGroup(existingId)
+          if (deleted) groupsRemoved++
+        }
+      }
+    }
+
+    let groupsImported = 0
+    let totalMemories = globalMemories
+    let totalProfiles = globalProfiles
+
+    for (const groupId of [...incomingGroupIds].sort()) {
+      const sanitized = sanitizeGroupMemoryState(incomingGroups[groupId], groupId, undefined, nowMs)
+      if (!sanitized) continue
+
+      if (mode === 'replace') {
+        const saved = await this.store.replaceState(groupId, sanitized.state, nowMs)
+        groupsImported++
+        totalMemories += saved.memories.length
+        totalProfiles += Object.keys(saved.profiles).length
+      } else {
+        const existing = await this.store.load(groupId, sanitized.state.groupName)
+        const hasExistingData =
+          existing.workingBuffer.length > 0 ||
+          existing.memories.length > 0 ||
+          existing.archivedMemories.length > 0 ||
+          Object.keys(existing.profiles).length > 0 ||
+          existing.groupCulture.length > 0
+
+        if (!hasExistingData) {
+          const saved = await this.store.replaceState(groupId, sanitized.state, nowMs)
+          groupsImported++
+          totalMemories += saved.memories.length
+          totalProfiles += Object.keys(saved.profiles).length
+        } else {
+          mergeGroupWorkspaceStates(sanitized.state, existing, {
+            targetGroupId: groupId,
+            maxWorkingSize: this.getConfig(groupId).workingBufferSize,
+            nowMs,
+          })
+          this.enforceCapacity(existing, nowMs)
+          this.store.markDirty(groupId)
+          await this.store.flushGroup(groupId)
+          groupsImported++
+          totalMemories += existing.memories.length
+          totalProfiles += Object.keys(existing.profiles).length
+        }
+      }
+    }
+
+    await this.store.flushAll()
+    return {
+      globalMemories,
+      globalProfiles,
+      groupsImported,
+      groupsRemoved,
+      totalMemories,
+      totalProfiles,
+    }
   }
 }

@@ -642,4 +642,87 @@ export class WorkspaceConfigManager {
       style,
     }
   }
+
+  /**
+   * Exports persisted runtime workspace overrides and cross-platform scope aliases.
+   */
+  async exportRuntimeSnapshot(): Promise<{
+    version: 1
+    groups: Record<string, GroupWorkspaceOverride>
+    scopeAliases: Record<string, string>
+  }> {
+    await this.load()
+    await this.flush()
+    return {
+      version: 1,
+      groups: structuredClone(Object.fromEntries(this.runtimeOverrides.entries())),
+      scopeAliases: Object.fromEntries(this.runtimeAliases.entries()),
+    }
+  }
+
+  /**
+   * Imports persisted runtime workspace overrides and scope aliases in either `replace` or `merge` mode.
+   */
+  async importRuntimeSnapshot(
+    snapshot: {
+      groups?: Record<string, unknown>
+      scopeAliases?: Record<string, unknown>
+    },
+    mode: 'replace' | 'merge',
+  ): Promise<{ groupsImported: number; aliasesImported: number }> {
+    await this.load()
+    await this.flush()
+
+    if (mode === 'replace') {
+      this.runtimeOverrides.clear()
+      this.runtimeAliases.clear()
+    }
+
+    let groupsImported = 0
+    if (snapshot.groups && typeof snapshot.groups === 'object' && !Array.isArray(snapshot.groups)) {
+      for (const [key, rawValue] of Object.entries(snapshot.groups)) {
+        if (!rawValue || typeof rawValue !== 'object' || Array.isArray(rawValue)) continue
+        const rawOverride = rawValue as GroupWorkspaceOverride
+        const scopeId = normalizeWorkspaceScopeId(rawOverride.scopeId || key)
+        if (!scopeId) continue
+        const styleMigration = normalizeStylePartial(
+          rawOverride.style as Record<string, unknown> | undefined,
+        )
+        const migratedOverride: GroupWorkspaceOverride = {
+          ...structuredClone(rawOverride),
+          scopeId,
+          ...(styleMigration.style ? { style: styleMigration.style } : {}),
+        }
+        const merged = mergeOverrideLayer(
+          mode === 'merge' ? this.runtimeOverrides.get(scopeId) : undefined,
+          migratedOverride,
+          scopeId,
+        )
+        if (merged) {
+          this.runtimeOverrides.set(scopeId, merged)
+          groupsImported++
+        }
+      }
+    }
+
+    let aliasesImported = 0
+    if (
+      snapshot.scopeAliases &&
+      typeof snapshot.scopeAliases === 'object' &&
+      !Array.isArray(snapshot.scopeAliases)
+    ) {
+      for (const [aliasRaw, targetRaw] of Object.entries(snapshot.scopeAliases)) {
+        const fromScope = normalizeWorkspaceScopeId(aliasRaw)
+        const toScope = normalizeWorkspaceScopeId(String(targetRaw ?? ''))
+        if (fromScope && toScope && fromScope !== toScope) {
+          this.runtimeAliases.set(fromScope, toScope)
+          aliasesImported++
+        }
+      }
+    }
+
+    this.markDirty()
+    await this.flush()
+    return { groupsImported, aliasesImported }
+  }
 }

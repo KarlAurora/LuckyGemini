@@ -361,6 +361,13 @@ export class GroupPresenceManager {
   }
 
   /**
+   * Clears all tracked in-memory group presence records.
+   */
+  clearAll(): void {
+    this.groups.clear()
+  }
+
+  /**
    * Lists all tracked group presence records.
    */
   listRecords(): GroupPresenceRecord[] {

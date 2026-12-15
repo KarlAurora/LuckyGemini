@@ -3,6 +3,7 @@ import type { AgyExecutor } from '../agy/types.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import type { MemoryClarity, MemoryNode } from '../memory/types.js'
+import { listLocalBackups, saveLocalBackupSnapshot } from '../migration/manager.js'
 import { BUILTIN_PERSONA_PRESETS, BUILTIN_STYLE_PRESETS } from '../persona/presets.js'
 import type { AgyAiProviderService } from '../provider/service.js'
 import { clamp } from '../utils/math.js'
@@ -63,6 +64,7 @@ export interface LuckyGeminiCommandDeps {
   workspaces?: WorkspaceConfigManager
   triggerLurkScan?: (scopeId: string) => Promise<ScanOutcome>
   triggerReflection?: (scopeId: string) => Promise<MemoryReflectionResult>
+  getDataDir?: () => Promise<string>
   reloadAssets: () => Promise<{ presets: number; lorebooks: number }>
 }
 
@@ -338,6 +340,7 @@ function handleHelpCommand(): string {
     '- lg persona [预设名|reset]：查看或切换当前群人设（持久化到群工作区）',
     '- lg style [风格名|reset]：查看或切换当前群语言风格（持久化到群工作区）',
     '- lg lore <list|reload|mount|unmount|test> [参数]：管理类 SillyTavern 世界书',
+    '- lg backup [list]：一键导出本地迁移包快照到 backups/ 目录或查看历史快照',
     '- lg memory <stats|list|search|remember|pin|forget|promote|global|consolidate|sweep|profile> [参数]：管理群工作区与全局跨群记忆',
     '- lg sticker <list|del <id>>：查看或管理表情包库',
     '- lg reset：清空当前群短期工作缓冲（保留长期记忆）',
@@ -984,6 +987,49 @@ async function handleStickerCommand({ deps, argText }: CommandContext): Promise<
   return '用法：lg sticker <list|del <id>>'
 }
 
+async function handleBackupCommand({ deps, argText }: CommandContext): Promise<string> {
+  if (!deps.getDataDir || !deps.stickers) {
+    return '当前环境未启用本地备份目录，请通过 WebUI 工作台「迁移与备份」页面导出。'
+  }
+  const migrationDeps = {
+    runtime: deps.runtime,
+    memory: deps.memory,
+    stickers: deps.stickers,
+    workspaces: deps.workspaces,
+    affect: deps.affect,
+    presence: deps.presence,
+    getDataDir: deps.getDataDir,
+    reloadAssets: deps.reloadAssets,
+  }
+  const { operation } = parseSubcommandArgs(argText, 'create')
+  if (operation === 'list' || operation === 'ls') {
+    const backups = await listLocalBackups(migrationDeps)
+    if (backups.length === 0) {
+      return '暂无本地迁移包快照。发送 `lg backup` 可立即生成一份备份，或在 WebUI 工作台一键导出。'
+    }
+    return [
+      `本地迁移快照共 ${backups.length} 份（最新在前）：`,
+      ...backups.map((item) => {
+        const kb = Math.max(1, Math.round(item.sizeBytes / 1024))
+        return `- ${item.filename} (${kb} KB · ${new Date(item.modifiedAt).toLocaleString()})`
+      }),
+    ].join('\n')
+  }
+
+  const snapshot = await saveLocalBackupSnapshot(migrationDeps, {
+    includeSecrets: false,
+    includeStickers: true,
+    compress: true,
+  })
+  const kb = Math.max(1, Math.round(snapshot.sizeBytes / 1024))
+  return [
+    `已一键导出迁移包快照：${snapshot.filename} (${kb} KB)`,
+    `- 记忆：全局 ${snapshot.counts.globalMemories} 条 / ${snapshot.counts.groupMemories} 个群共 ${snapshot.counts.totalActiveMemories} 条 / ${snapshot.counts.totalProfiles} 份群友档案`,
+    `- 配置与资产：${snapshot.counts.workspaceOverrides} 个群覆写 · ${snapshot.counts.personaFiles} 个人设文件 · ${snapshot.counts.lorebookFiles} 本世界书 · ${snapshot.counts.stickers} 张表情包`,
+    '可在 WebUI 工作台「迁移与备份」中下载该文件并导入到其他设备。',
+  ].join('\n')
+}
+
 async function handleResetCommand({ deps, scopeId }: CommandContext): Promise<string> {
   await deps.memory.clearWorkingBuffer(scopeId)
   return '已清空当前群短期工作记忆缓冲（长期记忆与群友档案已保留）。'
@@ -1010,6 +1056,8 @@ const SUBCOMMAND_HANDLERS: Record<string, SubcommandHandler> = {
   mem: handleMemoryCommand,
   sticker: handleStickerCommand,
   stickers: handleStickerCommand,
+  backup: handleBackupCommand,
+  export: handleBackupCommand,
   reset: handleResetCommand,
 }
 

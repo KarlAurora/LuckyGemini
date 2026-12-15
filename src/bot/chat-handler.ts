@@ -474,6 +474,20 @@ export class GroupChatHandler {
   }
 
   /**
+   * Evicts transient caches across every scope (used after full backup replacement).
+   */
+  clearAllScopeCaches(): void {
+    for (const batch of this.pendingActiveBatches.values()) {
+      clearTimeout(batch.timer)
+    }
+    this.pendingActiveBatches.clear()
+    this.hasUnreadInActive.clear()
+    this.lastReplyAt.clear()
+    this.recentMediaCache.clear()
+    this.recentForwardCache.clear()
+  }
+
+  /**
    * Checks all active groups for idle timeout and transitions expired ones back to lurking.
    */
   checkActiveIdleTimeouts(nowMs = Date.now()): string[] {

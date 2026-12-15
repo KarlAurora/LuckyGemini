@@ -3,6 +3,7 @@ import type { ChatRuntimeState, GroupChatHandler } from '../../bot/chat-handler.
 import type { GroupPresenceManager } from '../../bot/presence.js'
 import type { StickerManager } from '../../bot/stickers.js'
 import type { AgyDriver } from '../../agy/driver.js'
+import type { Config } from '../../config.js'
 import type { LorebookEngine } from '../../lorebook/engine.js'
 import type { GroupMemoryManager } from '../../memory/manager.js'
 import type { WorkspaceConfigManager } from '../../workspace/config.js'
@@ -30,11 +31,16 @@ export interface LuckyGeminiWebUiDeps {
   presence?: GroupPresenceManager
   affect?: AffectManager
   workspaces?: WorkspaceConfigManager
-  chatHandler?: Pick<GroupChatHandler, 'clearScopeCaches'>
-  getChatHandler?: () => Pick<GroupChatHandler, 'clearScopeCaches'> | undefined
+  chatHandler?: Pick<GroupChatHandler, 'clearScopeCaches'> &
+    Partial<Pick<GroupChatHandler, 'clearAllScopeCaches'>>
+  getChatHandler?: () =>
+    | (Pick<GroupChatHandler, 'clearScopeCaches'> &
+        Partial<Pick<GroupChatHandler, 'clearAllScopeCaches'>>)
+    | undefined
   runtime: ChatRuntimeState
   getDataDir: () => Promise<string>
   reloadAssets: () => Promise<{ presets: number; lorebooks: number }>
+  applyConfigInRuntime?: (next: Config) => void
 }
 
 const WINDOWS_PATH_RE = /[A-Za-z]:\\[^\s"'<>]+/g

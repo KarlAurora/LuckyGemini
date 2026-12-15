@@ -6,10 +6,14 @@ const RENAME_RETRY_DELAYS_MS = [20, 60, 150]
 
 let atomicWriteSeq = 0
 
-async function writeAndSyncFile(filePath: string, content: string): Promise<void> {
+async function writeAndSyncFile(filePath: string, content: string | Uint8Array): Promise<void> {
   const handle = await open(filePath, 'w')
   try {
-    await handle.writeFile(content, 'utf8')
+    if (typeof content === 'string') {
+      await handle.writeFile(content, 'utf8')
+    } else {
+      await handle.writeFile(content)
+    }
     await handle.sync()
   } finally {
     await handle.close()
@@ -21,10 +25,10 @@ async function sleepMs(ms: number): Promise<void> {
 }
 
 /**
- * Atomically writes UTF-8 text content to `filePath` using a synced unique temp file
+ * Atomically writes UTF-8 text or binary bytes to `filePath` using a synced unique temp file
  * plus rename, retrying transient Windows file locks before falling back safely.
  */
-export async function atomicWriteFile(filePath: string, content: string): Promise<void> {
+export async function atomicWriteFile(filePath: string, content: string | Uint8Array): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true })
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${++atomicWriteSeq}.tmp`
   await writeAndSyncFile(tmpPath, content)

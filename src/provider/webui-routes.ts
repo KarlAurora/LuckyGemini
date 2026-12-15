@@ -9,6 +9,7 @@ import {
   type LuckyGeminiWebUiDeps,
 } from './routes/common.js'
 import { handleMemoryRoutes } from './routes/memory-routes.js'
+import { handleMigrationRoutes } from './routes/migration-routes.js'
 import { handleStatusRoutes } from './routes/status-routes.js'
 import { handleStickerRoutes } from './routes/sticker-routes.js'
 import { handleWorkspaceRoutes } from './routes/workspace-routes.js'
@@ -65,7 +66,8 @@ export function createLuckyGeminiWebUiHandler(deps: LuckyGeminiWebUiDeps) {
           (await handleAssetRoutes(path, request, deps)) ??
           (await handleWorkspaceRoutes(path, url, request, deps)) ??
           (await handleMemoryRoutes(path, url, request, deps)) ??
-          (await handleStickerRoutes(path, request, deps))
+          (await handleStickerRoutes(path, request, deps)) ??
+          (await handleMigrationRoutes(path, url, request, deps))
 
         return response ?? jsonErr('not found', 404)
       } catch {

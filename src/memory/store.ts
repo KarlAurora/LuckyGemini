@@ -127,6 +127,64 @@ function migrateAndSanitizeMemoryNodes(memories: unknown[], nowMs = Date.now()):
 }
 
 /**
+ * Validates and normalizes an untrusted/persisted `GroupMemoryState` object (e.g. from disk or a backup bundle),
+ * ensuring required containers exist and numeric forgetting fields are finite.
+ */
+export function sanitizeGroupMemoryState(
+  raw: unknown,
+  expectedGroupId: string,
+  groupNameOverride?: string,
+  nowMs = Date.now(),
+): { state: GroupMemoryState; wasMigrated: boolean } | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const parsed = raw as Record<string, unknown>
+  if (parsed.version !== 1 || typeof parsed.groupId !== 'string') return undefined
+
+  const cloned = structuredClone(parsed) as unknown as GroupMemoryState
+  let wasMigrated = cloned.groupId !== expectedGroupId
+  cloned.groupId = expectedGroupId
+
+  if (!Array.isArray(cloned.workingBuffer)) {
+    cloned.workingBuffer = []
+    wasMigrated = true
+  }
+  if (!Array.isArray(cloned.memories)) {
+    cloned.memories = []
+    wasMigrated = true
+  }
+  if (!Array.isArray(cloned.archivedMemories)) {
+    cloned.archivedMemories = []
+    wasMigrated = true
+  }
+  if (!cloned.profiles || typeof cloned.profiles !== 'object' || Array.isArray(cloned.profiles)) {
+    cloned.profiles = {}
+    wasMigrated = true
+  }
+  if (!Array.isArray(cloned.groupCulture)) {
+    cloned.groupCulture = []
+    wasMigrated = true
+  }
+  if (!Number.isFinite(cloned.unconsolidatedCount)) {
+    cloned.unconsolidatedCount = 0
+    wasMigrated = true
+  }
+  if (!Number.isFinite(cloned.lastConsolidatedAt)) {
+    cloned.lastConsolidatedAt = 0
+    wasMigrated = true
+  }
+  if (groupNameOverride) {
+    cloned.groupName = groupNameOverride
+  }
+
+  const { sanitized, wasMigrated: nodesMigrated } = migrateAndSanitizeMemoryNodes(
+    cloned.memories,
+    nowMs,
+  )
+  cloned.memories = sanitized
+  return { state: cloned, wasMigrated: wasMigrated || nodesMigrated }
+}
+
+/**
  * Zero-native-dependency atomic JSON store for per-group memories.
  * Serializes per-group writes, preserves corrupted files as read-only backups instead of
  * silently overwriting them, and bounds in-memory group cache via LRU eviction.
@@ -268,28 +326,15 @@ export class MemoryStore {
     }
 
     try {
-      const parsed = JSON.parse(rawContent) as Record<string, unknown>
-      if (parsed && typeof parsed === 'object' && parsed.version === 1 && typeof parsed.groupId === 'string') {
-        const state = parsed as unknown as GroupMemoryState
-        if (!Array.isArray(state.workingBuffer)) state.workingBuffer = []
-        if (!Array.isArray(state.memories)) state.memories = []
-        if (!Array.isArray(state.archivedMemories)) state.archivedMemories = []
-        if (!state.profiles || typeof state.profiles !== 'object' || Array.isArray(state.profiles)) {
-          state.profiles = {}
-        }
-        if (!Array.isArray(state.groupCulture)) state.groupCulture = []
-        if (!Number.isFinite(state.unconsolidatedCount)) state.unconsolidatedCount = 0
-        if (!Number.isFinite(state.lastConsolidatedAt)) state.lastConsolidatedAt = 0
-        if (groupName) state.groupName = groupName
-
-        const { sanitized, wasMigrated } = migrateAndSanitizeMemoryNodes(state.memories)
-        state.memories = sanitized
+      const parsed = JSON.parse(rawContent) as unknown
+      const sanitizedResult = sanitizeGroupMemoryState(parsed, groupId, groupName)
+      if (sanitizedResult) {
         this.readOnlyGroups.delete(groupId)
-        this.setCacheEntry(groupId, state)
-        if (wasMigrated) {
+        this.setCacheEntry(groupId, sanitizedResult.state)
+        if (sanitizedResult.wasMigrated) {
           this.markDirty(groupId)
         }
-        return state
+        return sanitizedResult.state
       }
       throw new Error(`Invalid memory schema version or groupId for "${groupId}"`)
     } catch (err) {
@@ -438,5 +483,30 @@ export class MemoryStore {
       // Directory scan failure leaves cached group IDs intact
     }
     return [...groupIds]
+  }
+
+  /**
+   * Atomically replaces a group's (or global workspace's) state in cache and persists it to disk,
+   * clearing any prior read-only protection flag on that scope.
+   */
+  async replaceState(groupId: string, rawState: unknown, nowMs = Date.now()): Promise<GroupMemoryState> {
+    const sanitizedResult = sanitizeGroupMemoryState(
+      rawState,
+      groupId,
+      groupId === GLOBAL_MEMORY_SCOPE ? GLOBAL_WORKSPACE_LABEL : undefined,
+      nowMs,
+    )
+    if (!sanitizedResult) {
+      throw new Error(`Invalid memory state payload for "${groupId}"`)
+    }
+    const pendingWrite = this.writeChains.get(groupId)
+    if (pendingWrite) {
+      await pendingWrite.catch(() => {})
+    }
+    this.readOnlyGroups.delete(groupId)
+    this.setCacheEntry(groupId, sanitizedResult.state)
+    this.dirtyGroups.add(groupId)
+    await this.flushGroup(groupId)
+    return sanitizedResult.state
   }
 }
