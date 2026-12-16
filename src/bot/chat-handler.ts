@@ -38,7 +38,7 @@ export type { ScanOutcome }
 
 const DEFAULT_SPEAKER_NAME = '群友'
 const QQ_OPENID_HEX_REGEX = /^[0-9A-F]{32}$/i
-const LG_COMMAND_PREFIX_REGEX = /^[!/／]?\s*lg(?:\s|$)/i
+const LG_COMMAND_PREFIX_REGEX = /^[!/／]?\s*lg(?:[\s.]|$)/i
 const IMAGE_REF_PATTERN =
   /这张图|那张图|上图|配图|原图|看图|发图|截图|照片|表情包|画的|转发的|聊天记录|看看这|看看那|怎么看这|什么意思|评价一下/
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g

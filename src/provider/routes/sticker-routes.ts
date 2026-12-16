@@ -1,7 +1,9 @@
+import { ALLOWED_STICKER_MIMES } from '../../bot/stickers.js'
 import {
   DEFAULT_STICKER_EMOTION,
   MAX_STICKER_BYTES,
   STICKER_CACHE_CONTROL,
+  getErrorMessage,
   jsonErr,
   jsonFoundOr404,
   jsonOk,
@@ -41,10 +43,15 @@ export async function handleStickerRoutes(
     }
     const file = await deps.stickers.readStickerFile(stickerId)
     if (!file) return new Response('Not found', { status: 404 })
+    const safeMime = ALLOWED_STICKER_MIMES.has(file.mime)
+      ? file.mime
+      : 'application/octet-stream'
     return new Response(new Uint8Array(file.bytes), {
       status: 200,
       headers: {
-        'content-type': file.mime,
+        'content-type': safeMime,
+        'x-content-type-options': 'nosniff',
+        'content-security-policy': "default-src 'none'; sandbox",
         'cache-control': STICKER_CACHE_CONTROL,
       },
     })
@@ -75,16 +82,20 @@ export async function handleStickerRoutes(
       return jsonErr('单张表情包不能超过 8MB', 413)
     }
     const tags = parseStringList(body.tags, 'whitespace') ?? []
-    const result = await deps.stickers.addFromBytes({
-      bytes,
-      mime: match[1] || undefined,
-      name: typeof body.name === 'string' ? body.name : undefined,
-      tags,
-      emotion: typeof body.emotion === 'string' ? body.emotion : DEFAULT_STICKER_EMOTION,
-      description: typeof body.description === 'string' ? body.description : '',
-      source: 'manual',
-    })
-    return jsonOk(result)
+    try {
+      const result = await deps.stickers.addFromBytes({
+        bytes,
+        mime: match[1] || undefined,
+        name: typeof body.name === 'string' ? body.name : undefined,
+        tags,
+        emotion: typeof body.emotion === 'string' ? body.emotion : DEFAULT_STICKER_EMOTION,
+        description: typeof body.description === 'string' ? body.description : '',
+        source: 'manual',
+      })
+      return jsonOk(result)
+    } catch (error) {
+      return jsonErr(getErrorMessage(error), 400)
+    }
   }
 
   if (path === '/api/luckygemini/stickers/update' && request.method === 'POST') {

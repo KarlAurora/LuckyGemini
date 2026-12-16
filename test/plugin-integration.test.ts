@@ -85,6 +85,7 @@ describe('LuckyGemini LuckyLilliaBot end-to-end integration', () => {
 
     // 2. Test group chat observation + lorebook + memory + commands via TestBot
     const bot = app.bot({ platform: 'luckylillia', selfId: '99999' })
+    app.commands.owners.push('10001')
 
     // Silent observation (no mention -> bot observes but does not reply)
     const silentReplies = await bot.receive('我超喜欢喝月影冷萃和听爵士乐', {

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -28,6 +28,17 @@ const MS_PER_SECOND = 1000
 const DEFAULT_BINARY_PATH = 'agy'
 const DEFAULT_MODEL_ID = 'agy-default'
 const SCHEMA_TEMP_PREFIX = 'lucky-gemini-schema-'
+const DANGEROUS_TOOL_DENY_PATTERNS = [
+  'command(*)',
+  'run_command(*)',
+  'bash(*)',
+  'powershell(*)',
+  'write_file(*)',
+  'edit_file(*)',
+  'delete_file(*)',
+  'run_workflow(*)',
+  'call_mcp_tool(*)',
+] as const
 const SETTINGS_TEMP_PREFIX = 'lucky-gemini-settings-'
 const WINDOWS_SHELL_SCRIPT_PATTERN = /\.(cmd|bat)$/i
 const WINDOWS_MAX_ARG_PROMPT_CHARS = 24_000
@@ -402,7 +413,7 @@ export class AgyDriver implements AgyExecutor {
     }
 
     if (shouldDenyDangerousTools) {
-      deny.push('command(*)', 'write_file(*)')
+      deny.push(...DANGEROUS_TOOL_DENY_PATTERNS)
     }
 
     const base: Record<string, unknown> = {}
@@ -480,9 +491,24 @@ export class AgyDriver implements AgyExecutor {
     return args
   }
 
-  private spawnAgyChild(args: string[], stdinText?: string): ChildProcess {
+  private async resolveSpawnCwd(): Promise<string> {
+    if (this.config.cwd) {
+      await mkdir(this.config.cwd, { recursive: true }).catch(() => {})
+      return this.config.cwd
+    }
+    if (this.config.resolveCwd) {
+      const resolved = await this.config.resolveCwd()
+      if (resolved) {
+        await mkdir(resolved, { recursive: true }).catch(() => {})
+        return resolved
+      }
+    }
+    return process.cwd()
+  }
+
+  private spawnAgyChild(args: string[], stdinText?: string, cwdOverride?: string): ChildProcess {
     const binary = this.config.binaryPath.trim() || DEFAULT_BINARY_PATH
-    const cwd = this.config.cwd || process.cwd()
+    const cwd = cwdOverride || this.config.cwd || process.cwd()
 
     const child = isWindowsShellScript(binary)
       ? spawn(
@@ -626,9 +652,11 @@ export class AgyDriver implements AgyExecutor {
         useStdin,
       })
       const timeoutMs = request.timeoutMs ?? this.config.timeoutMs
+      const spawnCwd = await this.resolveSpawnCwd()
       child = this.spawnAgyChild(
         args,
         useStdin ? buildStreamJsonStdinPayload(request.prompt) : undefined,
+        spawnCwd,
       )
 
       let hasTimedOut = false
@@ -775,7 +803,7 @@ export class AgyDriver implements AgyExecutor {
     }
   }
 
-  private execProcess(
+  private async execProcess(
     args: string[],
     options: { timeoutMs: number; signal?: AbortSignal; stdinText?: string },
   ): Promise<{
@@ -785,10 +813,11 @@ export class AgyDriver implements AgyExecutor {
     hasTimedOut: boolean
     spawnErrorCode?: string
   }> {
+    const spawnCwd = await this.resolveSpawnCwd()
     return new Promise((resolve) => {
       let child: ChildProcess
       try {
-        child = this.spawnAgyChild(args, options.stdinText)
+        child = this.spawnAgyChild(args, options.stdinText, spawnCwd)
       } catch (error) {
         resolve({
           stdout: '',

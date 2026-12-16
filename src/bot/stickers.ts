@@ -16,6 +16,29 @@ const MAX_STICKER_DESCRIPTION_CHARS = 120
 const DEFAULT_MAX_COLLECTED_STICKERS = 80
 const DEFAULT_CATALOG_MAX_ITEMS = 24
 const DEFAULT_STICKER_EMOTION = '通用'
+const SAFE_STICKER_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(?:png|jpg|gif|webp|bmp)$/
+
+/** Strict raster image MIME types permitted for stored stickers (prevents SVG/HTML XSS on WebUI origin). */
+export const ALLOWED_STICKER_MIMES = new Set<string>([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/bmp',
+])
+
+/** Sniffs raster image MIME/extension strictly from binary magic bytes (ignores untrusted hints). */
+export function sniffStrictStickerRaster(
+  bytes: Uint8Array,
+): { mime: string; ext: string } | undefined {
+  const detected = sniffMimeAndExt(bytes)
+  if (!ALLOWED_STICKER_MIMES.has(detected.mime)) return undefined
+  return detected
+}
+
+function isSafeStickerFilename(filename: unknown): filename is string {
+  return typeof filename === 'string' && SAFE_STICKER_FILENAME_RE.test(filename)
+}
 
 const STICKER_MATCH_WEIGHTS = {
   exactName: 10,
@@ -128,7 +151,13 @@ export class StickerManager {
           try {
             const parsed = JSON.parse(await readFile(indexPath, 'utf8')) as StickerIndexFile
             if (parsed && Array.isArray(parsed.stickers)) {
-              this.stickers = parsed.stickers
+              this.stickers = parsed.stickers.filter(
+                (entry) =>
+                  entry &&
+                  typeof entry.id === 'string' &&
+                  isSafeStickerFilename(entry.filename) &&
+                  ALLOWED_STICKER_MIMES.has(entry.mime),
+              )
             }
           } catch {
             this.stickers = []
@@ -208,7 +237,11 @@ export class StickerManager {
     }
 
     const dir = await this.ensureDir()
-    const { mime, ext } = sniffMimeAndExt(params.bytes, params.mime, params.name)
+    const detected = sniffStrictStickerRaster(params.bytes)
+    if (!detected) {
+      throw new Error('仅支持 PNG/JPG/GIF/WebP/BMP 格式的有效图片作为表情包')
+    }
+    const { mime, ext } = detected
     const id = `${STICKER_ID_PREFIX}${randomUUID().slice(0, STICKER_ID_RANDOM_CHARS)}`
     const filename = `${id}${ext}`
     await writeFile(join(dir, filename), params.bytes)
@@ -275,7 +308,9 @@ export class StickerManager {
     if (stickerIndex < 0) return false
     const [removed] = this.stickers.splice(stickerIndex, 1)
     const dir = await this.ensureDir()
-    await rm(join(dir, removed.filename), { force: true }).catch(() => {})
+    if (isSafeStickerFilename(removed.filename)) {
+      await rm(join(dir, removed.filename), { force: true }).catch(() => {})
+    }
     await this.persistIndex()
     return true
   }
@@ -288,11 +323,13 @@ export class StickerManager {
   ): Promise<{ bytes: Buffer; mime: string; entry: StickerEntry } | undefined> {
     await this.ensureLoaded()
     const entry = this.stickers.find((sticker) => sticker.id === id)
-    if (!entry) return undefined
+    if (!entry || !isSafeStickerFilename(entry.filename)) return undefined
     const dir = await this.ensureDir()
     try {
       const bytes = await readFile(join(dir, entry.filename))
-      return { bytes, mime: entry.mime, entry }
+      const detected = sniffStrictStickerRaster(bytes)
+      if (!detected) return undefined
+      return { bytes, mime: detected.mime, entry }
     } catch {
       return undefined
     }
@@ -448,11 +485,12 @@ export class StickerManager {
         continue
       }
 
-      const { mime, ext } = sniffMimeAndExt(
-        bytes,
-        typeof rawEntry.mime === 'string' ? rawEntry.mime : undefined,
-        typeof rawEntry.name === 'string' ? rawEntry.name : undefined,
-      )
+      const detected = sniffStrictStickerRaster(bytes)
+      if (!detected) {
+        skipped++
+        continue
+      }
+      const { mime, ext } = detected
 
       const candidateId =
         typeof rawEntry.id === 'string' && /^[a-zA-Z0-9_-]{3,40}$/.test(rawEntry.id)

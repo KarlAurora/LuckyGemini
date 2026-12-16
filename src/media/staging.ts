@@ -227,6 +227,54 @@ function isPrivateIpv4(ip: string): boolean {
   return false
 }
 
+/** Error raised when a remote media URL is blocked by SSRF protections. */
+export class SsrfBlockedError extends Error {
+  readonly name = 'SsrfBlockedError'
+}
+
+function ipv4FromHexPair(hi: number, lo: number): string {
+  return `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`
+}
+
+function expandIpv6Groups(rawIp: string): number[] | undefined {
+  let addr = rawIp.split('%')[0]
+  const lastColon = addr.lastIndexOf(':')
+  if (addr.includes('.')) {
+    if (lastColon < 0) return undefined
+    const ipv4Tail = addr.slice(lastColon + 1)
+    if (isIP(ipv4Tail) !== 4) return undefined
+    const parts = ipv4Tail.split('.').map((part) => Number(part))
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return undefined
+    }
+    const hi = ((parts[0] << 8) | parts[1]).toString(16)
+    const lo = ((parts[2] << 8) | parts[3]).toString(16)
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`
+  }
+
+  const halves = addr.split('::')
+  if (halves.length > 2) return undefined
+
+  const left = halves[0] ? halves[0].split(':') : []
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : []
+  let fullHex: string[]
+  if (halves.length === 2) {
+    const missing = 8 - (left.length + right.length)
+    if (missing < 0) return undefined
+    fullHex = [...left, ...new Array<string>(missing).fill('0'), ...right]
+  } else {
+    if (left.length !== 8) return undefined
+    fullHex = left
+  }
+
+  const groups: number[] = []
+  for (const hex of fullHex) {
+    if (!/^[0-9a-f]{1,4}$/.test(hex)) return undefined
+    groups.push(Number.parseInt(hex, 16))
+  }
+  return groups
+}
+
 /** Returns `true` when an IPv4/IPv6 address belongs to loopback, link-local, or private ranges. */
 export function isPrivateOrLoopbackIp(rawIp: string): boolean {
   const ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '')
@@ -234,55 +282,78 @@ export function isPrivateOrLoopbackIp(rawIp: string): boolean {
   if (family === 4) return isPrivateIpv4(ip)
   if (family !== 6) return true
 
-  if (ip === '::' || ip === '::1') return true
-  if (ip.startsWith('::ffff:')) {
-    const mapped = ip.slice('::ffff:'.length)
-    if (isIP(mapped) === 4) return isPrivateIpv4(mapped)
-    const hexParts = mapped.split(':')
-    if (hexParts.length === 2) {
-      const hi = Number.parseInt(hexParts[0], 16)
-      const lo = Number.parseInt(hexParts[1], 16)
-      if (Number.isFinite(hi) && Number.isFinite(lo)) {
-        return isPrivateIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`)
-      }
-    }
+  const groups = expandIpv6Groups(ip)
+  if (!groups) return true
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups
+
+  // Unspecified (::), loopback (::1), and deprecated IPv4-compatible (::/96)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true
+  // IPv4-mapped IPv6 (::ffff:0:0/96, compressed or uncompressed)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return isPrivateIpv4(ipv4FromHexPair(g6, g7))
+  }
+  // IPv4-translated (::ffff:0:0:0/96)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) return true
+  // NAT64 well-known prefix (64:ff9b::/96) -> check embedded IPv4
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return isPrivateIpv4(ipv4FromHexPair(g6, g7))
+  }
+  // NAT64 local-use prefix (64:ff9b:1::/48)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001) return true
+  // Discard-only (100::/64)
+  if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true
+  // Teredo (2001:0000::/32) & Documentation (2001:0db8::/32) & Benchmarking (2001:0002::/48)
+  if (g0 === 0x2001 && (g1 === 0x0000 || g1 === 0x0db8 || (g1 === 0x0002 && g2 === 0x0000))) {
     return true
   }
-  if (ip.startsWith('fc') || ip.startsWith('fd')) return true
-  if (/^fe[89ab]/.test(ip)) return true
-  if (ip.startsWith('ff')) return true
+  // 6to4 (2002::/16) -> check embedded IPv4
+  if (g0 === 0x2002) {
+    return isPrivateIpv4(ipv4FromHexPair(g1, g2))
+  }
+  // Unique Local (fc00::/7), Link-Local (fe80::/10), deprecated Site-Local (fec0::/10), Multicast (ff00::/8)
+  if ((g0 & 0xfe00) === 0xfc00) return true
+  if ((g0 & 0xffc0) === 0xfe80) return true
+  if ((g0 & 0xffc0) === 0xfec0) return true
+  if ((g0 & 0xff00) === 0xff00) return true
   return false
 }
 
 /** Validates that a remote media URL uses HTTP(S) and resolves strictly to public IP addresses. */
 export async function assertSafeRemoteUrl(rawUrl: string): Promise<URL> {
-  const parsed = new URL(rawUrl)
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new SsrfBlockedError(`Malformed remote URL: ${rawUrl}`)
+  }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Unsupported remote protocol: ${parsed.protocol}`)
+    throw new SsrfBlockedError(`Unsupported remote protocol: ${parsed.protocol}`)
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Credentials in remote media URL are not allowed')
+    throw new SsrfBlockedError('Credentials in remote media URL are not allowed')
   }
   const hostname = parsed.hostname.trim().toLowerCase()
   if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost')) {
-    throw new Error(`Blocked loopback hostname: ${hostname}`)
+    throw new SsrfBlockedError(`Blocked loopback hostname: ${hostname}`)
   }
 
   const strippedHost = hostname.replace(/^\[|\]$/g, '')
   if (isIP(strippedHost)) {
     if (isPrivateOrLoopbackIp(strippedHost)) {
-      throw new Error(`Blocked private or loopback IP: ${strippedHost}`)
+      throw new SsrfBlockedError(`Blocked private or loopback IP: ${strippedHost}`)
     }
     return parsed
   }
 
   const addresses = await lookup(strippedHost, { all: true })
   if (!addresses.length) {
-    throw new Error(`Unable to resolve hostname: ${strippedHost}`)
+    throw new SsrfBlockedError(`Unable to resolve hostname: ${strippedHost}`)
   }
   for (const record of addresses) {
     if (isPrivateOrLoopbackIp(record.address)) {
-      throw new Error(`Blocked private or loopback resolution for ${strippedHost}: ${record.address}`)
+      throw new SsrfBlockedError(
+        `Blocked private or loopback resolution for ${strippedHost}: ${record.address}`,
+      )
     }
   }
   return parsed
@@ -497,6 +568,7 @@ export class MediaStager {
     maxBytes: number,
     kind: MediaKind,
   ): Promise<FetchedMediaBytes | undefined> {
+    let sawRedirect = false
     try {
       let currentUrl = url
       for (let hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
@@ -508,6 +580,7 @@ export class MediaStager {
         })
 
         if (response.status >= 300 && response.status < 400) {
+          sawRedirect = true
           const location = response.headers.get('location')
           await response.body?.cancel().catch(() => {})
           if (!location || hop === MAX_HTTP_REDIRECTS) return undefined
@@ -533,12 +606,16 @@ export class MediaStager {
         }
         return undefined
       }
-    } catch {
-      // Fall through so caller can try resolveFileId fallback
+    } catch (error) {
+      // Never fall through to `this.http.file(url)` (which auto-follows redirects) after an SSRF block or redirect hop.
+      if (error instanceof SsrfBlockedError || sawRedirect) {
+        return undefined
+      }
+      // Fall through for direct-fetch transport errors only
     }
 
-    // Only attempt injected `ctx.http` fallback when the URL itself passes SSRF validation.
-    if (this.http) {
+    // Only attempt injected `ctx.http` fallback when no redirect occurred and the initial URL passes SSRF validation.
+    if (this.http && !sawRedirect) {
       try {
         await assertSafeRemoteUrl(url)
         const downloaded = await this.http.file(url, { timeout: HTTP_DOWNLOAD_TIMEOUT_MS })

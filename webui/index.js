@@ -3613,7 +3613,7 @@ function MigrationTab({ reloadStatus, isDirty, applyImportedConfig }) {
             checked: includeSecrets,
             onChange: (e) => setIncludeSecrets(e.target.checked),
           }),
-          '包含敏感凭据（OpenAI 桥接 API Key，默认脱敏排除）',
+          '包含敏感凭据（OpenAI 桥接 API Key、B 站 SESSDATA，默认脱敏排除）',
         ),
       ),
     ),
@@ -3840,7 +3840,7 @@ function MigrationTab({ reloadStatus, isDirty, applyImportedConfig }) {
               { className: 'text-xs text-theme-muted' },
               '导入前会自动在 backups/ 创建本机当前数据的回滚快照',
             ),
-            h(InlineConfirmButton, {
+            h(ConfirmActionButton, {
               actionKey: 'execute-import',
               confirmKey,
               setConfirmKey,
@@ -3961,7 +3961,7 @@ function MigrationTab({ reloadStatus, isDirty, applyImportedConfig }) {
                     h(Icon, { name: 'download', size: 13 }),
                     '下载',
                   ),
-                  h(InlineConfirmButton, {
+                  h(ConfirmActionButton, {
                     actionKey: `restore:${item.filename}`,
                     confirmKey,
                     setConfirmKey,
@@ -4133,7 +4133,7 @@ function LuckyGeminiWorkbench() {
 // ── Custom Config Dialog (replaces giant ungrouped modal in Plugin Manager) ──
 
 const MODAL_TABS = [
-  { id: 'agy', label: 'AGY 与能力', icon: 'cpu', fields: ['agy'] },
+  { id: 'agy', label: 'AGY 与能力', icon: 'cpu', fields: ['agy', 'bilibili'] },
   {
     id: 'chat',
     label: '群聊与分群活跃度',

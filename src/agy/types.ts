@@ -53,6 +53,8 @@ export interface AgyDriverConfig {
   inputTransport?: 'arg' | 'stdin'
   /** Working directory for spawned agy processes */
   cwd?: string
+  /** Optional lazy resolver for an isolated working directory (takes precedence over `process.cwd()`) */
+  resolveCwd?: () => Promise<string>
   /** Optional extra CLI flags */
   extraArgs?: string[]
   /** Optional transient settings passed via `--settings` */

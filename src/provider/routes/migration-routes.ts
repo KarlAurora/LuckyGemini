@@ -210,9 +210,12 @@ export async function handleMigrationRoutes(
     try {
       let exportOptions: BackupExportOptions
       if (request.method === 'GET') {
+        if (parseBoolParam(url.searchParams.get('includeSecrets'), false)) {
+          return jsonErr('包含敏感凭据的迁移包导出仅支持 POST 请求', 405)
+        }
         exportOptions = {
           sections: parseSectionsParam(url.searchParams.get('sections')),
-          includeSecrets: parseBoolParam(url.searchParams.get('includeSecrets'), false),
+          includeSecrets: false,
           includeStickers: parseBoolParam(url.searchParams.get('includeStickers'), true),
           compress: parseBoolParam(url.searchParams.get('compress'), true),
         }

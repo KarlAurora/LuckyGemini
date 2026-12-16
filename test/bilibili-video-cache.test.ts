@@ -489,6 +489,7 @@ describe('LuckyGemini end-to-end Bilibili video caching & on-demand agy-cli mult
     expect((await stat(originalCachedFile)).size).toBe(TINY_MP4_BYTES.byteLength)
 
     // Step 3: Verify `/lg bili status` and `/lg bili list` commands
+    app.commands.owners.push('u-1')
     const cmdStatus = await bot.receive('/lg bili status', {
       guildId: 'g-bili',
       userId: 'u-1',

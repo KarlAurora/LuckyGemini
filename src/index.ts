@@ -30,6 +30,7 @@ import {
 import { WorkspaceConfigManager } from './workspace/config.js'
 
 const DEFAULT_DATA_DIR_NAME = '.lucky-gemini-data'
+const AGY_SANDBOX_CWD_SUBDIR = 'agy-workspace'
 const LOREBOOKS_SUBDIR = 'lorebooks'
 const PERSONAS_SUBDIR = 'personas'
 const INLINE_LOREBOOK_ID = 'inline-config'
@@ -238,7 +239,10 @@ export interface LuckyGeminiApplyOptions {
   }) => void
 }
 
-function buildDriverConfig(config: Config): AgyDriverConfig {
+function buildDriverConfig(
+  config: Config,
+  resolveCwd?: () => Promise<string>,
+): AgyDriverConfig {
   return {
     binaryPath: config.agy.binaryPath,
     defaultModel: config.agy.defaultModel,
@@ -247,6 +251,7 @@ function buildDriverConfig(config: Config): AgyDriverConfig {
     sandbox: config.agy.sandbox,
     disableSlashCommands: config.agy.disableSlashCommands,
     inputTransport: config.agy.inputTransport,
+    ...(resolveCwd ? { resolveCwd } : {}),
     maxConcurrency: config.agy.maxConcurrency,
     extraArgs: config.agy.extraArgs,
     enableWebSearch: config.agy.enableWebSearch,
@@ -588,7 +593,15 @@ export function apply(
     return resolvedDataDirPromise
   }
 
-  const ownDriver = options.executor ? undefined : new AgyDriver(buildDriverConfig(config))
+  const resolveAgySandboxCwd = async (): Promise<string> => {
+    const dir = join(await getDataDir(), AGY_SANDBOX_CWD_SUBDIR)
+    await mkdir(dir, { recursive: true })
+    return dir
+  }
+
+  const ownDriver = options.executor
+    ? undefined
+    : new AgyDriver(buildDriverConfig(config, resolveAgySandboxCwd))
   const executor: AgyExecutor = options.executor ?? ownDriver!
   const rng = options.rng ?? Math.random
 
@@ -676,7 +689,7 @@ export function apply(
     providerState.serviceName = next.agy.serviceName
     providerState.defaultModel = next.agy.defaultModel
     providerState.models = [...next.agy.models]
-    ownDriver?.updateConfig(buildDriverConfig(next))
+    ownDriver?.updateConfig(buildDriverConfig(next, resolveAgySandboxCwd))
     presence.updateConfig(next.presence)
     affect.updateConfig(next.affect)
     if (next.memory.sweepIntervalMinutes !== previousSweepMinutes) {

@@ -340,6 +340,7 @@ describe('End-to-end Lurking <-> Active human-like group chat lifecycle', () => 
     expect(presenceRef!.get(scopeId)?.mode).toBe('active')
 
     // 11. `/lg mode` & `/lg status` report live dual-state status
+    app.commands.owners.push('10001')
     const modeStatus = await bot.receive('/lg mode', { guildId: groupId, userId: '10001', name: '阿哲' })
     expect(modeStatus.join('\n')).toContain('活跃水群')
     const lurkCmd = await bot.receive('/lg mode lurk', { guildId: groupId, userId: '10001', name: '阿哲' })

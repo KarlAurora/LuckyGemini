@@ -302,12 +302,23 @@ export function resolveImportedConfig(
   }
 
   if (preserveLocalPaths) {
-    ;(mergedRaw.agy as Record<string, unknown>).binaryPath = currentConfig.agy.binaryPath
+    const mergedAgy = mergedRaw.agy as Record<string, unknown>
+    mergedAgy.binaryPath = currentConfig.agy.binaryPath
+    mergedAgy.sandbox = currentConfig.agy.sandbox
+    mergedAgy.denyDangerousTools = currentConfig.agy.denyDangerousTools
+    mergedAgy.extraArgs = [...(currentConfig.agy.extraArgs ?? [])]
+
     ;(mergedRaw.persona as Record<string, unknown>).presetsDir = currentConfig.persona.presetsDir
     ;(mergedRaw.lorebook as Record<string, unknown>).lorebooksDir = currentConfig.lorebook.lorebooksDir
-    if (currentConfig.bilibili?.ffmpegPath) {
-      ;(mergedRaw.bilibili as Record<string, unknown>).ffmpegPath = currentConfig.bilibili.ffmpegPath
-    }
+
+    const mergedBridge = mergedRaw.openaiBridge as Record<string, unknown>
+    mergedBridge.host = currentConfig.openaiBridge.host
+    mergedBridge.port = currentConfig.openaiBridge.port
+
+    // Unconditionally preserve local ffmpegPath (including empty string "") so an imported bundle
+    // cannot inject an arbitrary executable path when the host left ffmpegPath unset.
+    ;(mergedRaw.bilibili as Record<string, unknown>).ffmpegPath =
+      currentConfig.bilibili?.ffmpegPath ?? ''
   }
 
   return Config(mergedRaw as unknown as Config)
@@ -444,7 +455,28 @@ export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | st
     warnings.push(`该迁移包由 LuckyGemini v${pluginVersion} 导出，导入时将自动兼容当前版本配置项。`)
   }
   if (includesSecrets) {
-    warnings.push('该迁移包包含敏感凭据（如 OpenAI 桥接 API Key），请妥善保管备份文件。')
+    warnings.push('该迁移包包含敏感凭据（OpenAI 桥接 API Key / B 站 SESSDATA），请妥善保管备份文件。')
+  }
+  if (isPlainObject(sections.config)) {
+    const importedAgy = isPlainObject(sections.config.agy) ? sections.config.agy : undefined
+    const importedBili = isPlainObject(sections.config.bilibili) ? sections.config.bilibili : undefined
+    const riskyFields: string[] = []
+    if (importedAgy?.sandbox === false) riskyFields.push('agy.sandbox=false')
+    if (importedAgy?.denyDangerousTools === false) riskyFields.push('agy.denyDangerousTools=false')
+    if (Array.isArray(importedAgy?.extraArgs) && importedAgy.extraArgs.length > 0) {
+      riskyFields.push('agy.extraArgs')
+    }
+    if (typeof importedAgy?.binaryPath === 'string' && importedAgy.binaryPath.trim() && importedAgy.binaryPath.trim() !== 'agy') {
+      riskyFields.push('agy.binaryPath')
+    }
+    if (typeof importedBili?.ffmpegPath === 'string' && importedBili.ffmpegPath.trim()) {
+      riskyFields.push('bilibili.ffmpegPath')
+    }
+    if (riskyFields.length > 0) {
+      warnings.push(
+        `安全提示：该迁移包包含本机执行/沙箱相关配置项（${riskyFields.join('、')}）；建议保持勾选「保留本机环境路径与安全边界」以防止覆盖本机安全设置。`,
+      )
+    }
   }
 
   const bundle: LuckyGeminiBackupBundle = {

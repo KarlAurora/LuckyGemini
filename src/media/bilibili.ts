@@ -1177,15 +1177,27 @@ export class BilibiliVideoCache {
     this.markDirty()
   }
 
-  private buildBilibiliHeaders(referer = BILIBILI_REFERER): Record<string, string> {
-    const headers: Record<string, string> = {
+  private buildBilibiliCdnHeaders(referer = BILIBILI_REFERER): Record<string, string> {
+    return {
       'user-agent': BILIBILI_USER_AGENT,
       referer,
       origin: 'https://www.bilibili.com',
     }
-    const sessdata = this.config.sessdata.trim()
-    if (sessdata) {
-      headers.cookie = sessdata.includes('SESSDATA=') ? sessdata : `SESSDATA=${sessdata}`
+  }
+
+  private buildBilibiliApiHeaders(targetUrl: string, referer = BILIBILI_REFERER): Record<string, string> {
+    const headers = this.buildBilibiliCdnHeaders(referer)
+    const rawSessdata = this.config.sessdata.replace(/[\r\n\0]/g, '').trim()
+    if (!rawSessdata) return headers
+    try {
+      const parsed = new URL(targetUrl)
+      const host = parsed.hostname.toLowerCase()
+      // Only attach SESSDATA cookie to official HTTPS Bilibili API / web origins — never to CDN/MCDN/P2P nodes.
+      if (parsed.protocol === 'https:' && (host === 'api.bilibili.com' || host === 'www.bilibili.com')) {
+        headers.cookie = rawSessdata.includes('SESSDATA=') ? rawSessdata : `SESSDATA=${rawSessdata}`
+      }
+    } catch {
+      // Ignore malformed URLs; do not attach credentials.
     }
     return headers
   }
@@ -1242,7 +1254,7 @@ export class BilibiliVideoCache {
     await this.assertSafeUrl(url)
     const response = await this.fetchImpl(url, {
       method: 'GET',
-      headers: this.buildBilibiliHeaders(referer),
+      headers: this.buildBilibiliApiHeaders(url, referer),
       redirect: 'error',
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
     })
@@ -1350,7 +1362,7 @@ export class BilibiliVideoCache {
           await this.assertSafeUrl(currentUrl)
           const res = await this.fetchImpl(currentUrl, {
             method: 'GET',
-            headers: this.buildBilibiliHeaders(params.referer),
+            headers: this.buildBilibiliCdnHeaders(params.referer),
             redirect: 'manual',
             signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS),
           })

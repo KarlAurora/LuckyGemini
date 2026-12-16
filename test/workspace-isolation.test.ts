@@ -343,6 +343,7 @@ describe('End-to-end Workspace Isolation, Per-Group Activity & WebUI APIs', () =
     expect(globalList.some((m) => m.memory.summary.includes('东京留学'))).toBe(true)
 
     // 3. Add a group-local memory in Group 1001 ("青蛙咖啡馆")
+    app.commands.owners.push('u1', 'u2')
     await bot.receive('/lg memory remember 青蛙咖啡馆在城西小巷', { guildId: '1001', userId: 'u1', name: '阿哲' })
 
     // 4. Mention bot in Group 1002 asking about BOTH "青蛙咖啡馆" (Group 1001 private) and "东京留学" (Global)!

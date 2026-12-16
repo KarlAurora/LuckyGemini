@@ -263,6 +263,7 @@ describe('End-to-end Mood, Interest & Memory Reflection inside LuckyGemini plugi
     await new Promise((r) => setTimeout(r, 60))
 
     const bot = app.bot({ platform: 'luckylillia', selfId: '99999' })
+    app.commands.owners.push('10001')
     const groupId = '55555'
     const scopeId = `group:${groupId}`
 

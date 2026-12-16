@@ -1,4 +1,4 @@
-import type { Context, Session } from '@luckylillia/plugin-sdk'
+import { h, type CommandConfig, type Context, type Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
 import { formatBilibiliVideoSummary, type BilibiliVideoCache } from '../media/bilibili.js'
@@ -10,7 +10,9 @@ import type { AgyAiProviderService } from '../provider/service.js'
 import { clamp } from '../utils/math.js'
 import type { GroupWorkspaceOverride, WorkspaceConfigManager } from '../workspace/config.js'
 import type { AffectManager, MemoryReflectionResult } from './affect.js'
+import { isGroupAllowedByConfig } from './chat-delivery.js'
 import {
+  isBotAllowedByConfig,
   resolveEffectivePersonaAndStyle,
   resolveSessionScopeId,
   resolveSessionUserId,
@@ -343,20 +345,26 @@ function formatMemorySummaryLine(
 
 function handleHelpCommand(): string {
   return [
-    'LuckyGemini 指令一览：',
-    '- lg status：查看 AGY 服务、群工作区配置、水群状态、心境与兴趣、世界书与记忆状态',
-    '- lg ws [status|list|set <项> <值>|unset <项>|reset]：管理本群工作区独立活跃度/互动配置（继承全局）',
+    'LuckyGemini 指令一览（所有指令权限均可在 LLBot 控制台「指令管理」中统一调整）：',
+    '[所有人可用]',
+    '- lg / lg status：查看 AGY 服务、群工作区配置、水群状态、心境与兴趣、世界书与记忆状态',
+    '- lg help：查看本帮助说明',
+    '[群管理员 / Bot 拥有者默认可用]',
+    '- lg ws [status|set <项> <值>|unset <项>|reset]：管理本群工作区独立活跃度/互动配置',
     '- lg mode [status|active|lurk|scan]：查看或切换当前群潜水/活跃水群状态，或手动触发窥屏扫描',
-    '- lg mood [status|reflect|set [global] <心情> <兴趣>|reset]：查看当前群与全局心情/兴趣、触发离线记忆回顾或手动调节',
-    '- lg models：实时获取原生 agy-cli 可用模型列表',
+    '- lg mood [status|reflect|set <心情> <兴趣>|reset]：查看/调整当前群心情与兴趣，或触发离线记忆回顾',
     '- lg persona [预设名|reset]：查看或切换当前群人设（持久化到群工作区）',
     '- lg style [风格名|reset]：查看或切换当前群语言风格（持久化到群工作区）',
-    '- lg lore <list|reload|mount|unmount|test> [参数]：管理类 SillyTavern 世界书',
-    '- lg backup [list]：一键导出本地迁移包快照到 backups/ 目录或查看历史快照',
-    '- lg memory <stats|list|search|remember|pin|forget|promote|global|consolidate|sweep|profile> [参数]：管理群工作区与全局跨群记忆',
-    '- lg bili [status|list|all|prune|clear]：查看或管理 B 站视频解析本地缓存',
-    '- lg sticker <list|del <id>>：查看或管理表情包库',
+    '- lg lore <list|mount|unmount|test> [参数]：管理本群世界书挂载与测试',
+    '- lg memory <stats|list|search|remember|pin|forget|consolidate|sweep|profile> [参数]：管理当前群工作区记忆',
+    '- lg bili [status|list]：查看本群 B 站视频解析缓存',
+    '- lg sticker [list]：查看表情包库',
     '- lg reset：清空当前群短期工作缓冲（保留长期记忆）',
+    '[仅 Bot 拥有者默认可用（跨群/全局操作）]',
+    '- lg ws <list|alias|merge|delete>：跨群工作区列表、别名归并、合并与删除',
+    '- lg memory <global|promote>：管理全局跨群记忆与记忆晋升',
+    '- lg mood <set global|reset global>：全局心境与兴致调节/重置',
+    '- lg lore reload / lg models / lg backup [list] / lg sticker del <id> / lg bili <all|prune|clear>',
   ].join('\n')
 }
 
@@ -447,53 +455,80 @@ async function handleWorkspaceAliasOp(
   return '用法：lg ws alias <list|add <别名scope> <目标scope>|del <别名scope>>'
 }
 
-async function handleWorkspaceCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+async function handleWorkspaceListCommand({ deps }: CommandContext): Promise<string> {
+  const { workspaces } = deps
+  if (!workspaces) return '工作区配置管理器尚未初始化。'
+  const configuredScopes = workspaces.listConfiguredScopeIds()
+  if (configuredScopes.length === 0) {
+    return '当前所有群均完全继承全局工作区配置，暂无单独覆写。'
+  }
+  return [
+    `已配置独立覆写的群工作区 (${configuredScopes.length})：`,
+    ...configuredScopes.map((configuredScopeId) => {
+      const resolved = workspaces.resolve(configuredScopeId)
+      return `- ${configuredScopeId}：覆写 ${resolved.overrideKeys.length} 项 (${resolved.overrideKeys.join(', ')}) | 基础窥屏 ${(resolved.presence.lurkBaseScanProbability * 100).toFixed(0)}% / 周期 ${resolved.presence.lurkTickIntervalSec}s / 作息 ${resolved.presence.circadianProfile}`
+    }),
+  ].join('\n')
+}
+
+async function handleWorkspaceAliasCommand({ deps, argText }: CommandContext): Promise<string> {
+  const { workspaces } = deps
+  if (!workspaces) return '工作区配置管理器尚未初始化。'
+  const tokens = argText.trim().split(/\s+/).filter(Boolean)
+  return handleWorkspaceAliasOp(workspaces, ['alias', ...tokens])
+}
+
+async function handleWorkspaceMergeCommand({ deps, argText }: CommandContext): Promise<string> {
   const { workspaces, memory, affect, presence } = deps
+  if (!workspaces) return '工作区配置管理器尚未初始化。'
+  const tokens = argText.trim().split(/\s+/).filter(Boolean)
+  const sourceScope = tokens[0]?.trim()
+  const targetScope = tokens[1]?.trim()
+  if (!sourceScope || !targetScope) {
+    return '用法：lg ws merge <来源scope> <目标scope>'
+  }
+  const mergeResult = await memory.mergeGroupWorkspaces(sourceScope, targetScope)
+  if (!mergeResult.ok) return '合并失败：来源与目标工作区无效或相同。'
+  await affect?.deleteGroup(sourceScope)
+  presence?.deleteGroup(sourceScope)
+  workspaces.resetGroupOverride(sourceScope)
+  const addedAlias = workspaces.setScopeAlias(sourceScope, targetScope)
+  await Promise.all([workspaces.flush(), affect?.flush(), memory.flushAll()])
+  return `已将工作区 ${sourceScope} 合并至 ${targetScope}（合并记忆 ${mergeResult.mergedMemories} 条、画像 ${mergeResult.mergedProfiles} 份、短期记录 ${mergeResult.mergedWorkingMessages} 条）${addedAlias ? `，并已自动绑定归并别名 ${addedAlias.alias} -> ${addedAlias.target}` : ''}。`
+}
+
+async function handleWorkspaceDeleteCommand({ deps, argText }: CommandContext): Promise<string> {
+  const { workspaces, memory, affect, presence } = deps
+  if (!workspaces) return '工作区配置管理器尚未初始化。'
+  const targetScope = argText.trim().split(/\s+/)[0]?.trim()
+  if (!targetScope) {
+    return '用法：lg ws delete <目标scope>'
+  }
+  const isDeleted = await memory.deleteGroupWorkspace(targetScope)
+  await affect?.deleteGroup(targetScope)
+  presence?.deleteGroup(targetScope)
+  workspaces.resetGroupOverride(targetScope)
+  await Promise.all([workspaces.flush(), affect?.flush()])
+  return isDeleted
+    ? `已删除重复工作区 ${targetScope}。`
+    : `未找到可删除的工作区 ${targetScope}（全局工作区不可删除）。`
+}
+
+async function handleWorkspaceCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { workspaces } = deps
   if (!workspaces) return '工作区配置管理器尚未初始化。'
 
   const { operation, tokens } = parseSubcommandArgs(argText, 'status')
 
-  if (operation === 'list') {
-    const configuredScopes = workspaces.listConfiguredScopeIds()
-    if (configuredScopes.length === 0) {
-      return '当前所有群均完全继承全局工作区配置，暂无单独覆写。'
-    }
-    return [
-      `已配置独立覆写的群工作区 (${configuredScopes.length})：`,
-      ...configuredScopes.map((configuredScopeId) => {
-        const resolved = workspaces.resolve(configuredScopeId)
-        return `- ${configuredScopeId}：覆写 ${resolved.overrideKeys.length} 项 (${resolved.overrideKeys.join(', ')}) | 基础窥屏 ${(resolved.presence.lurkBaseScanProbability * 100).toFixed(0)}% / 周期 ${resolved.presence.lurkTickIntervalSec}s / 作息 ${resolved.presence.circadianProfile}`
-      }),
-    ].join('\n')
-  }
-
-  if (operation === 'alias') {
-    return handleWorkspaceAliasOp(workspaces, tokens)
-  }
-
-  if (operation === 'merge' && tokens[1] && tokens[2]) {
-    const sourceScope = tokens[1].trim()
-    const targetScope = tokens[2].trim()
-    const mergeResult = await memory.mergeGroupWorkspaces(sourceScope, targetScope)
-    if (!mergeResult.ok) return '合并失败：来源与目标工作区无效或相同。'
-    await affect?.deleteGroup(sourceScope)
-    presence?.deleteGroup(sourceScope)
-    workspaces.resetGroupOverride(sourceScope)
-    const addedAlias = workspaces.setScopeAlias(sourceScope, targetScope)
-    await Promise.all([workspaces.flush(), affect?.flush(), memory.flushAll()])
-    return `已将工作区 ${sourceScope} 合并至 ${targetScope}（合并记忆 ${mergeResult.mergedMemories} 条、画像 ${mergeResult.mergedProfiles} 份、短期记录 ${mergeResult.mergedWorkingMessages} 条）${addedAlias ? `，并已自动绑定归并别名 ${addedAlias.alias} -> ${addedAlias.target}` : ''}。`
-  }
-
-  if ((operation === 'delete' || operation === 'del' || operation === 'rm') && tokens[1]) {
-    const targetScope = tokens[1].trim()
-    const isDeleted = await memory.deleteGroupWorkspace(targetScope)
-    await affect?.deleteGroup(targetScope)
-    presence?.deleteGroup(targetScope)
-    workspaces.resetGroupOverride(targetScope)
-    await Promise.all([workspaces.flush(), affect?.flush()])
-    return isDeleted
-      ? `已删除重复工作区 ${targetScope}。`
-      : `未找到可删除的工作区 ${targetScope}（全局工作区不可删除）。`
+  if (
+    operation === 'list' ||
+    operation === 'alias' ||
+    operation === 'merge' ||
+    operation === 'delete' ||
+    operation === 'del' ||
+    operation === 'rm'
+  ) {
+    return '跨群工作区管理操作属于 Bot 拥有者独立指令，请使用标准单空格命令 `lg ws <list|alias|merge|delete>` 或 `lg.ws.<操作>`（权限可在控制台「指令管理」中配置）。'
   }
 
   if (operation === 'reset') {
@@ -564,27 +599,30 @@ async function handleMoodCommand({ deps, scopeId, argText }: CommandContext): Pr
   }
 
   if (operation === 'reset') {
-    const isGlobal = tokens[1]?.toLowerCase() === 'global' || tokens[1]?.toLowerCase() === 'all'
-    const view = await affect.resetAll(isGlobal ? undefined : scopeId)
-    return isGlobal
-      ? `已将全局及所有群聊的心情与兴趣重置为基准值（心情 ${view.globalMood} / 兴趣 ${view.globalInterest}）。`
-      : `已将当前群心情与兴趣重置为基准值（综合心情 ${view.effectiveMood} / 兴趣 ${view.effectiveInterest}）。`
+    const target = tokens[1]?.toLowerCase()
+    if (target === 'global' || target === 'all') {
+      return '重置全局心境属于 Bot 拥有者独立指令，请使用 `lg mood reset global` 或 `lg.mood.global.reset`。'
+    }
+    const view = await affect.resetAll(scopeId)
+    return `已将当前群心情与兴趣重置为基准值（综合心情 ${view.effectiveMood} / 兴趣 ${view.effectiveInterest}）。`
   }
 
   if (operation === 'set') {
-    const isGlobal = tokens[1]?.toLowerCase() === 'global'
-    const moodArg = Number(isGlobal ? tokens[2] : tokens[1])
-    const interestArg = Number(isGlobal ? tokens[3] : tokens[2])
+    if (tokens[1]?.toLowerCase() === 'global') {
+      return '调整全局心境属于 Bot 拥有者独立指令，请使用 `lg mood set global <心情> [兴趣]` 或 `lg.mood.global.set`。'
+    }
+    const moodArg = Number(tokens[1])
+    const interestArg = Number(tokens[2])
     if (!Number.isFinite(moodArg) && !Number.isFinite(interestArg)) {
-      return '用法：lg mood set [global] <心情0-100> [兴趣0-100]'
+      return '用法：lg mood set <心情0-100> [兴趣0-100]'
     }
     const view = await affect.setManualAffect({
       scopeId,
-      targetGlobal: isGlobal,
+      targetGlobal: false,
       mood: Number.isFinite(moodArg) ? moodArg : undefined,
       interest: Number.isFinite(interestArg) ? interestArg : undefined,
     })
-    return `已调整${isGlobal ? '全局' : '本群'}心境 -> 综合心情 ${view.effectiveMood}/100 (${view.moodLabel})，发言兴趣 ${view.effectiveInterest}/100 (${view.interestLabel})，频率倍率 ×${view.frequencyMultiplier}。`
+    return `已调整本群心境 -> 综合心情 ${view.effectiveMood}/100 (${view.moodLabel})，发言兴趣 ${view.effectiveInterest}/100 (${view.interestLabel})，频率倍率 ×${view.frequencyMultiplier}。`
   }
 
   const effectiveAffectConfig = workspaces?.resolveAffect(scopeId) ?? runtime.config.affect
@@ -747,7 +785,7 @@ async function handleStyleCommand({ deps, scopeId, argText }: CommandContext): P
 }
 
 async function handleLoreCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
-  const { lorebook, reloadAssets } = deps
+  const { lorebook } = deps
   const { operation, restText } = parseSubcommandArgs(argText, 'list')
 
   if (operation === 'list') {
@@ -766,8 +804,7 @@ async function handleLoreCommand({ deps, scopeId, argText }: CommandContext): Pr
   }
 
   if (operation === 'reload') {
-    const counts = await reloadAssets()
-    return `热重载完成：已加载 ${counts.lorebooks} 本世界书、${counts.presets} 份外部人设预设。`
+    return '重载全局世界书属于 Bot 拥有者独立指令，请使用 `lg lore reload` 或 `lg.lore.reload`。'
   }
 
   if (operation === 'mount' && restText) {
@@ -881,15 +918,12 @@ async function handleMemoryCommand(context: CommandContext): Promise<string> {
     ].join('\n')
   }
 
-  if (operation === 'promote' && restText) {
-    const promoted = await memory.promoteMemoryToGlobal(scopeId, restText, 'manual')
-    if (!promoted) return `未在当前群工作区找到记忆 ID：${restText}`
-    await memory.flushAll()
-    return `已将本群记忆 ${restText} 上升至全局记忆工作区 [${promoted.id}]：${promoted.summary}`
+  if (operation === 'promote') {
+    return '记忆晋升全局属于 Bot 拥有者独立指令，请使用 `lg memory promote <id>` 或 `lg.memory.promote`。'
   }
 
   if (operation === 'global') {
-    return handleGlobalMemoryOp(context, restText)
+    return '全局跨群记忆管理属于 Bot 拥有者独立指令，请使用 `lg memory global <list|add|pin|forget>` 或 `lg.memory.global`。'
   }
 
   if (operation === 'list') {
@@ -1000,11 +1034,10 @@ async function handleStickerCommand({ deps, argText }: CommandContext): Promise<
         ),
     ].join('\n')
   }
-  if ((operation === 'del' || operation === 'delete' || operation === 'rm') && restText) {
-    const isRemoved = await stickers.remove(restText)
-    return isRemoved ? `已删除表情包 ${restText}。` : `未找到表情包 ${restText}。`
+  if (operation === 'del' || operation === 'delete' || operation === 'rm') {
+    return '删除表情包属于 Bot 拥有者独立指令，请使用 `lg sticker del <id>` 或 `lg.sticker.del`。'
   }
-  return '用法：lg sticker <list|del <id>>'
+  return '用法：lg sticker list（删除请使用 lg sticker del <id>）'
 }
 
 async function handleBackupCommand({ deps, argText }: CommandContext): Promise<string> {
@@ -1071,13 +1104,17 @@ async function handleBilibiliCommand({ deps, scopeId, argText }: CommandContext)
     ].join('\n')
   }
 
-  if (operation === 'list' || operation === 'ls' || operation === 'all') {
-    const videos = await bilibiliCache.listCachedVideos(operation === 'all' ? undefined : scopeId)
+  if (operation === 'all' || operation === 'prune' || operation === 'clear') {
+    return '全局 B 站缓存查看与清理属于 Bot 拥有者独立指令，请使用 `lg bili <all|prune|clear>` 或 `lg.bili.<操作>`。'
+  }
+
+  if (operation === 'list' || operation === 'ls') {
+    const videos = await bilibiliCache.listCachedVideos(scopeId)
     if (videos.length === 0) {
-      return operation === 'all' ? '全局暂无缓存的 B 站视频。' : '本群暂无缓存的 B 站视频。'
+      return '本群暂无缓存的 B 站视频。'
     }
     return [
-      `${operation === 'all' ? '全局' : '本群'}已缓存 B 站视频（共 ${videos.length} 个）：`,
+      `本群已缓存 B 站视频（共 ${videos.length} 个）：`,
       ...videos.slice(0, 12).map((item) => {
         const mb = (item.sizeBytes / (1024 * 1024)).toFixed(1)
         const remainHours = Math.max(0, Math.round((item.expiresAt - Date.now()) / 3_600_000))
@@ -1086,19 +1123,96 @@ async function handleBilibiliCommand({ deps, scopeId, argText }: CommandContext)
     ].join('\n')
   }
 
-  if (operation === 'prune') {
-    const result = await bilibiliCache.pruneExpired()
-    const freedMb = (result.freedBytes / (1024 * 1024)).toFixed(1)
-    return `已清理过期/失效的 B 站视频缓存：移除 ${result.removedCount} 项，释放 ${freedMb} MB。`
-  }
+  return '用法：lg bili <status|list>（全局操作请使用 lg bili <all|prune|clear>）'
+}
 
-  if (operation === 'clear') {
-    const result = await bilibiliCache.clearAll()
-    const freedMb = (result.freedBytes / (1024 * 1024)).toFixed(1)
-    return `已清空全部 B 站视频缓存：移除 ${result.removedCount} 项，释放 ${freedMb} MB。`
-  }
+async function handleBilibiliAllCommand({ deps }: CommandContext): Promise<string> {
+  const { bilibiliCache } = deps
+  if (!bilibiliCache) return 'B 站视频缓存服务未初始化。'
+  const videos = await bilibiliCache.listCachedVideos(undefined)
+  if (videos.length === 0) return '全局暂无缓存的 B 站视频。'
+  return [
+    `全局已缓存 B 站视频（共 ${videos.length} 个）：`,
+    ...videos.slice(0, 12).map((item) => {
+      const mb = (item.sizeBytes / (1024 * 1024)).toFixed(1)
+      const remainHours = Math.max(0, Math.round((item.expiresAt - Date.now()) / 3_600_000))
+      return `- ${formatBilibiliVideoSummary(item)} | ${mb} MB | 剩余 ${remainHours}h`
+    }),
+  ].join('\n')
+}
 
-  return '用法：lg bili <status|list|all|prune|clear>'
+async function handleBilibiliPruneCommand({ deps }: CommandContext): Promise<string> {
+  const { bilibiliCache } = deps
+  if (!bilibiliCache) return 'B 站视频缓存服务未初始化。'
+  const result = await bilibiliCache.pruneExpired()
+  const freedMb = (result.freedBytes / (1024 * 1024)).toFixed(1)
+  return `已清理过期/失效的 B 站视频缓存：移除 ${result.removedCount} 项，释放 ${freedMb} MB。`
+}
+
+async function handleBilibiliClearCommand({ deps }: CommandContext): Promise<string> {
+  const { bilibiliCache } = deps
+  if (!bilibiliCache) return 'B 站视频缓存服务未初始化。'
+  const result = await bilibiliCache.clearAll()
+  const freedMb = (result.freedBytes / (1024 * 1024)).toFixed(1)
+  return `已清空全部 B 站视频缓存：移除 ${result.removedCount} 项，释放 ${freedMb} MB。`
+}
+
+async function handleMoodGlobalSetCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const { affect } = deps
+  if (!affect) return '心情与兴趣系统尚未初始化。'
+  const tokens = argText.trim().split(/\s+/).filter(Boolean)
+  const moodArg = Number(tokens[0])
+  const interestArg = Number(tokens[1])
+  if (!Number.isFinite(moodArg) && !Number.isFinite(interestArg)) {
+    return '用法：lg mood set global <心情0-100> [兴趣0-100]'
+  }
+  const view = await affect.setManualAffect({
+    scopeId,
+    targetGlobal: true,
+    mood: Number.isFinite(moodArg) ? moodArg : undefined,
+    interest: Number.isFinite(interestArg) ? interestArg : undefined,
+  })
+  return `已调整全局心境 -> 综合心情 ${view.effectiveMood}/100 (${view.moodLabel})，发言兴趣 ${view.effectiveInterest}/100 (${view.interestLabel})，频率倍率 ×${view.frequencyMultiplier}。`
+}
+
+async function handleMoodGlobalResetCommand({ deps }: CommandContext): Promise<string> {
+  const { affect } = deps
+  if (!affect) return '心情与兴趣系统尚未初始化。'
+  const view = await affect.resetAll(undefined)
+  return `已将全局及所有群聊的心情与兴趣重置为基准值（心情 ${view.globalMood} / 兴趣 ${view.globalInterest}）。`
+}
+
+async function handleMoodGlobalCommand(context: CommandContext): Promise<string> {
+  const { operation, restText } = parseSubcommandArgs(context.argText, 'status')
+  if (operation === 'set') {
+    return handleMoodGlobalSetCommand({ ...context, argText: restText })
+  }
+  if (operation === 'reset') {
+    return handleMoodGlobalResetCommand(context)
+  }
+  return '用法：lg mood global <set <心情> [兴趣]|reset>'
+}
+
+async function handleLoreReloadCommand({ deps }: CommandContext): Promise<string> {
+  const counts = await deps.reloadAssets()
+  return `热重载完成：已加载 ${counts.lorebooks} 本世界书、${counts.presets} 份外部人设预设。`
+}
+
+async function handleMemoryPromoteCommand({ deps, scopeId, argText }: CommandContext): Promise<string> {
+  const targetId = argText.trim()
+  if (!targetId) return '用法：lg memory promote <记忆id>'
+  const promoted = await deps.memory.promoteMemoryToGlobal(scopeId, targetId, 'manual')
+  if (!promoted) return `未在当前群工作区找到记忆 ID：${targetId}`
+  await deps.memory.flushAll()
+  return `已将本群记忆 ${targetId} 上升至全局记忆工作区 [${promoted.id}]：${promoted.summary}`
+}
+
+async function handleStickerDeleteCommand({ deps, argText }: CommandContext): Promise<string> {
+  if (!deps.stickers) return '表情包库尚未初始化。'
+  const targetId = argText.trim()
+  if (!targetId) return '用法：lg sticker del <id>'
+  const isRemoved = await deps.stickers.remove(targetId)
+  return isRemoved ? `已删除表情包 ${targetId}。` : `未找到表情包 ${targetId}。`
 }
 
 async function handleResetCommand({ deps, scopeId }: CommandContext): Promise<string> {
@@ -1106,47 +1220,292 @@ async function handleResetCommand({ deps, scopeId }: CommandContext): Promise<st
   return '已清空当前群短期工作记忆缓冲（长期记忆与群友档案已保留）。'
 }
 
-const SUBCOMMAND_HANDLERS: Record<string, SubcommandHandler> = {
-  help: handleHelpCommand,
-  h: handleHelpCommand,
-  status: handleStatusCommand,
-  ws: handleWorkspaceCommand,
-  workspace: handleWorkspaceCommand,
-  group: handleWorkspaceCommand,
-  mood: handleMoodCommand,
-  affect: handleMoodCommand,
-  interest: handleMoodCommand,
-  mode: handleModeCommand,
-  state: handleModeCommand,
-  presence: handleModeCommand,
-  models: handleModelsCommand,
-  persona: handlePersonaCommand,
-  style: handleStyleCommand,
-  lore: handleLoreCommand,
-  memory: handleMemoryCommand,
-  mem: handleMemoryCommand,
-  sticker: handleStickerCommand,
-  stickers: handleStickerCommand,
-  bili: handleBilibiliCommand,
-  bilibili: handleBilibiliCommand,
-  backup: handleBackupCommand,
-  export: handleBackupCommand,
-  reset: handleResetCommand,
+function decodePlainCommandArg(raw?: string): string {
+  if (!raw) return ''
+  try {
+    return h
+      .parse(raw)
+      .map((element) => {
+        if (element.type === 'text') return String(element.attrs?.content ?? '')
+        if (element.type === 'at' && element.attrs?.id) return `@${String(element.attrs.id)}`
+        return element.toString(true)
+      })
+      .join('')
+      .trim()
+  } catch {
+    return raw.trim()
+  }
+}
+
+function isCommandSessionAllowed(
+  session: Session,
+  scopeId: string,
+  deps: LuckyGeminiCommandDeps,
+): boolean {
+  const chatCfg = deps.runtime.config.chat
+  if (!isBotAllowedByConfig(session, chatCfg)) return false
+  if (session.isDirect) return true
+
+  const canonicalGroupId = scopeId.startsWith('group:') ? scopeId.slice('group:'.length) : undefined
+  const rawGroupId = session.guildId || session.channelId
+  const primaryGroupId = canonicalGroupId ?? rawGroupId
+  if (!primaryGroupId) return true
+  if (isGroupAllowedByConfig(primaryGroupId, chatCfg)) return true
+  return Boolean(rawGroupId && isGroupAllowedByConfig(rawGroupId, chatCfg))
+}
+
+function registerGuardedCommand(
+  deps: LuckyGeminiCommandDeps,
+  spec: {
+    def: string
+    description: string
+    config: CommandConfig
+    aliases?: string[]
+    handler: SubcommandHandler
+  },
+): void {
+  const cmd = deps.ctx.command(spec.def, spec.description, spec.config)
+  if (spec.aliases?.length) {
+    cmd.alias(...spec.aliases)
+  }
+  cmd.action(async ({ session }, rawArg?: string) => {
+    const scopeId = resolveSessionScopeId(session, deps.runtime)
+    if (!isCommandSessionAllowed(session, scopeId, deps)) {
+      return undefined
+    }
+    const argText = decodePlainCommandArg(typeof rawArg === 'string' ? rawArg : '')
+    const output = await spec.handler({ deps, session, scopeId, argText })
+    // Always wrap string replies in `h.text(...)` so Satori never XML-parses user-controlled text into elements.
+    return output ? h.text(output) : undefined
+  })
 }
 
 /**
- * Registers the unified `lg` command family for inspecting and managing LuckyGemini runtime state.
+ * Registers the `lg` command suite with native LLBot `CommandService` authority tiers
+ * (`everyone` / `admin` / `owner`) so every command can be managed centrally in LLBot's
+ * unified command permission console while preserving `/lg ...` compatibility via aliases.
  */
 export function registerLuckyGeminiCommands(deps: LuckyGeminiCommandDeps): void {
-  deps.ctx
-    .command('lg [subcommand:string] [arg:text]', 'LuckyGemini 状态与管理指令')
-    .action(async ({ session }, subcommand, arg) => {
-      const scopeId = resolveSessionScopeId(session, deps.runtime)
-      const action = (subcommand ?? 'status').trim().toLowerCase()
-      const handler = SUBCOMMAND_HANDLERS[action]
-      if (!handler) {
-        return `未知子命令 "${action}"，发送 \`lg help\` 查看帮助。`
-      }
-      return handler({ deps, session, scopeId, argText: arg ?? '' })
-    })
+  // ── Public diagnostic & help entrypoint (everyone) ──
+  registerGuardedCommand(deps, {
+    def: 'lg [topic:string]',
+    description: '查看 LuckyGemini 状态与指令帮助',
+    config: { authority: 'everyone' },
+    handler: async (context) => {
+      const topic = (context.argText || 'status').trim().toLowerCase()
+      if (topic === 'status') return handleStatusCommand(context)
+      if (topic === 'help' || topic === 'h') return handleHelpCommand()
+      return `未知指令 "${topic}"，发送 \`lg help\` 查看帮助。`
+    },
+  })
+
+  // ── Per-group management commands (default: group admin / owner; overridable in LLBot console) ──
+  registerGuardedCommand(deps, {
+    def: 'lg.ws [arg:text]',
+    description: '管理当前群工作区配置 (status|set|unset|reset)',
+    config: { authority: 'admin' },
+    aliases: ['lg ws', 'lg workspace', 'lg group'],
+    handler: handleWorkspaceCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.mode [arg:text]',
+    description: '查看或切换当前群潜水/活跃水群状态',
+    config: { authority: 'admin' },
+    aliases: ['lg mode', 'lg state', 'lg presence'],
+    handler: handleModeCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.mood [arg:text]',
+    description: '查看、反思或调整当前群心情与发言兴趣',
+    config: { authority: 'admin' },
+    aliases: ['lg mood', 'lg affect', 'lg interest'],
+    handler: handleMoodCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.persona [arg:text]',
+    description: '查看或切换当前群人设',
+    config: { authority: 'admin' },
+    aliases: ['lg persona'],
+    handler: handlePersonaCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.style [arg:text]',
+    description: '查看或切换当前群语言风格',
+    config: { authority: 'admin' },
+    aliases: ['lg style'],
+    handler: handleStyleCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.lore [arg:text]',
+    description: '管理当前群世界书挂载与触发测试',
+    config: { authority: 'admin' },
+    aliases: ['lg lore'],
+    handler: handleLoreCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.memory [arg:text]',
+    description: '管理当前群工作区记忆与群友档案',
+    config: { authority: 'admin' },
+    aliases: ['lg memory', 'lg mem'],
+    handler: handleMemoryCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.bili [arg:text]',
+    description: '查看当前群 B 站视频解析缓存',
+    config: { authority: 'admin' },
+    aliases: ['lg bili', 'lg bilibili'],
+    handler: handleBilibiliCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.sticker [arg:text]',
+    description: '查看表情包库列表',
+    config: { authority: 'admin' },
+    aliases: ['lg sticker', 'lg stickers'],
+    handler: handleStickerCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.reset',
+    description: '清空当前群短期工作记忆缓冲',
+    config: { authority: 'admin' },
+    aliases: ['lg reset'],
+    handler: handleResetCommand,
+  })
+
+  // ── Cross-group / global / high-privilege commands (default: Bot owner; overridable in LLBot console) ──
+  registerGuardedCommand(deps, {
+    def: 'lg.models',
+    description: '实时拉取原生 agy-cli 可用模型列表',
+    config: { authority: 'owner', cooldown: 3_000 },
+    aliases: ['lg models'],
+    handler: handleModelsCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.backup [arg:text]',
+    description: '一键导出或查看本机全量迁移快照',
+    config: { authority: 'owner', cooldown: 5_000 },
+    aliases: ['lg backup', 'lg export'],
+    handler: handleBackupCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.ws.list',
+    description: '列出所有独立覆写配置的群工作区',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg ws list', 'lg workspace list', 'lg group list'],
+    handler: handleWorkspaceListCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.ws.alias [arg:text]',
+    description: '管理跨平台会话归并别名',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg ws alias', 'lg workspace alias', 'lg group alias'],
+    handler: handleWorkspaceAliasCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.ws.merge [arg:text]',
+    description: '跨群合并工作区记忆与档案并绑定别名',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg ws merge', 'lg workspace merge', 'lg group merge'],
+    handler: handleWorkspaceMergeCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.ws.delete [arg:text]',
+    description: '删除指定群工作区记忆与状态',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg ws delete', 'lg ws del', 'lg ws rm', 'lg workspace delete', 'lg group delete'],
+    handler: handleWorkspaceDeleteCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.mood.global [arg:text]',
+    description: '调节或重置全局心境与兴致',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg mood global', 'lg affect global'],
+    handler: handleMoodGlobalCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.mood.global.set [arg:text]',
+    description: '手动设置全局心境与兴致',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg mood set global', 'lg affect set global'],
+    handler: handleMoodGlobalSetCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.mood.global.reset',
+    description: '重置全局及全部群聊心境与兴致',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg mood reset global', 'lg mood reset all', 'lg affect reset global'],
+    handler: handleMoodGlobalResetCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.lore.reload',
+    description: '热重载全局世界书与人设预设文件',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg lore reload'],
+    handler: handleLoreReloadCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.memory.global [arg:text]',
+    description: '管理全局跨群记忆工作区',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg memory global', 'lg mem global'],
+    handler: (context) => handleGlobalMemoryOp(context, context.argText),
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.memory.promote [arg:text]',
+    description: '手动将本群记忆晋升至全局记忆工作区',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg memory promote', 'lg mem promote'],
+    handler: handleMemoryPromoteCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.sticker.del [arg:text]',
+    description: '从表情包库删除指定表情',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg sticker del', 'lg sticker delete', 'lg sticker rm', 'lg stickers del', 'lg stickers delete', 'lg stickers rm'],
+    handler: handleStickerDeleteCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.bili.all',
+    description: '列出全局全部已缓存的 B 站视频',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg bili all', 'lg bilibili all'],
+    handler: handleBilibiliAllCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.bili.prune',
+    description: '清理过期或失效的 B 站视频缓存',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg bili prune', 'lg bilibili prune'],
+    handler: handleBilibiliPruneCommand,
+  })
+
+  registerGuardedCommand(deps, {
+    def: 'lg.bili.clear',
+    description: '清空全部 B 站视频缓存',
+    config: { authority: 'owner', hidden: true },
+    aliases: ['lg bili clear', 'lg bilibili clear'],
+    handler: handleBilibiliClearCommand,
+  })
 }
