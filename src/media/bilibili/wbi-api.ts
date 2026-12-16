@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { open } from 'node:fs/promises'
+import { access, open } from 'node:fs/promises'
+import { join } from 'node:path'
 import { MS_PER_SECOND } from '../../utils/math.js'
 import type { BilibiliDashPayload, BilibiliDashStream, BilibiliMaxQuality } from './types.js'
 
@@ -35,7 +36,10 @@ const MP4_HEADER_PROBE_BYTES = 16
 const MP4_FTYP_MIN_BYTES = 8
 const FFMPEG_TIMEOUT_MS = 90_000
 const FFMPEG_PROBE_TIMEOUT_MS = 5_000
+const REG_QUERY_TIMEOUT_MS = 3_000
+const NEGATIVE_FFMPEG_CACHE_TTL_MS = 30_000
 const MAX_FFMPEG_STDERR_CHARS = 2_000
+const BARE_DEFAULT_FFMPEG_REGEX = /^ffmpeg(?:\.exe)?$/i
 
 const WBI_MIXIN_KEY_ENC_TAB = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
@@ -262,4 +266,148 @@ export async function probeFfmpegAvailable(ffmpegPath: string): Promise<boolean>
       resolve(false)
     }
   })
+}
+
+async function queryWindowsRegistryPathEntries(registryKey: string): Promise<string[]> {
+  return new Promise<string[]>((resolve) => {
+    try {
+      const child = spawn('reg', ['query', registryKey, '/v', 'Path'], {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+      let stdout = ''
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stdout.length < 16_384) stdout += chunk.toString('utf8')
+      })
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGTERM')
+        } catch {
+          // Ignore
+        }
+        resolve([])
+      }, REG_QUERY_TIMEOUT_MS)
+      timer.unref?.()
+      child.once('error', () => {
+        clearTimeout(timer)
+        resolve([])
+      })
+      child.once('close', (code) => {
+        clearTimeout(timer)
+        if (code !== 0) {
+          resolve([])
+          return
+        }
+        const match = stdout.match(/Path\s+REG_(?:EXPAND_)?SZ\s+(.+)/i)
+        if (!match?.[1]) {
+          resolve([])
+          return
+        }
+        const rawDirs = match[1]
+          .trim()
+          .split(';')
+          .map((dir) => dir.trim().replace(/^"|"$/g, ''))
+          .filter(Boolean)
+        resolve(rawDirs)
+      })
+    } catch {
+      resolve([])
+    }
+  })
+}
+
+async function collectFallbackFfmpegCandidates(): Promise<string[]> {
+  const candidates: string[] = []
+  const seen = new Set<string>()
+  const pushUnique = (candidate: string) => {
+    const trimmed = candidate.trim()
+    if (!trimmed) return
+    const key = process.platform === 'win32' ? trimmed.toLowerCase() : trimmed
+    if (seen.has(key)) return
+    seen.add(key)
+    candidates.push(trimmed)
+  }
+
+  if (process.platform === 'win32') {
+    pushUnique('C:\\ffmpeg\\bin\\ffmpeg.exe')
+    pushUnique('C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe')
+    const programData = process.env.ProgramData || 'C:\\ProgramData'
+    pushUnique(join(programData, 'chocolatey', 'bin', 'ffmpeg.exe'))
+    if (process.env.LOCALAPPDATA) {
+      pushUnique(join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'))
+    }
+    if (process.env.USERPROFILE) {
+      pushUnique(join(process.env.USERPROFILE, 'scoop', 'shims', 'ffmpeg.exe'))
+    }
+
+    // Read fresh Machine & User PATH from Windows Registry so long-running desktop hosts
+    // (whose inherited PATH predates FFmpeg installation) still discover newly installed ffmpeg.exe.
+    const [machineDirs, userDirs] = await Promise.all([
+      queryWindowsRegistryPathEntries(
+        'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment',
+      ),
+      queryWindowsRegistryPathEntries('HKCU\\Environment'),
+    ])
+    for (const dir of [...machineDirs, ...userDirs]) {
+      if (!dir.includes('%')) {
+        pushUnique(join(dir, 'ffmpeg.exe'))
+      }
+    }
+  } else {
+    pushUnique('/opt/homebrew/bin/ffmpeg')
+    pushUnique('/usr/local/bin/ffmpeg')
+    pushUnique('/usr/bin/ffmpeg')
+  }
+
+  return candidates
+}
+
+const resolvedFfmpegCache = new Map<string, { resolvedPath?: string; checkedAt: number }>()
+
+/** Clears cached `resolveUsableFfmpegPath` results (useful after config updates or tests). */
+export function resetFfmpegProbeCache(): void {
+  resolvedFfmpegCache.clear()
+}
+
+/**
+ * Resolves a runnable `ffmpeg` executable path from `configuredPath`.
+ * When `configuredPath` is the bare default (`ffmpeg`) and direct lookup fails on a host
+ * with a stale inherited `PATH` (common under Windows desktop launchers), automatically
+ * falls back to standard install directories and the live Windows Registry `PATH`.
+ */
+export async function resolveUsableFfmpegPath(
+  configuredPath = 'ffmpeg',
+): Promise<string | undefined> {
+  const requested = configuredPath.trim() || 'ffmpeg'
+  const cached = resolvedFfmpegCache.get(requested)
+  if (cached) {
+    if (cached.resolvedPath) return cached.resolvedPath
+    if (Date.now() - cached.checkedAt < NEGATIVE_FFMPEG_CACHE_TTL_MS) {
+      return undefined
+    }
+  }
+
+  if (await probeFfmpegAvailable(requested)) {
+    resolvedFfmpegCache.set(requested, { resolvedPath: requested, checkedAt: Date.now() })
+    return requested
+  }
+
+  // Only attempt fallback discovery when the user left `ffmpegPath` as the bare default `ffmpeg`.
+  if (BARE_DEFAULT_FFMPEG_REGEX.test(requested)) {
+    const fallbackCandidates = await collectFallbackFfmpegCandidates()
+    for (const candidate of fallbackCandidates) {
+      const exists = await access(candidate)
+        .then(() => true)
+        .catch(() => false)
+      if (!exists) continue
+      if (await probeFfmpegAvailable(candidate)) {
+        resolvedFfmpegCache.set(requested, { resolvedPath: candidate, checkedAt: Date.now() })
+        return candidate
+      }
+    }
+  }
+
+  resolvedFfmpegCache.set(requested, { resolvedPath: undefined, checkedAt: Date.now() })
+  return undefined
 }

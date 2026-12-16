@@ -15,7 +15,11 @@ import {
   selectAdaptiveFrameIndices,
   type AnimatedImageProcessor,
 } from '../src/media/animated-image.js'
-import { probeFfmpegAvailable } from '../src/media/bilibili/wbi-api.js'
+import {
+  probeFfmpegAvailable,
+  resetFfmpegProbeCache,
+  resolveUsableFfmpegPath,
+} from '../src/media/bilibili/wbi-api.js'
 import { MediaStager, sniffMimeAndExt } from '../src/media/staging.js'
 import { assembleChatPrompt } from '../src/prompt/assembler.js'
 import { DEFAULT_PERSONA, DEFAULT_STYLE } from '../src/persona/presets.js'
@@ -522,6 +526,29 @@ describe('MediaStager animated image integration', () => {
     expect(assembled.prompt).toContain('动图已预处理为关键帧序列图或视频')
 
     await bundle.cleanup()
+  })
+
+  it('resolves Windows ffmpeg even when inherited process PATH is stale, while respecting explicit custom paths', async () => {
+    resetFfmpegProbeCache()
+    expect(await resolveUsableFfmpegPath('__definitely_missing_ffmpeg_binary__')).toBeUndefined()
+
+    if (process.platform === 'win32' && (await probeFfmpegAvailable('ffmpeg'))) {
+      resetFfmpegProbeCache()
+      const originalPath = process.env.PATH
+      const originalPathKey = process.env.Path
+      try {
+        // Simulate a long-running desktop host (e.g. LuckyLillia-Desktop) whose inherited PATH lacks FFmpeg.
+        process.env.PATH = 'C:\\Windows\\System32'
+        process.env.Path = 'C:\\Windows\\System32'
+        const resolved = await resolveUsableFfmpegPath('ffmpeg')
+        expect(resolved).toBeTruthy()
+        expect(resolved!.toLowerCase()).toContain('ffmpeg')
+      } finally {
+        if (originalPath !== undefined) process.env.PATH = originalPath
+        if (originalPathKey !== undefined) process.env.Path = originalPathKey
+        resetFfmpegProbeCache()
+      }
+    }
   })
 
   it('recovers recent unquoted animated images when user asks about 动图/GIF and keeps raw GIF bytes during auto-collection', async () => {

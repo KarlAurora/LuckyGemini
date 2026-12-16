@@ -40,9 +40,10 @@ import {
   getStreamUrls,
   hasMp4MagicHeader,
   MAX_PROGRESSIVE_QN,
-  probeFfmpegAvailable,
   QN_TO_LABEL,
   QUALITY_TO_QN,
+  resetFfmpegProbeCache,
+  resolveUsableFfmpegPath,
   selectDashStreams,
   signWbiParams,
 } from './wbi-api.js'
@@ -131,7 +132,7 @@ export class BilibiliVideoCache {
   private wbiKeysCache?: WbiKeys & { fetchedAt: number }
   private guestCookieCache?: { cookie: string; fetchedAt: number }
   private guestCookieInflight?: Promise<string | undefined>
-  private ffmpegAvailableCache?: { path: string; isAvailable: boolean }
+  private ffmpegResolvedCache?: { requested: string; resolvedPath?: string }
   private isLoaded = false
   private isReadOnly = false
   private loadPromise?: Promise<void>
@@ -176,7 +177,8 @@ export class BilibiliVideoCache {
     const previousFfmpegPath = this.config.ffmpegPath
     this.config = { ...this.config, ...next }
     if (this.config.ffmpegPath !== previousFfmpegPath) {
-      this.ffmpegAvailableCache = undefined
+      this.ffmpegResolvedCache = undefined
+      resetFfmpegProbeCache()
     }
   }
 
@@ -968,15 +970,21 @@ export class BilibiliVideoCache {
     return { imgKey, subKey }
   }
 
-  private async isFfmpegAvailable(): Promise<boolean> {
-    if (this.ffmpegAvailableOverride !== undefined) return this.ffmpegAvailableOverride
+  private async resolveFfmpegBinary(): Promise<string | undefined> {
     const binaryPath = this.config.ffmpegPath.trim() || DEFAULT_FFMPEG_BIN
-    if (this.ffmpegAvailableCache?.path === binaryPath) {
-      return this.ffmpegAvailableCache.isAvailable
+    if (this.ffmpegAvailableOverride !== undefined) {
+      return this.ffmpegAvailableOverride ? binaryPath : undefined
     }
-    const isAvailable = await probeFfmpegAvailable(binaryPath)
-    this.ffmpegAvailableCache = { path: binaryPath, isAvailable }
-    return isAvailable
+    if (this.ffmpegResolvedCache?.requested === binaryPath && this.ffmpegResolvedCache.resolvedPath) {
+      return this.ffmpegResolvedCache.resolvedPath
+    }
+    const resolvedPath = await resolveUsableFfmpegPath(binaryPath)
+    this.ffmpegResolvedCache = { requested: binaryPath, resolvedPath }
+    return resolvedPath
+  }
+
+  private async isFfmpegAvailable(): Promise<boolean> {
+    return Boolean(await this.resolveFfmpegBinary())
   }
 
   private async fetchFollowingSafeRedirects(
@@ -1192,8 +1200,10 @@ export class BilibiliVideoCache {
       return audioDownload.reason === 'too_large' ? { isOk: false, reason: 'too_large' } : undefined
     }
 
+    const resolvedFfmpeg =
+      (await this.resolveFfmpegBinary()) ?? (this.config.ffmpegPath.trim() || DEFAULT_FFMPEG_BIN)
     await this.muxImpl({
-      ffmpegPath: this.config.ffmpegPath.trim() || DEFAULT_FFMPEG_BIN,
+      ffmpegPath: resolvedFfmpeg,
       videoPath: params.tmpVideoPath,
       audioPath: params.tmpAudioPath,
       outputPath: params.tmpOutPath,

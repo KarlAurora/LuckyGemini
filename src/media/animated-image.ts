@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
 import { rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
-import { probeFfmpegAvailable } from './bilibili/wbi-api.js'
+import { resetFfmpegProbeCache, resolveUsableFfmpegPath } from './bilibili/wbi-api.js'
 import { clamp } from '../utils/math.js'
 
 /** Default maximum number of keyframes adaptively extracted from an animated image. */
@@ -544,19 +544,9 @@ function formatAnimatedMetadataSummary(params: {
   return `动图关键帧序列（原${formatTag} ${params.info.frameCount}帧${durationPart}，抽${params.extractedFrames}帧按${gridLabel}从左到右、从上到下排列${labelSuffix}）`
 }
 
-const ffmpegAvailabilityCache = new Map<string, boolean>()
-
 /** Clears the cached `ffmpeg` availability probe results (useful after config updates or tests). */
 export function resetAnimatedFfmpegProbeCache(): void {
-  ffmpegAvailabilityCache.clear()
-}
-
-async function isFfmpegUsable(ffmpegPath: string): Promise<boolean> {
-  const cached = ffmpegAvailabilityCache.get(ffmpegPath)
-  if (cached !== undefined) return cached
-  const available = await probeFfmpegAvailable(ffmpegPath)
-  ffmpegAvailabilityCache.set(ffmpegPath, available)
-  return available
+  resetFfmpegProbeCache()
 }
 
 async function renderContactSheetPng(params: {
@@ -636,10 +626,11 @@ async function renderPacedMp4(params: {
  *   or cannot decode the container (e.g. animated WebP on ffmpeg builds without animated WebP decode).
  */
 export const defaultAnimatedImageProcessor: AnimatedImageProcessor = async (params) => {
-  const effectiveFfmpeg = params.ffmpegPath.trim() || DEFAULT_FFMPEG_BIN
-  if (!(await isFfmpegUsable(effectiveFfmpeg))) {
+  const requestedFfmpeg = params.ffmpegPath.trim() || DEFAULT_FFMPEG_BIN
+  const effectiveFfmpeg = await resolveUsableFfmpegPath(requestedFfmpeg)
+  if (!effectiveFfmpeg) {
     params.onWarn?.(
-      `Animated ${formatFormatLabel(params.info.format)} (${params.info.frameCount} frames) could not be expanded because ffmpeg ("${effectiveFfmpeg}") is unavailable; falling back to original file`,
+      `Animated ${formatFormatLabel(params.info.format)} (${params.info.frameCount} frames) could not be expanded because ffmpeg ("${requestedFfmpeg}") is unavailable; falling back to original file`,
     )
     return undefined
   }
