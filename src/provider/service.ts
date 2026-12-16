@@ -179,9 +179,12 @@ export class AgyAiProviderService extends Service implements AiProvider {
     let prompt = formatChatMessagesForAgy(input)
     if (staged && staged.files.length > 0) {
       const attachmentHint = staged.files
-        .map((file, index) => `${index + 1}. [${file.kind}] \`${file.localPath}\``)
+        .map((file, index) => {
+          const detail = file.metadataSummary ? ` (${file.metadataSummary})` : ''
+          return `${index + 1}. [${file.kind}]${detail} \`${file.localPath}\``
+        })
         .join('\n')
-      prompt = `${prompt}\n\n[本地暂存的图片附件，请调用 view_file 查看后作答]\n${attachmentHint}`
+      prompt = `${prompt}\n\n[本地暂存的媒体附件，请调用 read_file 或 view_file 查看后作答]\n${attachmentHint}`
     }
 
     const model =

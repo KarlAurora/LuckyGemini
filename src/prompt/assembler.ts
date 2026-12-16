@@ -639,7 +639,7 @@ function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string)
     if (requiredMedia.length > 0) {
       directiveLines.push(
         '',
-        '## 附带的多模态媒体文件（必须先调用 `read_file` 或 `view_file` 查看下列本地文件路径后再自然回应；视频文件包含画面与音频/台词内容；回复群友时绝不要泄露本地路径或 `file://` 链接）',
+        '## 附带的多模态媒体文件（必须先调用 `read_file` 或 `view_file` 查看下列本地文件路径后再自然回应；视频文件包含画面与音频/台词，动图已预处理为关键帧序列图或视频以呈现完整动态演变，回复群友时绝不要泄露本地路径或 `file://` 链接）',
         ...requiredMedia.map((mediaFile, index) => formatStagedMediaLine(mediaFile, index)),
       )
     }

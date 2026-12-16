@@ -55,7 +55,7 @@ const QQ_OPENID_HEX_REGEX = /^[0-9A-F]{32}$/i
 const LG_COMMAND_PREFIX_REGEX = /^[!/／]?\s*lg(?:[\s.]|$)/i
 const ASCII_WORD_NAME_REGEX = /^[a-z0-9_-]+$/i
 const IMAGE_REF_REGEX =
-  /这张图|那张图|上图|配图|原图|看图|发图|截图|照片|表情包|画的|转发的|聊天记录|看看这|看看那|怎么看这|什么意思|评价一下/
+  /这张图|那张图|上图|配图|原图|看图|发图|动图|gif|截图|照片|表情包|画的|转发的|聊天记录|看看这|看看那|怎么看这|什么意思|评价一下/i
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g
 const BRACKET_WRAPPER_REGEX = /^\[|\]$/g
 const INLINE_BRACKET_TAG_REGEX = /\[[^\]]+\]/g
@@ -1326,6 +1326,7 @@ export class GroupChatHandler {
     const stagedMedia = await mediaStager.stage([mediaRef], {
       maxFiles: 1,
       maxBytesPerFile: STICKER_MAX_COLLECT_BYTES,
+      expandAnimatedImages: false,
       resolveFileId: buildMediaResolveFileId(session.bot),
     })
     try {

@@ -7,6 +7,14 @@ import { fileURLToPath } from 'node:url'
 import type { Http } from '@luckylillia/plugin-sdk'
 import { BYTES_PER_KB, BYTES_PER_MB, MS_PER_MINUTE } from '../utils/math.js'
 import { formatErrorMessage, readStreamBytesBounded } from '../utils/text.js'
+import {
+  DEFAULT_ANIMATED_MAX_FRAMES,
+  DEFAULT_LONG_ANIMATION_THRESHOLD_MS,
+  defaultAnimatedImageProcessor,
+  inspectAnimatedImage,
+  resetAnimatedFfmpegProbeCache,
+  type AnimatedImageProcessor,
+} from './animated-image.js'
 
 const MEDIA_CACHE_SUBDIR = 'media-cache'
 const DEFAULT_MAX_STAGED_FILES = 6
@@ -419,26 +427,57 @@ async function readResponseBytesBounded(
   return readResult.bytes
 }
 
+const ANIMATED_CANDIDATE_MIMES = new Set(['image/gif', 'image/webp', 'image/png'])
+
 /**
  * Downloads and stages incoming QQ images, stickers, audio, and videos into an isolated
  * per-turn directory so native `agy-cli` can read them with `--add-dir` + `view_file`.
+ * Multi-frame animated images (GIF / APNG / animated WebP) are automatically converted
+ * via the Option C hybrid strategy (keyframe contact sheet or 1 FPS paced MP4) so Gemini
+ * can see the full animation instead of only frame 1.
  */
 export class MediaStager {
   private readonly cacheDirResolver: () => Promise<string>
   private readonly allowedLocalRoots?: string[]
+  private readonly maxAnimatedFrames: number
+  private readonly longAnimationThresholdMs: number
+  private readonly animatedImageProcessor: AnimatedImageProcessor
+  private ffmpegPath: string
   private http?: Http
 
   constructor(
     baseDir: string | (() => Promise<string>),
     http?: Http,
-    options: { allowedLocalRoots?: string[] } = {},
+    options: {
+      allowedLocalRoots?: string[]
+      ffmpegPath?: string
+      maxAnimatedFrames?: number
+      longAnimationThresholdMs?: number
+      animatedImageProcessor?: AnimatedImageProcessor
+    } = {},
   ) {
     this.http = http
     this.allowedLocalRoots = options.allowedLocalRoots
+    this.ffmpegPath = options.ffmpegPath?.trim() || 'ffmpeg'
+    this.maxAnimatedFrames = options.maxAnimatedFrames ?? DEFAULT_ANIMATED_MAX_FRAMES
+    this.longAnimationThresholdMs =
+      options.longAnimationThresholdMs ?? DEFAULT_LONG_ANIMATION_THRESHOLD_MS
+    this.animatedImageProcessor = options.animatedImageProcessor ?? defaultAnimatedImageProcessor
     this.cacheDirResolver =
       typeof baseDir === 'function'
         ? async () => join(await baseDir(), MEDIA_CACHE_SUBDIR)
         : async () => join(baseDir, MEDIA_CACHE_SUBDIR)
+  }
+
+  /**
+   * Updates the `ffmpeg` binary path used for animated image keyframe extraction and MP4 conversion.
+   */
+  setFfmpegPath(ffmpegPath?: string): void {
+    const normalized = ffmpegPath?.trim() || 'ffmpeg'
+    if (normalized !== this.ffmpegPath) {
+      this.ffmpegPath = normalized
+      resetAnimatedFfmpegProbeCache()
+    }
   }
 
   /**
@@ -457,12 +496,18 @@ export class MediaStager {
       maxFiles?: number
       maxBytesPerFile?: number
       trustedLocalFiles?: TrustedLocalMediaFile[]
+      /** Expand multi-frame GIF/APNG/WebP into contact-sheet PNG or 1 FPS MP4 for LLM vision (default `true`). */
+      expandAnimatedImages?: boolean
+      /** Maximum adaptive keyframes extracted per animated image (default 16). */
+      maxAnimatedFrames?: number
       resolveFileId?: (fileId: string) => Promise<ResolvedFileResult | undefined>
       onWarn?: (message: string) => void
     } = {},
   ): Promise<StagedMediaBundle> {
     const maxFiles = Math.max(1, options.maxFiles ?? DEFAULT_MAX_STAGED_FILES)
     const maxBytes = Math.max(MIN_MAX_BYTES_PER_FILE, options.maxBytesPerFile ?? DEFAULT_MAX_BYTES_PER_FILE)
+    const shouldExpandAnimated = options.expandAnimatedImages !== false
+    const maxAnimatedFrames = options.maxAnimatedFrames ?? this.maxAnimatedFrames
     const candidates = refs.slice(0, maxFiles)
     const trustedLocalFiles = options.trustedLocalFiles ?? []
 
@@ -495,10 +540,12 @@ export class MediaStager {
             fetched.mime ?? mediaRef.mime,
             mediaRef.url ?? mediaRef.label,
           )
-          const filename = `${mediaRef.kind}_${index + 1}${ext}`
+          const baseName = `${mediaRef.kind}_${index + 1}`
+          const filename = `${baseName}${ext}`
           const localPath = join(turnDir, filename)
           await writeFile(localPath, fetched.bytes)
-          stagedSlots[index] = {
+
+          let stagedFile: StagedMediaFile = {
             kind: mediaRef.kind,
             localPath,
             mime,
@@ -506,6 +553,48 @@ export class MediaStager {
             label: mediaRef.label,
             source: mediaRef.source,
           }
+
+          if (
+            shouldExpandAnimated &&
+            (mediaRef.kind === 'image' || mediaRef.kind === 'sticker') &&
+            ANIMATED_CANDIDATE_MIMES.has(mime)
+          ) {
+            const animatedInfo = inspectAnimatedImage(fetched.bytes)
+            if (animatedInfo?.isAnimated) {
+              const converted = await this.animatedImageProcessor({
+                sourcePath: localPath,
+                turnDir,
+                baseName,
+                info: animatedInfo,
+                label: mediaRef.label,
+                maxBytes,
+                maxFrames: maxAnimatedFrames,
+                longDurationThresholdMs: this.longAnimationThresholdMs,
+                ffmpegPath: this.ffmpegPath,
+                onWarn: options.onWarn,
+              })
+              if (converted) {
+                await rm(localPath, { force: true }).catch(() => {})
+                stagedFile = {
+                  kind: mediaRef.kind,
+                  localPath: converted.outputPath,
+                  mime: converted.mime,
+                  sizeBytes: converted.sizeBytes,
+                  label: mediaRef.label,
+                  source: mediaRef.source,
+                  metadataSummary: converted.metadataSummary,
+                }
+              } else {
+                const labelNote =
+                  mediaRef.label && mediaRef.label !== '图片' && mediaRef.label !== '表情包'
+                    ? `；${mediaRef.label}`
+                    : ''
+                stagedFile.metadataSummary = `原动图（共${animatedInfo.frameCount}帧，未拆帧转换，直接查看可能仅见首帧${labelNote}）`
+              }
+            }
+          }
+
+          stagedSlots[index] = stagedFile
         } catch (error) {
           options.onWarn?.(
             `Failed staging media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): ${formatErrorMessage(error)}`,

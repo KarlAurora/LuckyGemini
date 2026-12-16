@@ -509,7 +509,9 @@ export function apply(
     resolveGroupConfig: (scopeId) => workspaces.resolveMemory(scopeId),
   })
 
-  const mediaStager = new MediaStager(getDataDir)
+  const mediaStager = new MediaStager(getDataDir, undefined, {
+    ffmpegPath: config.bilibili.ffmpegPath,
+  })
   ctx.inject(['http'], (httpCtx) => {
     mediaStager.setHttp(httpCtx.http)
     httpCtx.effect(() => () => mediaStager.setHttp(undefined))
@@ -570,6 +572,7 @@ export function apply(
     timers.rescheduleReflection()
     lorebook.updateConfig(buildLorebookConfig(next.lorebook))
     memory.updateConfig(next.memory)
+    mediaStager.setFfmpegPath(next.bilibili.ffmpegPath)
     bilibiliCache.updateConfig(next.bilibili)
     bridgeController.update(next)
     if (options?.reloadAssets !== false) {
