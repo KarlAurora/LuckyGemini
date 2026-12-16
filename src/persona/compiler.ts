@@ -1,9 +1,10 @@
 import type { LanguageStyleConfig, PersonaConfig } from './types.js'
 
-const MACRO_CHAR_RE = /\{\{char\}\}/gi
-const MACRO_USER_RE = /\{\{user\}\}/gi
-const MACRO_GROUP_RE = /\{\{group\}\}/gi
-const MACRO_TIME_RE = /\{\{time\}\}/gi
+const MACRO_CHAR_REGEX = /\{\{char\}\}/gi
+const MACRO_USER_REGEX = /\{\{user\}\}/gi
+const MACRO_GROUP_REGEX = /\{\{group\}\}/gi
+const MACRO_TIME_REGEX = /\{\{time\}\}/gi
+const MACRO_OUTLET_REGEX = /\{\{outlet::([^}]+)\}\}/gi
 
 const DEFAULT_USER_LABEL = '群友'
 const DEFAULT_GROUP_LABEL = '当前群聊'
@@ -20,22 +21,46 @@ export interface MacroContext {
   userName?: string
   groupName?: string
   currentTime?: string
+  /** Resolved SillyTavern `position: 'outlet'` lorebook blocks keyed by normalized outlet name. */
+  outlets?: Record<string, string>
+  /** Optional observer called with the normalized outlet name whenever `{{outlet::Name}}` expands. */
+  onOutletUsed?: (normalizedName: string) => void
 }
 
 /**
- * Expands SillyTavern-compatible template macros (`{{char}}`, `{{user}}`, `{{group}}`, `{{time}}`).
+ * Expands SillyTavern-compatible template macros (`{{char}}`, `{{user}}`, `{{group}}`,
+ * `{{time}}`, and `{{outlet::Name}}`).
  */
 export function expandMacros(text: string, macroContext: MacroContext): string {
   if (!text) return ''
   const charName = macroContext.charName
   const userName = macroContext.userName ?? DEFAULT_USER_LABEL
   const groupName = macroContext.groupName ?? DEFAULT_GROUP_LABEL
-  const currentTime = macroContext.currentTime ?? new Date().toLocaleString('zh-CN')
-  return text
-    .replace(MACRO_CHAR_RE, () => charName)
-    .replace(MACRO_USER_RE, () => userName)
-    .replace(MACRO_GROUP_RE, () => groupName)
-    .replace(MACRO_TIME_RE, () => currentTime)
+  let cachedCurrentTime: string | undefined
+
+  let expanded = text
+    .replace(MACRO_CHAR_REGEX, () => charName)
+    .replace(MACRO_USER_REGEX, () => userName)
+    .replace(MACRO_GROUP_REGEX, () => groupName)
+    .replace(MACRO_TIME_REGEX, () => {
+      cachedCurrentTime ??= macroContext.currentTime ?? new Date().toLocaleString('zh-CN')
+      return cachedCurrentTime
+    })
+
+  if (expanded.includes('{{')) {
+    expanded = expanded.replace(MACRO_OUTLET_REGEX, (_match, rawName: string) => {
+      const normalizedKey = rawName.trim().toLowerCase()
+      if (!normalizedKey) return ''
+      const content = macroContext.outlets?.[normalizedKey]
+      if (content) {
+        macroContext.onOutletUsed?.(normalizedKey)
+        return content
+      }
+      return ''
+    })
+  }
+
+  return expanded
 }
 
 /**

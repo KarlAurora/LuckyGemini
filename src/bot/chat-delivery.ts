@@ -4,6 +4,7 @@ import type { GroupMemoryManager } from '../memory/manager.js'
 import type { MemberProfile, WorkingMessage } from '../memory/types.js'
 import type { PersonaConfig } from '../persona/types.js'
 import type { PromptMessageRef } from '../prompt/assembler.js'
+import { sleep } from '../utils/text.js'
 import {
   cleanModelReply,
   executeBotPoke,
@@ -19,13 +20,42 @@ import type { StickerManager } from './stickers.js'
 const MAX_PARTICIPANT_ROSTER_SIZE = 16
 const MAX_STICKER_BUBBLE_DELAY_MS = 500
 const MIN_SUMMARY_NAME_MATCH_LENGTH = 2
+const NATURAL_SPLIT_MIN_RATIO = 0.5
 export const MAX_CHAT_STICKERS_PER_TURN = 2
 export const MAX_BUBBLE_TEXT_CHARS = 1500
 const LEADING_HASH_REGEX = /^#/
 const LEADING_AT_REGEX = /^@/
-const SUMMARY_USER_ID_PATTERN = /(?:QQ|qq|uid)\s*[:：]\s*([A-Za-z0-9_-]+)/g
+const SUMMARY_USER_ID_REGEX = /(?:QQ|qq|uid)\s*[:：]\s*([A-Za-z0-9_-]+)/g
 const INLINE_AT_TAG_REGEX = /\[\[\s*at\s*[:：]\s*([^\]]+?)\s*\]\]/gi
 const INLINE_FACE_TAG_REGEX = /\[\[\s*face\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+
+/**
+ * Participant entry in a turn's mention/poke/memory-attribution roster.
+ */
+export interface ParticipantRosterEntry {
+  userId: string
+  userName: string
+  userNick?: string
+  groupNick?: string
+  aliases?: string[]
+}
+
+/**
+ * Outcome of delivering text bubbles and stickers for a model reply.
+ */
+export interface BubbleDeliveryResult {
+  hasSpoken: boolean
+  hasDeliveryFailure: boolean
+  sentMessageIds: string[]
+  spokenSummaries: string[]
+}
+
+/**
+ * Outcome of delivering autonomous actions (reactions, pokes, text bubbles, and stickers).
+ */
+export interface AutonomousDeliveryResult extends BubbleDeliveryResult {
+  executedReactions: string[]
+}
 
 /**
  * Splits overly long bubble text along natural boundaries so platform message length limits
@@ -36,18 +66,15 @@ export function splitBubbleTextForDelivery(text: string, maxChars = MAX_BUBBLE_T
   if (!trimmed) return []
   if (trimmed.length <= maxChars) return [trimmed]
 
+  const minNaturalSplitIndex = Math.floor(maxChars * NATURAL_SPLIT_MIN_RATIO)
   const chunks: string[] = []
   let remaining = trimmed
   while (remaining.length > maxChars) {
     let splitAt = remaining.lastIndexOf('\n', maxChars)
-    if (splitAt < Math.floor(maxChars * 0.5)) {
+    if (splitAt < minNaturalSplitIndex) {
       splitAt = remaining.lastIndexOf('。', maxChars)
     }
-    if (splitAt < Math.floor(maxChars * 0.5)) {
-      splitAt = maxChars
-    } else {
-      splitAt += 1
-    }
+    splitAt = splitAt < minNaturalSplitIndex ? maxChars : splitAt + 1
     const piece = remaining.slice(0, splitAt).trim()
     if (piece) chunks.push(piece)
     remaining = remaining.slice(splitAt).trim()
@@ -71,48 +98,6 @@ export function formatSpokenSummaryForMemory(
     })
     .replace(INLINE_FACE_TAG_REGEX, (_, face: string) => `[QQ表情:${face.trim()}]`)
     .trim()
-}
-
-/**
- * Participant entry in a turn's mention/poke/memory-attribution roster.
- */
-export interface ParticipantRosterEntry {
-  userId: string
-  userName: string
-  userNick?: string
-  groupNick?: string
-  aliases?: string[]
-}
-
-/**
- * Outcome of delivering autonomous actions (reactions, pokes, text bubbles, and stickers).
- */
-export interface AutonomousDeliveryResult {
-  hasSpoken: boolean
-  hasDeliveryFailure: boolean
-  sentMessageIds: string[]
-  executedReactions: string[]
-}
-
-/**
- * Sleeps for `ms` milliseconds (resolves immediately when `ms <= 0`).
- */
-export function sleep(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve()
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
-/**
- * Checks whether a group ID is permitted by `allowGroups` / `blockGroups`.
- */
-export function isGroupAllowedByConfig(
-  groupId: string | undefined,
-  chatConfig: Pick<Config['chat'], 'allowGroups' | 'blockGroups'>,
-): boolean {
-  if (!groupId) return true
-  if (chatConfig.blockGroups.includes(groupId)) return false
-  if (chatConfig.allowGroups.length > 0 && !chatConfig.allowGroups.includes(groupId)) return false
-  return true
 }
 
 /**
@@ -158,7 +143,7 @@ export function buildParticipantRoster(
 export function resolveParticipantFromRoster(
   query: string | undefined,
   roster: ParticipantRosterEntry[],
-  options: { fallbackUserId?: string; allowPartialMatch?: boolean } = {},
+  options: { fallbackUserId?: string; shouldAllowPartialMatch?: boolean } = {},
 ): ResolvedAtTarget | undefined {
   if (!query) {
     if (!options.fallbackUserId) return undefined
@@ -180,18 +165,18 @@ export function resolveParticipantFromRoster(
   const exactNameMatch = roster.find(
     (participant) =>
       participant.userName.toLowerCase() === lowerQuery ||
-      (participant.userNick && participant.userNick.toLowerCase() === lowerQuery) ||
-      (participant.groupNick && participant.groupNick.toLowerCase() === lowerQuery) ||
+      participant.userNick?.toLowerCase() === lowerQuery ||
+      participant.groupNick?.toLowerCase() === lowerQuery ||
       (participant.aliases ?? []).some((alias) => alias.toLowerCase() === lowerQuery),
   )
   if (exactNameMatch) return { userId: exactNameMatch.userId, name: exactNameMatch.userName }
 
-  if (options.allowPartialMatch !== false) {
+  if (options.shouldAllowPartialMatch !== false) {
     const partialNameMatch = roster.find(
       (participant) =>
         participant.userName.toLowerCase().includes(lowerQuery) ||
-        (participant.userNick && participant.userNick.toLowerCase().includes(lowerQuery)) ||
-        (participant.groupNick && participant.groupNick.toLowerCase().includes(lowerQuery)) ||
+        Boolean(participant.userNick?.toLowerCase().includes(lowerQuery)) ||
+        Boolean(participant.groupNick?.toLowerCase().includes(lowerQuery)) ||
         (participant.aliases ?? []).some((alias) => alias.toLowerCase().includes(lowerQuery)),
     )
     if (partialNameMatch) {
@@ -210,7 +195,7 @@ export function inferParticipantIdsForSummary(
   roster: ParticipantRosterEntry[],
 ): string[] {
   const matchedIds = new Set<string>()
-  for (const match of summary.matchAll(SUMMARY_USER_ID_PATTERN)) {
+  for (const match of summary.matchAll(SUMMARY_USER_ID_REGEX)) {
     if (match[1]) matchedIds.add(match[1].trim())
   }
 
@@ -272,8 +257,8 @@ export function resolveMessageId(
       senderIdentity.userNick.toLowerCase() === lowerRef ||
       senderIdentity.groupNick.toLowerCase() === lowerRef ||
       entry.message.userName.toLowerCase().includes(lowerRef) ||
-      (senderIdentity.userNick && senderIdentity.userNick.toLowerCase().includes(lowerRef)) ||
-      (senderIdentity.groupNick && senderIdentity.groupNick.toLowerCase().includes(lowerRef))
+      Boolean(senderIdentity.userNick && senderIdentity.userNick.toLowerCase().includes(lowerRef)) ||
+      Boolean(senderIdentity.groupNick && senderIdentity.groupNick.toLowerCase().includes(lowerRef))
     )
   })
 
@@ -305,7 +290,7 @@ export async function sendBubbleStickers(params: {
   const cap = params.maxTotalStickers ?? MAX_CHAT_STICKERS_PER_TURN
 
   for (const stickerQuery of params.stickerQueries) {
-    if (cap !== undefined && sentStickersCount >= cap) break
+    if (sentStickersCount >= cap) break
     const matchedSticker = await params.stickers.findBestMatch(stickerQuery)
     if (!matchedSticker) continue
     const dataUrl = await params.stickers.readStickerDataUrl(matchedSticker.id)
@@ -322,7 +307,7 @@ export async function sendBubbleStickers(params: {
       sentStickersCount++
       bubbleIndex++
     } catch {
-      // Continue delivering remaining actions even if a single sticker upload fails
+      // Continue delivering remaining actions even if a single sticker upload fails.
     }
   }
 
@@ -331,6 +316,131 @@ export async function sendBubbleStickers(params: {
   }
 
   return { sentMessageIds, spokenSummaries, sentStickersCount, bubbleIndex }
+}
+
+async function sendBubbleTextChunks(params: {
+  bot: Bot
+  channelId: string
+  cleanedText: string
+  quoteMessageId?: string
+  roster: ParticipantRosterEntry[]
+  supportsNativeFace: boolean
+  delayMs: number
+  bubbleIndex: number
+}): Promise<{
+  sentMessageIds: string[]
+  spokenSummaries: string[]
+  hasDeliveryFailure: boolean
+  bubbleIndex: number
+}> {
+  const sentMessageIds: string[] = []
+  const spokenSummaries: string[] = []
+  let hasDeliveryFailure = false
+  let { bubbleIndex } = params
+  const textChunks = splitBubbleTextForDelivery(params.cleanedText)
+
+  for (let chunkIdx = 0; chunkIdx < textChunks.length; chunkIdx++) {
+    const chunkText = textChunks[chunkIdx]
+    const elements = renderBubbleElements(chunkText, {
+      supportsFace: params.supportsNativeFace,
+      quoteMessageId: chunkIdx === 0 ? params.quoteMessageId : undefined,
+      resolveAtTarget: (query) => resolveParticipantFromRoster(query, params.roster),
+    })
+    if (elements.length === 0) continue
+
+    if (bubbleIndex > 0 && params.delayMs > 0) {
+      await sleep(params.delayMs)
+    }
+    try {
+      const sentMessages = await params.bot.sendMessage(params.channelId, elements)
+      const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
+      if (sentId) sentMessageIds.push(sentId)
+      spokenSummaries.push(formatSpokenSummaryForMemory(chunkText, params.roster))
+      bubbleIndex++
+    } catch {
+      hasDeliveryFailure = true
+    }
+  }
+
+  return { sentMessageIds, spokenSummaries, hasDeliveryFailure, bubbleIndex }
+}
+
+/**
+ * Delivers parsed multi-bubble text replies and stickers over `bot.sendMessage`, shared by
+ * autonomous group scans and interactive event responses (pokes & reactions).
+ */
+export async function deliverReplyBubblesAndStickers(params: {
+  bot: Bot
+  channelId?: string
+  personaName: string
+  actions: ParsedModelActions
+  roster: ParticipantRosterEntry[]
+  supportsNativeFace: boolean
+  allowModelStickers: boolean
+  multiBubbleDelayMs: number
+  stickers?: StickerManager
+  maxStickersPerTurn?: number
+  resolveQuoteMessageId?: (replyToRef: string) => string | undefined
+}): Promise<BubbleDeliveryResult> {
+  const sentMessageIds: string[] = []
+  const spokenSummaries: string[] = []
+  if (!params.channelId || params.actions.isSilent) {
+    return { hasSpoken: false, hasDeliveryFailure: false, sentMessageIds, spokenSummaries }
+  }
+
+  const delayMs = Math.max(0, params.multiBubbleDelayMs)
+  const maxStickers = params.maxStickersPerTurn ?? MAX_CHAT_STICKERS_PER_TURN
+  let bubbleIndex = 0
+  let sentStickersCount = 0
+  let hasDeliveryFailure = false
+
+  for (const bubble of params.actions.bubbles) {
+    const cleanedText = cleanModelReply(bubble.text, params.personaName)
+    if (cleanedText) {
+      const quoteMessageId =
+        bubble.replyToRef && params.resolveQuoteMessageId
+          ? params.resolveQuoteMessageId(bubble.replyToRef)
+          : undefined
+      const textResult = await sendBubbleTextChunks({
+        bot: params.bot,
+        channelId: params.channelId,
+        cleanedText,
+        quoteMessageId,
+        roster: params.roster,
+        supportsNativeFace: params.supportsNativeFace,
+        delayMs,
+        bubbleIndex,
+      })
+      sentMessageIds.push(...textResult.sentMessageIds)
+      spokenSummaries.push(...textResult.spokenSummaries)
+      hasDeliveryFailure = hasDeliveryFailure || textResult.hasDeliveryFailure
+      bubbleIndex = textResult.bubbleIndex
+    }
+
+    if (params.allowModelStickers && bubble.stickers.length > 0 && params.stickers) {
+      const stickerResult = await sendBubbleStickers({
+        bot: params.bot,
+        channelId: params.channelId,
+        stickers: params.stickers,
+        stickerQueries: bubble.stickers,
+        maxTotalStickers: maxStickers,
+        sentStickersCount,
+        bubbleIndex,
+        delayMs,
+      })
+      sentMessageIds.push(...stickerResult.sentMessageIds)
+      spokenSummaries.push(...stickerResult.spokenSummaries)
+      sentStickersCount = stickerResult.sentStickersCount
+      bubbleIndex = stickerResult.bubbleIndex
+    }
+  }
+
+  return {
+    hasSpoken: spokenSummaries.length > 0,
+    hasDeliveryFailure,
+    sentMessageIds,
+    spokenSummaries,
+  }
 }
 
 /**
@@ -387,7 +497,6 @@ export async function deliverAutonomousActions(params: {
     profiles,
   )
 
-  // 1. Execute targeted emoji reactions and record only those that succeeded.
   const executedReactions: string[] = []
   if (chatCfg.allowModelReactions && actions.targetedReactions.length > 0) {
     for (const reaction of actions.targetedReactions) {
@@ -402,13 +511,12 @@ export async function deliverAutonomousActions(params: {
         messageId: targetMessageId,
         emojiInput: reaction.emoji,
       })
-      if (result.ok) {
+      if (result.isOk) {
         executedReactions.push(result.emojiName ?? reaction.emoji)
       }
     }
   }
 
-  // 2. Execute targeted pokes.
   if (chatCfg.respondToPoke && actions.pokes.length > 0) {
     for (const poke of actions.pokes) {
       const target = resolveParticipantFromRoster(poke.target, roster, { fallbackUserId })
@@ -422,72 +530,24 @@ export async function deliverAutonomousActions(params: {
     }
   }
 
-  // 3. Send spoken bubbles & stickers unless the model explicitly requested `[[silent]]`.
-  const sentMessageIds: string[] = []
-  const spokenSummaries: string[] = []
-  const delayMs = Math.max(0, chatCfg.multiBubbleDelayMs)
-  let bubbleIndex = 0
-  let sentStickersCount = 0
-  let hasDeliveryFailure = false
+  const bubbleDelivery = await deliverReplyBubblesAndStickers({
+    bot: record.bot,
+    channelId: record.channelId,
+    personaName: persona.name,
+    actions,
+    roster,
+    supportsNativeFace,
+    allowModelStickers: chatCfg.allowModelStickers,
+    multiBubbleDelayMs: chatCfg.multiBubbleDelayMs,
+    stickers: params.stickers,
+    maxStickersPerTurn: MAX_CHAT_STICKERS_PER_TURN,
+    // Do not fall back to quoting an unrelated latest message when `[[reply:ref]]` fails to match.
+    resolveQuoteMessageId: (replyToRef) =>
+      resolveMessageId(replyToRef, indexedMessages, { shouldFallbackToDefault: false }),
+  })
 
-  if (!actions.isSilent) {
-    for (const bubble of actions.bubbles) {
-      const cleanedText = cleanModelReply(bubble.text, persona.name)
-      // Do not fall back to quoting an unrelated latest message when `[[reply:ref]]` fails to match.
-      const quoteMessageId = bubble.replyToRef
-        ? resolveMessageId(bubble.replyToRef, indexedMessages, { shouldFallbackToDefault: false })
-        : undefined
-
-      if (cleanedText) {
-        const textChunks = splitBubbleTextForDelivery(cleanedText)
-        for (let chunkIdx = 0; chunkIdx < textChunks.length; chunkIdx++) {
-          const chunkText = textChunks[chunkIdx]
-          if (bubbleIndex > 0 && delayMs > 0) {
-            await sleep(delayMs)
-          }
-          const elements = renderBubbleElements(chunkText, {
-            supportsFace: supportsNativeFace,
-            quoteMessageId: chunkIdx === 0 ? quoteMessageId : undefined,
-            resolveAtTarget: (query) => resolveParticipantFromRoster(query, roster),
-          })
-          if (elements.length > 0) {
-            try {
-              const sentMessages = await record.bot.sendMessage(record.channelId, elements)
-              const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
-              if (sentId) sentMessageIds.push(sentId)
-              spokenSummaries.push(formatSpokenSummaryForMemory(chunkText, roster))
-              bubbleIndex++
-            } catch {
-              hasDeliveryFailure = true
-            }
-          }
-        }
-      }
-
-      if (chatCfg.allowModelStickers && bubble.stickers.length > 0 && params.stickers) {
-        const stickerResult = await sendBubbleStickers({
-          bot: record.bot,
-          channelId: record.channelId,
-          stickers: params.stickers,
-          stickerQueries: bubble.stickers,
-          maxTotalStickers: MAX_CHAT_STICKERS_PER_TURN,
-          sentStickersCount,
-          bubbleIndex,
-          delayMs,
-        })
-        sentMessageIds.push(...stickerResult.sentMessageIds)
-        spokenSummaries.push(...stickerResult.spokenSummaries)
-        sentStickersCount = stickerResult.sentStickersCount
-        bubbleIndex = stickerResult.bubbleIndex
-      }
-    }
-  }
-
-  const hasSpoken = spokenSummaries.length > 0
-
-  // 4. Record only actually delivered bubbles, stickers, and reactions into working memory.
   const memorySummary = [
-    ...spokenSummaries,
+    ...bubbleDelivery.spokenSummaries,
     ...executedReactions.map((emoji) => `[贴表情:${emoji}]`),
   ]
     .filter(Boolean)
@@ -500,10 +560,10 @@ export async function deliverAutonomousActions(params: {
       groupName: record.groupName,
       selfId: record.selfId,
       personaName: persona.name,
-      messageId: sentMessageIds[0],
+      messageId: bubbleDelivery.sentMessageIds[0],
       content: memorySummary,
     })
   }
 
-  return { hasSpoken, hasDeliveryFailure, sentMessageIds, executedReactions }
+  return { ...bubbleDelivery, executedReactions }
 }

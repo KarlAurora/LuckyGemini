@@ -475,7 +475,7 @@ describe('One-click migration export & import', () => {
       presence: device.presence,
       affect: device.affect,
       workspaces: device.workspaces,
-      chatHandler: device.chatHandler,
+      getChatHandler: () => device.chatHandler,
       runtime: device.runtime,
       getDataDir: async () => device.dataDir,
       reloadAssets: device.reloadAssets,

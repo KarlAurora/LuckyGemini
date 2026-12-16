@@ -5,32 +5,20 @@ import type { LorebookEngine } from '../lorebook/engine.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import type { UserIdentity, WorkingMessage } from '../memory/types.js'
 import { assembleChatPrompt, type PromptCapabilities } from '../prompt/assembler.js'
-import { unwrapOneBotPayload } from '../utils/collections.js'
+import { setBoundedMapEntry, unwrapOneBotPayload } from '../utils/collections.js'
+import { MS_PER_SECOND } from '../utils/math.js'
 import {
-  cleanModelReply,
   executeBotPoke,
   executeBotReaction,
   parseModelActions,
-  renderBubbleElements,
   type ParsedModelActions,
 } from './actions.js'
 import type { AffectConfig, AffectManager, EffectiveAffectView } from './affect.js'
 import {
-  formatSpokenSummaryForMemory,
-  isGroupAllowedByConfig,
+  deliverReplyBubblesAndStickers,
   observeBotSelfMessage,
-  resolveParticipantFromRoster,
-  sendBubbleStickers,
-  sleep,
-  splitBubbleTextForDelivery,
   type ParticipantRosterEntry,
 } from './chat-delivery.js'
-import {
-  isBotAllowedByConfig,
-  resolveEffectivePersonaAndStyle,
-  resolveSessionUserId,
-  type ChatRuntimeState,
-} from './chat-handler.js'
 import { describeEmojiId, formatReactionCatalogHint } from './emoji-catalog.js'
 import {
   cleanIdentityString,
@@ -41,18 +29,30 @@ import {
 } from './identity.js'
 import { getQQInternal, isNTQQPlatform } from './platform.js'
 import type { GroupPresenceManager, PresenceConfig } from './presence.js'
+import {
+  extractCanonicalGroupId,
+  isBotAllowedByConfig,
+  isGroupAllowedForScope,
+  resolveEffectivePersonaAndStyle,
+  resolveSessionUserId,
+  type ChatRuntimeState,
+} from './session-scope.js'
 import type { StickerManager } from './stickers.js'
 
-const NEGATIVE_REACTION_PATTERN = /怒|愤怒|鄙视|敲打|衰|踩|裂开|无语|翻白眼/
+const NEGATIVE_REACTION_REGEX = /怒|愤怒|鄙视|敲打|衰|踩|裂开|无语|翻白眼/
 const CQ_TAG_STRIP_REGEX = /\[CQ:[^\]]+\]/g
+const DEFAULT_POKE_ACTION_VERB = '戳了戳'
+const MAX_POKE_ACTION_TEXT_CHARS = 24
+const MAX_REACTION_EMOJI_ID_CHARS = 32
 const POKE_RECENT_MESSAGES_LIMIT = 10
 const REACTION_RECENT_MESSAGES_LIMIT = 16
 const EVENT_STICKER_CATALOG_LIMIT = 12
 const MAX_EVENT_STICKERS_PER_TURN = 2
-const MIN_REACTION_COOLDOWN_MS = 5_000
+const MIN_REACTION_COOLDOWN_MS = 5 * MS_PER_SECOND
 const BOT_REACTION_MIN_REPLY_PROBABILITY = 0.5
 const TARGET_SUMMARY_MAX_CHARS = 40
-const CROSS_SOURCE_POKE_DEDUPE_MS = 2_000
+const CROSS_SOURCE_POKE_DEDUPE_MS = 2 * MS_PER_SECOND
+const MAX_EVENT_COOLDOWN_SCOPES = 200
 
 /**
  * Payload emitted on Cordis by `@luckylillia-dev/plugin-nt-protocol` for group pokes (`nt/group-nudge`).
@@ -120,10 +120,49 @@ export interface ParsedReactionEvent {
 
 interface ResolvedEventScope {
   scopeId: string
+  canonicalGroupId?: string
   canonicalActorId: string
   scopeChat: Config['chat']
   scopePresence: PresenceConfig
   scopeAffect: AffectConfig
+}
+
+function formatPokeActionText(displayAction: unknown, displaySuffix: unknown): string {
+  const actionVerb =
+    cleanIdentityString(displayAction).slice(0, MAX_POKE_ACTION_TEXT_CHARS) ||
+    DEFAULT_POKE_ACTION_VERB
+  const actionSuffix = cleanIdentityString(displaySuffix).slice(0, MAX_POKE_ACTION_TEXT_CHARS)
+  return `${actionVerb}你${actionSuffix ? ` ${actionSuffix}` : ''}`.trim()
+}
+
+function buildEventParticipantRoster(
+  actorIdentity: UserIdentity,
+  actorDisplay: string,
+  recentMessages: WorkingMessage[],
+): ParticipantRosterEntry[] {
+  const roster: ParticipantRosterEntry[] = [
+    {
+      userId: actorIdentity.userId,
+      userName: actorDisplay,
+      userNick: actorIdentity.userNick,
+      groupNick: actorIdentity.groupNick,
+    },
+  ]
+  const seenUserIds = new Set<string>([actorIdentity.userId])
+
+  for (let index = recentMessages.length - 1; index >= 0; index--) {
+    const message = recentMessages[index]
+    if (message.isBot || !message.userId || seenUserIds.has(message.userId)) continue
+    seenUserIds.add(message.userId)
+    const senderIdentity = extractWorkingMessageIdentity(message)
+    roster.push({
+      userId: message.userId,
+      userName: message.userName,
+      userNick: senderIdentity.userNick,
+      groupNick: senderIdentity.groupNick,
+    })
+  }
+  return roster
 }
 
 /**
@@ -175,13 +214,6 @@ export function detectPokeEvent(session: Session): ParsedPokeEvent | undefined {
     actorId,
   )
 
-  const actionVerb =
-    cleanIdentityString(String(rawPayload.action ?? rawPayload.raw_info?.[1]?.txt ?? '')).slice(0, 24) ||
-    '戳了戳'
-  const actionSuffix = cleanIdentityString(
-    String(rawPayload.suffix ?? rawPayload.raw_info?.[3]?.txt ?? ''),
-  ).slice(0, 24)
-
   return {
     actorId,
     actorName,
@@ -190,7 +222,10 @@ export function detectPokeEvent(session: Session): ParsedPokeEvent | undefined {
     guildId,
     channelId,
     isDirect,
-    actionText: `${actionVerb}你${actionSuffix ? ` ${actionSuffix}` : ''}`.trim(),
+    actionText: formatPokeActionText(
+      rawPayload.action ?? rawPayload.raw_info?.[1]?.txt,
+      rawPayload.suffix ?? rawPayload.raw_info?.[3]?.txt,
+    ),
   }
 }
 
@@ -204,11 +239,10 @@ export function parseNTGroupNudge(
   const guildId = String(data.groupCode ?? '').trim()
   const actorId = String(data.senderUin ?? '').trim()
   const targetId = String(data.receiverUin ?? '').trim()
-  if (!guildId || !actorId || !targetId) return undefined
-  if (actorId === bot.selfId || targetId !== bot.selfId) return undefined
+  if (!guildId || !actorId || !targetId || actorId === bot.selfId || targetId !== bot.selfId) {
+    return undefined
+  }
 
-  const actionVerb = cleanIdentityString(data.displayAction).slice(0, 24) || '戳了戳'
-  const actionSuffix = cleanIdentityString(data.displaySuffix).slice(0, 24)
   return {
     actorId,
     actorName: actorId,
@@ -217,7 +251,7 @@ export function parseNTGroupNudge(
     guildId,
     channelId: guildId,
     isDirect: false,
-    actionText: `${actionVerb}你${actionSuffix ? ` ${actionSuffix}` : ''}`.trim(),
+    actionText: formatPokeActionText(data.displayAction, data.displaySuffix),
   }
 }
 
@@ -229,11 +263,10 @@ export function parseNTFriendNudge(
   bot: Pick<Bot, 'selfId'>,
 ): ParsedPokeEvent | undefined {
   const actorId = String(data.uin ?? '').trim()
-  if (!actorId || actorId === bot.selfId) return undefined
-  if (data.isSelfSend || !data.isSelfReceive) return undefined
+  if (!actorId || actorId === bot.selfId || data.isSelfSend || !data.isSelfReceive) {
+    return undefined
+  }
 
-  const actionVerb = cleanIdentityString(data.displayAction).slice(0, 24) || '戳了戳'
-  const actionSuffix = cleanIdentityString(data.displaySuffix).slice(0, 24)
   return {
     actorId,
     actorName: actorId,
@@ -242,7 +275,7 @@ export function parseNTFriendNudge(
     guildId: undefined,
     channelId: `private:${actorId}`,
     isDirect: true,
-    actionText: `${actionVerb}你${actionSuffix ? ` ${actionSuffix}` : ''}`.trim(),
+    actionText: formatPokeActionText(data.displayAction, data.displaySuffix),
   }
 }
 
@@ -259,7 +292,6 @@ export function detectReactionEvent(session: Session): ParsedReactionEvent | und
       : sessionEvent
   ) as Record<string, any>
 
-  // Standard Satori `reaction-added`
   if (session.type === 'reaction-added') {
     const actorId = String(session.userId ?? sessionEvent.operator?.id ?? '').trim()
     if (!actorId || actorId === session.selfId) return undefined
@@ -270,7 +302,7 @@ export function detectReactionEvent(session: Session): ParsedReactionEvent | und
           (sessionEvent as Record<string, any>).reaction?.emoji ??
           '',
       ),
-    ).slice(0, 32)
+    ).slice(0, MAX_REACTION_EMOJI_ID_CHARS)
     if (!emojiId) return undefined
     const actorUserNick = cleanIdentityString(
       sessionEvent.user?.name ??
@@ -296,7 +328,6 @@ export function detectReactionEvent(session: Session): ParsedReactionEvent | und
     }
   }
 
-  // QQ / OneBot11 internal `group_msg_emoji_like`
   if (rawType.includes('emoji_like') || String(rawPayload.notice_type ?? '') === 'group_msg_emoji_like') {
     if (rawPayload.is_add === false) return undefined
     const actorId = String(rawPayload.user_id ?? session.userId ?? '').trim()
@@ -331,48 +362,6 @@ export function detectReactionEvent(session: Session): ParsedReactionEvent | und
   return undefined
 }
 
-function buildEventParticipantRoster(
-  actorIdentity: UserIdentity,
-  actorDisplay: string,
-  recentMessages: WorkingMessage[],
-): ParticipantRosterEntry[] {
-  const roster: ParticipantRosterEntry[] = [
-    {
-      userId: actorIdentity.userId,
-      userName: actorDisplay,
-      userNick: actorIdentity.userNick,
-      groupNick: actorIdentity.groupNick,
-    },
-  ]
-  const seenUserIds = new Set<string>([actorIdentity.userId])
-
-  for (let index = recentMessages.length - 1; index >= 0; index--) {
-    const message = recentMessages[index]
-    if (message.isBot || !message.userId || seenUserIds.has(message.userId)) continue
-    seenUserIds.add(message.userId)
-    const senderIdentity = extractWorkingMessageIdentity(message)
-    roster.push({
-      userId: message.userId,
-      userName: message.userName,
-      userNick: senderIdentity.userNick,
-      groupNick: senderIdentity.groupNick,
-    })
-  }
-  return roster
-}
-
-const MAX_EVENT_COOLDOWN_SCOPES = 200
-
-function setBoundedMapValue<V>(map: Map<string, V>, key: string, value: V): void {
-  if (map.has(key)) {
-    map.delete(key)
-  } else if (map.size >= MAX_EVENT_COOLDOWN_SCOPES) {
-    const oldestKey = map.keys().next().value
-    if (oldestKey !== undefined) map.delete(oldestKey)
-  }
-  map.set(key, value)
-}
-
 /**
  * Handles non-message interactive events: QQ Poke (戳一戳) and Emoji Reactions (贴表情).
  */
@@ -393,21 +382,29 @@ export class BotEventHandler {
     private readonly lorebook: LorebookEngine,
     private readonly memory: GroupMemoryManager,
     private readonly stickers: StickerManager,
-    private readonly rng: () => number = Math.random,
+    private readonly nextRandom: () => number = Math.random,
     private readonly presence?: GroupPresenceManager,
     private readonly affect?: AffectManager,
     private readonly tryAcquireScopeLock?: (scopeId: string) => (() => void) | undefined,
   ) {}
 
-  /** Clears per-scope cooldown entries when a group workspace is deleted or merged. */
+  /** Clears per-scope cooldown and cross-source dedupe entries when a workspace is deleted or merged. */
   clearScopeCaches(scopeId: string): void {
     this.lastPokeAt.delete(scopeId)
     this.lastReactionAt.delete(scopeId)
+    const prefix = `${scopeId}|`
     for (const key of this.recentPokeBySource.keys()) {
-      if (key.startsWith(`${scopeId}|`)) {
+      if (key.startsWith(prefix)) {
         this.recentPokeBySource.delete(key)
       }
     }
+  }
+
+  /** Clears event cooldown and dedupe caches across every scope (used after full backup replacement). */
+  clearAllScopeCaches(): void {
+    this.lastPokeAt.clear()
+    this.lastReactionAt.clear()
+    this.recentPokeBySource.clear()
   }
 
   /**
@@ -435,16 +432,24 @@ export class BotEventHandler {
       }
 
       const reactionEvent = detectReactionEvent(session)
-      if (reactionEvent) {
-        if (!isGroupAllowedByConfig(reactionEvent.guildId, this.runtime.config.chat)) return
-        const resolvedScope = this.resolveEventScope(reactionEvent)
-        if (resolvedScope.scopeChat.enabled) {
-          await this.handleReaction(
-            { bot: session.bot, selfId: session.selfId },
-            reactionEvent,
-            resolvedScope,
-          )
-        }
+      if (!reactionEvent) return
+      const resolvedScope = this.resolveEventScope(reactionEvent)
+      if (
+        !reactionEvent.isDirect &&
+        !isGroupAllowedForScope(
+          resolvedScope.canonicalGroupId,
+          reactionEvent.guildId,
+          this.runtime.config.chat,
+        )
+      ) {
+        return
+      }
+      if (resolvedScope.scopeChat.enabled) {
+        await this.handleReaction(
+          { bot: session.bot, selfId: session.selfId },
+          reactionEvent,
+          resolvedScope,
+        )
       }
     })
 
@@ -463,7 +468,8 @@ export class BotEventHandler {
     }
 
     ntEventBus.on('nt/group-nudge', async (data) => {
-      const targetId = String(data?.receiverUin ?? '').trim()
+      if (!data) return
+      const targetId = String(data.receiverUin ?? '').trim()
       if (!targetId) return
       const bot = this.findBotForGroupNudge(targetId)
       if (!bot) {
@@ -474,34 +480,27 @@ export class BotEventHandler {
           )
         return
       }
+      const pokeEvent = parseNTGroupNudge(data, bot)
       if (
-        !isBotAllowedByConfig(
-          { platform: bot.platform, selfId: bot.selfId, bot },
-          this.runtime.config.chat,
-        )
+        !pokeEvent ||
+        !isBotAllowedByConfig({ platform: bot.platform, selfId: bot.selfId, bot }, this.runtime.config.chat)
       ) {
         return
       }
-      const pokeEvent = parseNTGroupNudge(data, bot)
-      if (!pokeEvent) return
       await this.dispatchPokeEvent({ bot, selfId: bot.selfId }, pokeEvent, 'nt/group-nudge')
     })
 
     ntEventBus.on('nt/friend-nudge', async (data) => {
-      const actorId = String(data?.uin ?? '').trim()
-      if (!actorId || data?.isSelfSend || !data?.isSelfReceive) return
-      const bot = this.findBotForFriendNudge(actorId)
+      if (!data) return
+      const bot = this.findBotForFriendNudge(String(data.uin ?? '').trim())
       if (!bot) return
+      const pokeEvent = parseNTFriendNudge(data, bot)
       if (
-        !isBotAllowedByConfig(
-          { platform: bot.platform, selfId: bot.selfId, bot },
-          this.runtime.config.chat,
-        )
+        !pokeEvent ||
+        !isBotAllowedByConfig({ platform: bot.platform, selfId: bot.selfId, bot }, this.runtime.config.chat)
       ) {
         return
       }
-      const pokeEvent = parseNTFriendNudge(data, bot)
-      if (!pokeEvent) return
       await this.dispatchPokeEvent({ bot, selfId: bot.selfId }, pokeEvent, 'nt/friend-nudge')
     })
   }
@@ -518,7 +517,7 @@ export class BotEventHandler {
   }
 
   private findBotForFriendNudge(actorId: string): Bot | undefined {
-    if (!this.ctx.bots) return undefined
+    if (!actorId || !this.ctx.bots) return undefined
     for (const bot of this.ctx.bots) {
       if (isNTQQPlatform(bot.platform) && bot.selfId !== actorId) {
         return bot
@@ -543,7 +542,12 @@ export class BotEventHandler {
     ) {
       return true
     }
-    setBoundedMapValue(this.recentPokeBySource, key, { source: channel, timestamp: nowMs })
+    setBoundedMapEntry(
+      this.recentPokeBySource,
+      key,
+      { source: channel, timestamp: nowMs },
+      MAX_EVENT_COOLDOWN_SCOPES,
+    )
     return false
   }
 
@@ -553,13 +557,20 @@ export class BotEventHandler {
     source: PokeEventSource,
   ): Promise<void> {
     const logger = this.ctx.logger('lucky-gemini')
-    if (!isGroupAllowedByConfig(poke.guildId, this.runtime.config.chat)) {
+    const resolvedScope = this.resolveEventScope(poke)
+    if (
+      !poke.isDirect &&
+      !isGroupAllowedForScope(
+        resolvedScope.canonicalGroupId,
+        poke.guildId,
+        this.runtime.config.chat,
+      )
+    ) {
       logger.info(
-        `[收-戳一戳] 已忽略（群不在允许列表）: ${poke.isDirect ? '私聊' : `群(${poke.guildId})`} ${poke.actorId} ${poke.actionText} [${source}]`,
+        `[收-戳一戳] 已忽略（群不在允许列表）: 群(${poke.guildId}) ${poke.actorId} ${poke.actionText} [${source}]`,
       )
       return
     }
-    const resolvedScope = this.resolveEventScope(poke)
     const nowMs = Date.now()
     if (this.isCrossSourceDuplicatePoke(resolvedScope.scopeId, poke.actorId, source, nowMs)) {
       logger.debug(
@@ -584,9 +595,11 @@ export class BotEventHandler {
     const rawScopeId =
       !event.isDirect && event.guildId ? `group:${event.guildId}` : `direct:${event.actorId}`
     const scopeId = this.runtime.workspaces?.resolveCanonicalScopeId(rawScopeId) ?? rawScopeId
+    const canonicalGroupId = extractCanonicalGroupId(scopeId, event.guildId)
     const canonicalActorId = resolveSessionUserId(event.actorId, this.runtime)
     return {
       scopeId,
+      canonicalGroupId,
       canonicalActorId,
       scopeChat: this.runtime.workspaces?.resolveChat(scopeId) ?? this.runtime.config.chat,
       scopePresence:
@@ -638,24 +651,22 @@ export class BotEventHandler {
       }
     }
 
-    if (reaction.messageId) {
-      const internal = getQQInternal(eventBot.bot)
-      if (internal?.getMsg) {
-        const response = await internal
-          .getMsg({ message_id: reaction.messageId })
-          .catch(() => undefined)
-        const payload = unwrapOneBotPayload(response) as Record<string, any> | undefined
-        if (payload) {
-          const senderId = String(payload.sender?.user_id ?? payload.user_id ?? '')
-          const isBotMessageReacted = senderId === eventBot.selfId
-          const rawText = String(payload.raw_message ?? '')
-            .replace(CQ_TAG_STRIP_REGEX, '')
-            .trim()
-          const targetSummary = rawText
-            ? `${isBotMessageReacted ? '你' : payload.sender?.nickname ?? '群友'}的消息「${rawText.slice(0, TARGET_SUMMARY_MAX_CHARS)}」`
-            : '一条消息'
-          return { targetSummary, isBotMessageReacted }
-        }
+    const internal = reaction.messageId ? getQQInternal(eventBot.bot) : undefined
+    if (reaction.messageId && internal?.getMsg) {
+      const response = await internal
+        .getMsg({ message_id: reaction.messageId })
+        .catch(() => undefined)
+      const payload = unwrapOneBotPayload(response) as Record<string, any> | undefined
+      if (payload) {
+        const senderId = String(payload.sender?.user_id ?? payload.user_id ?? '')
+        const isBotMessageReacted = senderId === eventBot.selfId
+        const rawText = String(payload.raw_message ?? '')
+          .replace(CQ_TAG_STRIP_REGEX, '')
+          .trim()
+        const targetSummary = rawText
+          ? `${isBotMessageReacted ? '你' : payload.sender?.nickname ?? '群友'}的消息「${rawText.slice(0, TARGET_SUMMARY_MAX_CHARS)}」`
+          : '一条消息'
+        return { targetSummary, isBotMessageReacted }
       }
     }
 
@@ -686,94 +697,7 @@ export class BotEventHandler {
     const replyProbability = isBotMessageReacted
       ? Math.max(BOT_REACTION_MIN_REPLY_PROBABILITY, resolvedScope.scopeChat.reactionReplyProbability)
       : resolvedScope.scopeChat.reactionReplyProbability
-    return replyProbability > 0 && this.rng() <= replyProbability
-  }
-
-  private async deliverEventBubbles(params: {
-    bot: Bot
-    channelId?: string
-    personaName: string
-    actions: ParsedModelActions
-    allowModelStickers: boolean
-    multiBubbleDelayMs: number
-    actorIdentity: UserIdentity
-    actorDisplay: string
-    recentMessages: WorkingMessage[]
-  }): Promise<{ hasSpoken: boolean; sentMessageIds: string[]; spokenSummaries: string[] }> {
-    const {
-      bot,
-      channelId,
-      personaName,
-      actions,
-      allowModelStickers,
-      multiBubbleDelayMs,
-      actorIdentity,
-      actorDisplay,
-      recentMessages,
-    } = params
-
-    const sentMessageIds: string[] = []
-    const spokenSummaries: string[] = []
-
-    if (!channelId || actions.isSilent) {
-      return { hasSpoken: false, sentMessageIds, spokenSummaries }
-    }
-
-    const supportsFace = Boolean(bot.features?.includes('message.face'))
-    const delayMs = Math.max(0, multiBubbleDelayMs)
-    const roster = buildEventParticipantRoster(actorIdentity, actorDisplay, recentMessages)
-    let bubbleIndex = 0
-    let sentStickersCount = 0
-
-    for (const bubble of actions.bubbles) {
-      const cleanedText = cleanModelReply(bubble.text, personaName)
-      if (cleanedText) {
-        const chunks = splitBubbleTextForDelivery(cleanedText)
-        for (const chunkText of chunks) {
-          if (bubbleIndex > 0 && delayMs > 0) {
-            await sleep(delayMs)
-          }
-          const elements = renderBubbleElements(chunkText, {
-            supportsFace,
-            resolveAtTarget: (query) => resolveParticipantFromRoster(query, roster),
-          })
-          if (elements.length > 0) {
-            try {
-              const sentMessages = await bot.sendMessage(channelId, elements)
-              const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
-              if (sentId) sentMessageIds.push(sentId)
-              spokenSummaries.push(formatSpokenSummaryForMemory(chunkText, roster))
-              bubbleIndex++
-            } catch {
-              // Isolate individual bubble send failure
-            }
-          }
-        }
-      }
-
-      if (allowModelStickers && bubble.stickers.length > 0) {
-        const stickerResult = await sendBubbleStickers({
-          bot,
-          channelId,
-          stickers: this.stickers,
-          stickerQueries: bubble.stickers,
-          maxTotalStickers: MAX_EVENT_STICKERS_PER_TURN,
-          sentStickersCount,
-          bubbleIndex,
-          delayMs,
-        })
-        sentMessageIds.push(...stickerResult.sentMessageIds)
-        spokenSummaries.push(...stickerResult.spokenSummaries)
-        sentStickersCount = stickerResult.sentStickersCount
-        bubbleIndex = stickerResult.bubbleIndex
-      }
-    }
-
-    return {
-      hasSpoken: spokenSummaries.length > 0,
-      sentMessageIds,
-      spokenSummaries,
-    }
+    return replyProbability > 0 && this.nextRandom() <= replyProbability
   }
 
   private async runEventReplyPipeline(params: {
@@ -816,6 +740,7 @@ export class BotEventHandler {
             messages: latestRecentMessages.map((message) => formatMessageForLoreScan(message)),
             scopeId,
             conversationLength: latestRecentMessages.length,
+            dryRun: true,
           })
         : undefined
       const recalledMemories = await this.memory.recallForContext({
@@ -878,20 +803,24 @@ export class BotEventHandler {
       }
 
       const executedReactions = await params.executeEventActions(actions)
-
-      const delivered = await this.deliverEventBubbles({
+      const roster = buildEventParticipantRoster(actorIdentity, actorDisplay, latestRecentMessages)
+      const delivered = await deliverReplyBubblesAndStickers({
         bot: eventBot.bot,
         channelId: params.channelId,
         personaName: persona.name,
         actions,
+        roster,
+        supportsNativeFace,
         allowModelStickers: scopeChat.allowModelStickers,
         multiBubbleDelayMs: scopeChat.multiBubbleDelayMs,
-        actorIdentity,
-        actorDisplay,
-        recentMessages: latestRecentMessages,
+        stickers: this.stickers,
+        maxStickersPerTurn: MAX_EVENT_STICKERS_PER_TURN,
       })
 
-      // Record both spoken replies and reaction-only responses into working memory.
+      if (delivered.hasSpoken && lore) {
+        this.lorebook.commitScanResult(scopeId, lore.activated)
+      }
+
       const memorySummary = [
         ...delivered.spokenSummaries,
         ...executedReactions.map((emoji) => `[贴表情:${emoji}]`),
@@ -950,11 +879,11 @@ export class BotEventHandler {
     const elapsedMs = nowMs - lastPokedAt
     if (elapsedMs < resolvedScope.scopeChat.pokeCooldownMs) {
       logger.info(
-        `[收-戳一戳] 冷却中已跳过（剩余 ${Math.ceil((resolvedScope.scopeChat.pokeCooldownMs - elapsedMs) / 1000)}s）: ${poke.isDirect ? '私聊' : `群(${poke.guildId})`} ${poke.actorId} ${poke.actionText} [${source}]`,
+        `[收-戳一戳] 冷却中已跳过（剩余 ${Math.ceil((resolvedScope.scopeChat.pokeCooldownMs - elapsedMs) / MS_PER_SECOND)}s）: ${poke.isDirect ? '私聊' : `群(${poke.guildId})`} ${poke.actorId} ${poke.actionText} [${source}]`,
       )
       return
     }
-    setBoundedMapValue(this.lastPokeAt, resolvedScope.scopeId, nowMs)
+    setBoundedMapEntry(this.lastPokeAt, resolvedScope.scopeId, nowMs, MAX_EVENT_COOLDOWN_SCOPES)
 
     const { actorIdentity, actorDisplay } = await this.enrichActorIdentity(
       eventBot.bot,
@@ -1012,13 +941,13 @@ export class BotEventHandler {
       }),
       executeEventActions: async (actions) => {
         if (actions.shouldPokeBack) {
-          const pokedBack = await executeBotPoke({
+          const hasPokedBack = await executeBotPoke({
             bot: eventBot.bot,
             userId: poke.actorId,
             guildId: poke.guildId,
             isDirect: poke.isDirect,
           })
-          if (!pokedBack) {
+          if (!hasPokedBack) {
             logger.warn(
               `Failed to send poke back to ${poke.actorId} in ${resolvedScope.scopeId} (platform=${eventBot.bot.platform})`,
             )
@@ -1067,7 +996,7 @@ export class BotEventHandler {
     )
 
     if (isBotMessageReacted && this.affect && resolvedScope.scopeAffect.enabled) {
-      const isNegativeReaction = NEGATIVE_REACTION_PATTERN.test(reaction.emojiLabel)
+      const isNegativeReaction = NEGATIVE_REACTION_REGEX.test(reaction.emojiLabel)
       await this.affect.recordInteractionEvent({
         scopeId: resolvedScope.scopeId,
         kind: isNegativeReaction ? 'negative_reaction' : 'positive_reaction',
@@ -1087,7 +1016,12 @@ export class BotEventHandler {
       return
     }
 
-    setBoundedMapValue(this.lastReactionAt, resolvedScope.scopeId, nowMs)
+    setBoundedMapEntry(
+      this.lastReactionAt,
+      resolvedScope.scopeId,
+      nowMs,
+      MAX_EVENT_COOLDOWN_SCOPES,
+    )
 
     await this.runEventReplyPipeline({
       eventBot,
@@ -1119,7 +1053,7 @@ export class BotEventHandler {
               messageId: reaction.messageId,
               emojiInput,
             })
-            if (result.ok) {
+            if (result.isOk) {
               executedReactions.push(result.emojiName ?? emojiInput)
             }
           }

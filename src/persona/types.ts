@@ -56,10 +56,3 @@ export interface PersonaPreset {
   persona: Partial<PersonaConfig>
   style?: Partial<LanguageStyleConfig>
 }
-
-/** Per-group partial persona and style override. */
-export interface GroupPersonaOverride {
-  presetId?: string
-  persona?: Partial<PersonaConfig>
-  style?: Partial<LanguageStyleConfig>
-}

@@ -11,16 +11,13 @@ import {
 import type { IncomingMediaRef, MediaStager } from '../media/staging.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import type { UserIdentity, WorkingMessage } from '../memory/types.js'
-import { resolvePersonaAndStyleLayers } from '../persona/presets.js'
-import type {
-  LanguageStyleConfig,
-  PersonaConfig,
-  PersonaPreset,
-} from '../persona/types.js'
+import type { PersonaConfig } from '../persona/types.js'
+import { dedupeByKey, setBoundedMapEntry } from '../utils/collections.js'
 import { neutralizeActionTags } from '../utils/fs.js'
-import type { ResolvedWorkspaceConfig, WorkspaceConfigManager } from '../workspace/config.js'
+import { BYTES_PER_MB, MS_PER_MINUTE } from '../utils/math.js'
+import { escapeRegExp, formatErrorMessage } from '../utils/text.js'
+import type { ResolvedWorkspaceConfig } from '../workspace/config.js'
 import type { AffectManager, MemoryReflectionResult } from './affect.js'
-import { isGroupAllowedByConfig } from './chat-delivery.js'
 import {
   buildMediaResolveFileId,
   createSkippedScanOutcome,
@@ -34,20 +31,36 @@ import {
 import { extractRichMessageContent, type ExtractedMessageContent } from './forward.js'
 import { getPreferredDisplayName, resolveSessionIdentity } from './identity.js'
 import { GroupPresenceManager, type GroupPresenceRecord } from './presence.js'
+import {
+  extractCanonicalGroupId,
+  isBotAllowedByConfig,
+  isGroupAllowedForScope,
+  resolveEffectivePersonaAndStyle,
+  resolveSessionScopeId,
+  resolveSessionUserId,
+  type ChatRuntimeState,
+} from './session-scope.js'
 import type { StickerManager } from './stickers.js'
 
-export type { ScanOutcome }
+export type { ChatRuntimeState, ScanOutcome }
+export {
+  isBotAllowedByConfig,
+  resolveEffectivePersonaAndStyle,
+  resolveSessionScopeId,
+  resolveSessionUserId,
+}
 
 const DEFAULT_SPEAKER_NAME = '群友'
 const QQ_OPENID_HEX_REGEX = /^[0-9A-F]{32}$/i
 const LG_COMMAND_PREFIX_REGEX = /^[!/／]?\s*lg(?:[\s.]|$)/i
-const IMAGE_REF_PATTERN =
+const ASCII_WORD_NAME_REGEX = /^[a-z0-9_-]+$/i
+const IMAGE_REF_REGEX =
   /这张图|那张图|上图|配图|原图|看图|发图|截图|照片|表情包|画的|转发的|聊天记录|看看这|看看那|怎么看这|什么意思|评价一下/
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g
 const BRACKET_WRAPPER_REGEX = /^\[|\]$/g
 const INLINE_BRACKET_TAG_REGEX = /\[[^\]]+\]/g
 
-const MEDIA_RECOVERY_WINDOW_MS = 5 * 60_000
+const MEDIA_RECOVERY_WINDOW_MS = 5 * MS_PER_MINUTE
 const MAX_RECENT_MEDIA_PER_SCOPE = 12
 const MAX_RECENT_FORWARDS_PER_SCOPE = 6
 const MAX_COLLECTED_FORWARDS_PER_SCAN = 2
@@ -61,18 +74,10 @@ const CROSS_BOT_DEDUPE_PRUNE_THRESHOLD = 120
 const MAX_CROSS_BOT_FINGERPRINTS = 512
 const FINGERPRINT_TEXT_MAX_CHARS = 120
 const FINGERPRINT_FORWARD_MAX_CHARS = 60
-const STICKER_MAX_COLLECT_BYTES = 4 * 1024 * 1024
+const FINGERPRINT_MEDIA_SLICE = 3
+const STICKER_MAX_COLLECT_BYTES = 4 * BYTES_PER_MB
 const STICKER_CONTEXT_TAG_MAX_CHARS = 10
 const ERROR_PREVIEW_MAX_CHARS = 140
-
-/**
- * Shared mutable plugin runtime state referenced by chat, event, and command handlers.
- */
-export interface ChatRuntimeState {
-  config: Config
-  filePresets: Map<string, PersonaPreset>
-  workspaces?: WorkspaceConfigManager
-}
 
 interface RecentGroupMedia {
   messageId?: string
@@ -100,29 +105,13 @@ interface ExplicitTriggerMatch {
   note?: string
 }
 
-function setBoundedMapEntry<V>(map: Map<string, V>, key: string, value: V, maxSize: number): void {
-  if (map.has(key)) {
-    map.delete(key)
-  } else if (map.size >= maxSize) {
-    const oldestKey = map.keys().next().value
-    if (oldestKey !== undefined) map.delete(oldestKey)
-  }
-  map.set(key, value)
-}
-
-function escapeRegExp(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-const ASCII_WORD_NAME_RE = /^[a-z0-9_-]+$/i
-
 function matchesPersonaNameMention(rawText: string, personaName: string): boolean {
   const name = personaName.trim()
   if (!name) return false
   const lowerText = rawText.toLowerCase()
   const lowerName = name.toLowerCase()
 
-  if (ASCII_WORD_NAME_RE.test(name)) {
+  if (ASCII_WORD_NAME_REGEX.test(name)) {
     const pattern = new RegExp(`(?<![a-z0-9_])${escapeRegExp(lowerName)}(?![a-z0-9_])`, 'i')
     return pattern.test(rawText)
   }
@@ -141,114 +130,6 @@ function matchesPersonaNameMention(rawText: string, personaName: string): boolea
 
 function getPersonaNames(persona: Pick<PersonaConfig, 'name' | 'aliases'>): string[] {
   return [persona.name, ...persona.aliases].map((name) => name.trim()).filter(Boolean)
-}
-
-function extractReadableText(elements: h[], selfId?: string): string {
-  const parts: string[] = []
-  const visitNodes = (nodes: h[]) => {
-    for (const node of nodes) {
-      if (node.type === 'text') {
-        parts.push(String(node.attrs?.content ?? ''))
-      } else if (node.type === 'at') {
-        const mentionId = String(node.attrs?.id ?? '')
-        if (mentionId && mentionId === selfId) continue
-        const mentionName = node.attrs?.name ? String(node.attrs.name) : mentionId
-        if (mentionName) parts.push(`@${mentionName}`)
-      } else if (node.type === 'img' || node.type === 'image') {
-        parts.push('[图片]')
-      } else if (node.type === 'mface' || node.type === 'marketface') {
-        parts.push('[表情包]')
-      } else if (node.type === 'face') {
-        const faceName = node.attrs?.name ? String(node.attrs.name) : ''
-        parts.push(faceName ? `[表情:${faceName}]` : '[表情]')
-      } else if (node.type === 'audio' || node.type === 'voice') {
-        parts.push('[语音]')
-      } else if (node.type === 'video') {
-        parts.push('[视频]')
-      } else if (node.type === 'file') {
-        parts.push('[文件]')
-      } else if (node.type === 'forward') {
-        parts.push('[合并转发聊天记录]')
-      } else if (node.children?.length) {
-        visitNodes(node.children)
-      }
-    }
-  }
-  visitNodes(elements)
-  return parts.join('').replace(COLLAPSE_WHITESPACE_REGEX, ' ').trim()
-}
-
-/**
- * Resolves the effective persona and language style for `scopeId`, delegating to
- * `WorkspaceConfigManager` when present or `resolvePersonaAndStyleLayers` otherwise.
- */
-export function resolveEffectivePersonaAndStyle(
-  runtime: ChatRuntimeState,
-  scopeId?: string,
-): { persona: PersonaConfig; style: LanguageStyleConfig } {
-  if (runtime.workspaces) {
-    return runtime.workspaces.resolvePersonaAndStyle(scopeId)
-  }
-  return resolvePersonaAndStyleLayers({
-    basePersona: runtime.config.persona,
-    baseStyle: runtime.config.style,
-    globalPersonaPresetId: runtime.config.persona.preset,
-    globalStylePresetId: runtime.config.style.preset,
-    filePresets: runtime.filePresets,
-  })
-}
-
-/**
- * Checks whether the current bot platform and bot account ID are permitted by chat allow/block lists.
- */
-export function isBotAllowedByConfig(
-  session: Pick<Session, 'platform' | 'selfId' | 'bot'>,
-  chatConfig: Pick<Config['chat'], 'allowPlatforms' | 'blockPlatforms' | 'allowBots' | 'blockBots'>,
-): boolean {
-  const platform = String(session.platform || session.bot?.platform || '').trim().toLowerCase()
-  const selfId = String(session.selfId || session.bot?.selfId || '').trim()
-  const sid = String(session.bot?.sid || (platform && selfId ? `${platform}:${selfId}` : '')).trim()
-
-  const blockPlatforms = chatConfig.blockPlatforms
-    .map((entry) => entry.trim().toLowerCase())
-    .filter(Boolean)
-  if (platform && blockPlatforms.includes(platform)) return false
-
-  const allowPlatforms = chatConfig.allowPlatforms
-    .map((entry) => entry.trim().toLowerCase())
-    .filter(Boolean)
-  if (allowPlatforms.length > 0 && (!platform || !allowPlatforms.includes(platform))) return false
-
-  const blockBots = chatConfig.blockBots.map((entry) => entry.trim()).filter(Boolean)
-  if (blockBots.length > 0 && (blockBots.includes(sid) || blockBots.includes(selfId))) return false
-
-  const allowBots = chatConfig.allowBots.map((entry) => entry.trim()).filter(Boolean)
-  if (allowBots.length > 0 && !allowBots.includes(sid) && !allowBots.includes(selfId)) return false
-
-  return true
-}
-
-/**
- * Resolves the canonical workspace scope ID (`group:...`, `channel:...`, or `direct:...`) for a session.
- */
-export function resolveSessionScopeId(
-  session: Pick<Session, 'isDirect' | 'guildId' | 'channelId' | 'userId'>,
-  runtime?: ChatRuntimeState,
-): string {
-  const rawScopeId =
-    !session.isDirect && session.guildId
-      ? `group:${session.guildId}`
-      : !session.isDirect && session.channelId
-        ? `channel:${session.channelId}`
-        : `direct:${session.userId ?? session.channelId ?? 'unknown'}`
-  return runtime?.workspaces ? runtime.workspaces.resolveCanonicalScopeId(rawScopeId) : rawScopeId
-}
-
-/**
- * Resolves a raw user ID (such as a QQ Official OpenID) to its canonical user ID via workspace aliases.
- */
-export function resolveSessionUserId(userId: string, runtime?: ChatRuntimeState): string {
-  return runtime?.workspaces ? runtime.workspaces.resolveCanonicalUserId(userId) : userId
 }
 
 function getFallbackSpeakerName(session: Session): string {
@@ -319,7 +200,7 @@ function buildCrossBotFingerprint(
   }
   if (media.length > 0) {
     const mediaKey = media
-      .slice(0, 3)
+      .slice(0, FINGERPRINT_MEDIA_SLICE)
       .map((item) => `${item.kind}:${item.fileId ?? item.url ?? item.label ?? ''}`)
       .join(',')
     return `media:${mediaKey}`
@@ -354,7 +235,6 @@ export class GroupChatHandler {
   private readonly lastReplyAt = new Map<string, number>()
   private readonly busyScopes = new Set<string>()
   private readonly scopeLockTokens = new Map<string, symbol>()
-  private readonly hasUnreadInActive = new Set<string>()
   private readonly pendingUnreadTurns = new Map<string, PendingUnreadActiveTurn>()
   private readonly pendingActiveBatches = new Map<string, PendingActiveBatch>()
   private readonly recentMediaCache = new Map<string, RecentGroupMedia[]>()
@@ -362,7 +242,7 @@ export class GroupChatHandler {
   private readonly recentIngressFingerprints = new Map<string, { at: number; botSid: string }>()
   private readonly pipelineDeps: ChatScanPipelineDeps
   private isDisposed = false
-  private disposeAbortController = new AbortController()
+  private readonly disposeAbortController = new AbortController()
 
   constructor(
     private readonly ctx: Context,
@@ -372,7 +252,7 @@ export class GroupChatHandler {
     private readonly memory: GroupMemoryManager,
     private readonly mediaStager?: MediaStager,
     private readonly stickers?: StickerManager,
-    private readonly rng: () => number = Math.random,
+    private readonly nextRandom: () => number = Math.random,
     presenceManager?: GroupPresenceManager,
     private readonly affect?: AffectManager,
     private readonly bilibiliCache?: BilibiliVideoCache,
@@ -395,11 +275,9 @@ export class GroupChatHandler {
       bilibiliCache: this.bilibiliCache,
       stickers: this.stickers,
       affect: this.affect,
-      busyScopes: this.busyScopes,
       tryAcquireScopeLock: (scopeId) => this.tryAcquireScopeLock(scopeId),
       isDisposed: () => this.isDisposed,
       getAbortSignal: () => this.disposeAbortController.signal,
-      hasUnreadInActive: this.hasUnreadInActive,
       recordPendingUnreadTurn: (scopeId, pending) => this.recordPendingUnreadTurn(scopeId, pending),
       resolveScopeConfig: (scopeId) => this.resolveScopeConfig(scopeId),
       collectMediaForMessages: (scopeId, messages) => this.collectMediaForMessages(scopeId, messages),
@@ -463,7 +341,7 @@ export class GroupChatHandler {
   }
 
   /**
-   * Cancels all pending active batch timers, aborts in-flight scans, and clears transient unread flags.
+   * Cancels all pending active batch timers, aborts in-flight scans, and clears transient unread queues.
    */
   dispose(): void {
     this.isDisposed = true
@@ -472,19 +350,25 @@ export class GroupChatHandler {
       clearTimeout(batch.timer)
     }
     this.pendingActiveBatches.clear()
-    this.hasUnreadInActive.clear()
     this.pendingUnreadTurns.clear()
   }
 
   /**
-   * Evicts all per-scope transient caches (media, forward, cooldown, pending batch) for `scopeId`.
+   * Evicts all per-scope transient caches (media, forward, cooldown, pending batch/unread,
+   * cross-bot fingerprints, and Bilibili sightings) for `scopeId`.
    */
   clearScopeCaches(scopeId: string): void {
     this.cancelPendingActiveBatch(scopeId)
-    this.hasUnreadInActive.delete(scopeId)
+    this.pendingUnreadTurns.delete(scopeId)
     this.lastReplyAt.delete(scopeId)
     this.recentMediaCache.delete(scopeId)
     this.recentForwardCache.delete(scopeId)
+    const fingerprintPrefix = `${scopeId}|`
+    for (const key of this.recentIngressFingerprints.keys()) {
+      if (key.startsWith(fingerprintPrefix)) {
+        this.recentIngressFingerprints.delete(key)
+      }
+    }
     void this.bilibiliCache?.clearScopeSightings(scopeId).catch(() => {})
   }
 
@@ -496,11 +380,11 @@ export class GroupChatHandler {
       clearTimeout(batch.timer)
     }
     this.pendingActiveBatches.clear()
-    this.hasUnreadInActive.clear()
     this.pendingUnreadTurns.clear()
     this.lastReplyAt.clear()
     this.recentMediaCache.clear()
     this.recentForwardCache.clear()
+    this.recentIngressFingerprints.clear()
   }
 
   /**
@@ -522,7 +406,7 @@ export class GroupChatHandler {
     const expiredScopes = this.presence.checkActiveIdleTimeouts(nowMs)
     for (const scopeId of expiredScopes) {
       this.cancelPendingActiveBatch(scopeId)
-      this.hasUnreadInActive.delete(scopeId)
+      this.pendingUnreadTurns.delete(scopeId)
       const scopeAffectConfig = this.resolveScopeConfig(scopeId).affect
       if (pendingColdReviveScopes.has(scopeId) && this.affect && scopeAffectConfig.enabled) {
         const record = this.presence.get(scopeId)
@@ -555,7 +439,6 @@ export class GroupChatHandler {
   ): Promise<Array<{ scopeId: string; outcome: ScanOutcome }>> {
     this.checkActiveIdleTimeouts(nowMs)
 
-    // Warm up per-group affect frequency multipliers for lurking groups whose chat + presence are enabled.
     const affectMultipliers = new Map<string, number>()
     for (const record of this.presence.listRecords()) {
       if (record.mode !== 'lurking') continue
@@ -569,7 +452,7 @@ export class GroupChatHandler {
 
     const candidates = this.presence.evaluateLurkTick(
       nowMs,
-      this.rng,
+      this.nextRandom,
       (scopeId) => this.busyScopes.has(scopeId) || !this.resolveScopeConfig(scopeId).chat.enabled,
       (scopeId) => affectMultipliers.get(scopeId) ?? 1.0,
       { shouldRespectGroupInterval: options.shouldRespectGroupInterval },
@@ -614,7 +497,7 @@ export class GroupChatHandler {
       scopeId,
       persona,
       nowMs,
-      rng: this.rng,
+      rng: this.nextRandom,
     })
   }
 
@@ -634,11 +517,12 @@ export class GroupChatHandler {
 
     const scopeId = resolveSessionScopeId(session, this.runtime)
     const canonicalUserId = resolveSessionUserId(session.userId!, this.runtime)
-    const canonicalGroupId = scopeId.startsWith('group:')
-      ? scopeId.slice('group:'.length)
-      : session.guildId
+    const canonicalGroupId = extractCanonicalGroupId(scopeId, session.guildId)
 
-    if (!session.isDirect && !this.isGroupAllowedForSession(canonicalGroupId, session.guildId)) {
+    if (
+      !session.isDirect &&
+      !isGroupAllowedForScope(canonicalGroupId, session.guildId, this.runtime.config.chat)
+    ) {
       return false
     }
 
@@ -783,17 +667,7 @@ export class GroupChatHandler {
       }
     }
     // Let `/lg` commands pass through BEFORE observing into memory so commands never create ghost workspaces.
-    if (LG_COMMAND_PREFIX_REGEX.test(session.stripped.content.trim())) {
-      return false
-    }
-    return true
-  }
-
-  private isGroupAllowedForSession(canonicalGroupId?: string, rawGroupId?: string): boolean {
-    const primaryGroupId = canonicalGroupId ?? rawGroupId
-    if (!primaryGroupId) return true
-    if (isGroupAllowedByConfig(primaryGroupId, this.runtime.config.chat)) return true
-    return Boolean(rawGroupId && isGroupAllowedByConfig(rawGroupId, this.runtime.config.chat))
+    return !LG_COMMAND_PREFIX_REGEX.test(session.stripped.content.trim())
   }
 
   private cacheAndRecoverRichContext(params: {
@@ -838,7 +712,7 @@ export class GroupChatHandler {
     const effectiveMedia: IncomingMediaRef[] = [...richContent.media]
     let effectiveForwardTranscript = richContent.forwardTranscript
     const recoveryNowMs = Date.now()
-    const isReferencingRecentMedia = IMAGE_REF_PATTERN.test(richContent.text)
+    const isReferencingRecentMedia = IMAGE_REF_REGEX.test(richContent.text)
 
     if (effectiveMedia.length === 0) {
       const cachedMedia = this.recentMediaCache.get(scopeId) ?? []
@@ -900,7 +774,6 @@ export class GroupChatHandler {
       scopeCfg,
     } = params
 
-    // Observe every message into working memory so the bot tracks group context even when lurking.
     await this.memory.observeMessage(
       scopeId,
       {
@@ -923,7 +796,6 @@ export class GroupChatHandler {
       { groupName },
     )
 
-    // Optional auto-collection of incoming group stickers into the local sticker library.
     if (
       this.runtime.config.chat.autoCollectStickers &&
       richContent.hasSticker &&
@@ -942,7 +814,6 @@ export class GroupChatHandler {
       }
     }
 
-    // Passively sense group atmosphere & update per-group + global mood/interest.
     if (!session.isDirect && this.affect && scopeCfg.affect.enabled) {
       const personaNames = getPersonaNames(scopeCfg.persona)
       const hasPersonaMention =
@@ -990,13 +861,17 @@ export class GroupChatHandler {
       scopeCfg,
     } = params
 
-    const trigger = this.evaluateLegacyReplyTrigger(
+    const trigger = await this.evaluateLegacyReplyTrigger({
       session,
-      richContent.text,
-      scopeCfg.persona,
-      richContent.forwardMessageCount > 0,
-      scopeCfg.chat,
-    )
+      scopeId,
+      rawText: richContent.text,
+      speakerName,
+      persona: scopeCfg.persona,
+      hasForward: richContent.forwardMessageCount > 0,
+      chatCfg: scopeCfg.chat,
+      quoteId,
+      quoteAuthor: richContent.quoteAuthor,
+    })
     if (!trigger.shouldReply) return false
 
     const nowMs = Date.now()
@@ -1032,7 +907,7 @@ export class GroupChatHandler {
     } catch (error) {
       this.ctx.logger('lucky-gemini').error('Failed to generate reply:', error)
       if (trigger.isExplicit) {
-        const errorMessage = error instanceof Error ? error.message : String(error)
+        const errorMessage = formatErrorMessage(error)
         await session.reply(
           h.text(`（agy-cli 暂时开小差了：${errorMessage.slice(0, ERROR_PREVIEW_MAX_CHARS)}）`),
         )
@@ -1102,7 +977,6 @@ export class GroupChatHandler {
 
     if (record.mode === 'lurking') {
       if (!explicitMatch.isMatched) return false
-      // Explicitly @-mentioned / called / quoted -> enter active immediately and run full-context scan.
       this.presence.enterActive(scopeId, explicitMatch.reason ?? 'mention', nowMs)
       await executeActiveScanTurn(this.pipelineDeps, record, {
         nowMs,
@@ -1112,12 +986,11 @@ export class GroupChatHandler {
         quoteId,
         extraMedia: effectiveMedia,
         extraForwardTranscript: effectiveForwardTranscript,
-        notifyErrorOnExplicit: true,
+        shouldNotifyErrorOnExplicit: true,
       })
       return true
     }
 
-    // Already in `active` mode.
     if (explicitMatch.isMatched) {
       this.cancelPendingActiveBatch(scopeId)
       await executeActiveScanTurn(this.pipelineDeps, record, {
@@ -1128,7 +1001,7 @@ export class GroupChatHandler {
         quoteId,
         extraMedia: effectiveMedia,
         extraForwardTranscript: effectiveForwardTranscript,
-        notifyErrorOnExplicit: true,
+        shouldNotifyErrorOnExplicit: true,
       })
       return true
     }
@@ -1147,7 +1020,14 @@ export class GroupChatHandler {
     }
 
     if (this.busyScopes.has(scopeId)) {
-      this.hasUnreadInActive.add(scopeId)
+      this.recordPendingUnreadTurn(scopeId, {
+        hasExplicitWakeup: false,
+        triggerMessageId: session.messageId,
+        triggerUserId: canonicalUserId,
+        quoteId,
+        extraMedia: effectiveMedia,
+        extraForwardTranscript: effectiveForwardTranscript,
+      })
       return true
     }
 
@@ -1184,7 +1064,9 @@ export class GroupChatHandler {
       quoteId: incoming.quoteId ?? existing.quoteId,
       extraMedia: this.mergeMediaRefs(existing.extraMedia ?? [], incoming.extraMedia ?? []),
       extraForwardTranscript: incoming.extraForwardTranscript ?? existing.extraForwardTranscript,
-      notifyErrorOnExplicit: Boolean(existing.notifyErrorOnExplicit || incoming.notifyErrorOnExplicit),
+      shouldNotifyErrorOnExplicit: Boolean(
+        existing.shouldNotifyErrorOnExplicit || incoming.shouldNotifyErrorOnExplicit,
+      ),
     })
   }
 
@@ -1193,15 +1075,14 @@ export class GroupChatHandler {
    * (especially explicit `@` wakeups) arrived while another scan held the per-scope lock.
    */
   private drainUnreadActiveScan(scopeId: string): void {
-    const hadFlag = this.hasUnreadInActive.delete(scopeId)
     const pending = this.pendingUnreadTurns.get(scopeId)
+    if (!pending) return
     this.pendingUnreadTurns.delete(scopeId)
-    if (!hadFlag && !pending) return
 
     let latestRecord = this.presence.get(scopeId)
     if (!latestRecord) return
 
-    if (pending?.hasExplicitWakeup) {
+    if (pending.hasExplicitWakeup) {
       if (latestRecord.mode !== 'active') {
         latestRecord =
           this.presence.enterActive(scopeId, 'queued_explicit_wakeup', Date.now()) ?? latestRecord
@@ -1215,7 +1096,7 @@ export class GroupChatHandler {
         quoteId: pending.quoteId,
         extraMedia: pending.extraMedia,
         extraForwardTranscript: pending.extraForwardTranscript,
-        notifyErrorOnExplicit: pending.notifyErrorOnExplicit,
+        shouldNotifyErrorOnExplicit: pending.shouldNotifyErrorOnExplicit,
       }).catch((err) => {
         this.ctx.logger('lucky-gemini').error('Failed during drained explicit active scan:', err)
       })
@@ -1224,8 +1105,8 @@ export class GroupChatHandler {
 
     if (latestRecord.mode === 'active') {
       this.scheduleActiveBatchScan(latestRecord, {
-        messageId: pending?.triggerMessageId,
-        userId: pending?.triggerUserId,
+        messageId: pending.triggerMessageId,
+        userId: pending.triggerUserId,
       })
     }
   }
@@ -1283,13 +1164,12 @@ export class GroupChatHandler {
     const { chatCfg, persona, rawText } = params
 
     if (chatCfg.replyOnMention && params.session.stripped.atSelf) {
-      const cleaned =
-        extractReadableText(h.parse(params.session.stripped.content), params.session.selfId) ||
-        rawText
+      // `rawText` comes from `extractRichMessageContent`, which already stripped self `@` mentions
+      // without re-parsing literal `<`/`>` characters through `h.parse`.
       return {
         isMatched: true,
         reason: 'mention',
-        cleanInput: cleaned,
+        cleanInput: rawText,
         note: `${params.speakerName} 刚刚直接 @了你`,
       }
     }
@@ -1342,41 +1222,28 @@ export class GroupChatHandler {
     return { isMatched: false, cleanInput: rawText }
   }
 
-  private evaluateLegacyReplyTrigger(
-    session: Session,
-    rawText: string,
-    persona: PersonaConfig,
-    hasForward: boolean,
-    chatCfg: Config['chat'],
-  ): { shouldReply: boolean; isExplicit: boolean; cleanInput: string } {
+  private async evaluateLegacyReplyTrigger(params: {
+    session: Session
+    scopeId: string
+    rawText: string
+    speakerName: string
+    persona: PersonaConfig
+    hasForward: boolean
+    chatCfg: Config['chat']
+    quoteId?: string
+    quoteAuthor?: string
+  }): Promise<{ shouldReply: boolean; isExplicit: boolean; cleanInput: string }> {
+    const { session, rawText, chatCfg } = params
     if (session.isDirect) {
       return { shouldReply: chatCfg.replyInPrivate, isExplicit: true, cleanInput: rawText }
     }
 
-    if (chatCfg.replyOnMention && session.stripped.atSelf) {
-      const cleaned = extractReadableText(h.parse(session.stripped.content), session.selfId) || rawText
-      return { shouldReply: true, isExplicit: true, cleanInput: cleaned }
-    }
-
-    for (const prefix of chatCfg.triggerPrefixes) {
-      if (prefix && rawText.startsWith(prefix)) {
-        return {
-          shouldReply: true,
-          isExplicit: true,
-          cleanInput: rawText.slice(prefix.length).trim() || rawText,
-        }
-      }
+    const explicitMatch = await this.detectExplicitWakeup(params)
+    if (explicitMatch.isMatched) {
+      return { shouldReply: true, isExplicit: true, cleanInput: explicitMatch.cleanInput }
     }
 
     const lowerText = rawText.toLowerCase()
-    if (chatCfg.replyOnNameMention) {
-      for (const name of getPersonaNames(persona)) {
-        if (matchesPersonaNameMention(rawText, name)) {
-          return { shouldReply: true, isExplicit: true, cleanInput: rawText }
-        }
-      }
-    }
-
     for (const keyword of chatCfg.triggerKeywords) {
       if (keyword && lowerText.includes(keyword.toLowerCase())) {
         return { shouldReply: true, isExplicit: false, cleanInput: rawText }
@@ -1385,8 +1252,8 @@ export class GroupChatHandler {
 
     if (
       chatCfg.passiveReplyProbability > 0 &&
-      (rawText.length >= MIN_PASSIVE_REPLY_CHARS || hasForward) &&
-      this.rng() < chatCfg.passiveReplyProbability
+      (rawText.length >= MIN_PASSIVE_REPLY_CHARS || params.hasForward) &&
+      this.nextRandom() < chatCfg.passiveReplyProbability
     ) {
       return { shouldReply: true, isExplicit: false, cleanInput: rawText }
     }
@@ -1419,15 +1286,11 @@ export class GroupChatHandler {
     primary: IncomingMediaRef[],
     secondary: IncomingMediaRef[],
   ): IncomingMediaRef[] {
-    const merged: IncomingMediaRef[] = []
-    const seenKeys = new Set<string>()
-    for (const mediaRef of [...primary, ...secondary]) {
-      const key = `${mediaRef.kind}|${mediaRef.url ?? ''}|${mediaRef.fileId ?? ''}|${mediaRef.label ?? ''}`
-      if (seenKeys.has(key)) continue
-      seenKeys.add(key)
-      merged.push(mediaRef)
-    }
-    return merged.slice(0, this.runtime.config.agy.maxMediaPerTurn)
+    return dedupeByKey(
+      [...primary, ...secondary],
+      (mediaRef) =>
+        `${mediaRef.kind}|${mediaRef.url ?? ''}|${mediaRef.fileId ?? ''}|${mediaRef.label ?? ''}`,
+    ).slice(0, this.runtime.config.agy.maxMediaPerTurn)
   }
 
   private async collectIncomingSticker(
@@ -1460,7 +1323,6 @@ export class GroupChatHandler {
         tags: tags.length > 0 ? tags : ['群聊收录'],
         emotion: '通用',
         description: label ? `从群聊收录：${label}` : '从群聊自动收录的表情包',
-        mime: firstFile.mime,
         source: 'collected',
         maxStickers: this.runtime.config.chat.maxCollectedStickers,
       })
@@ -1496,13 +1358,12 @@ export class GroupChatHandler {
     if (previous && previous.botSid !== botSid && Math.abs(nowMs - previous.at) <= CROSS_BOT_DEDUPE_TTL_MS) {
       return true
     }
-    this.recentIngressFingerprints.set(key, { at: nowMs, botSid })
-    if (this.recentIngressFingerprints.size > MAX_CROSS_BOT_FINGERPRINTS) {
-      const oldestKey = this.recentIngressFingerprints.keys().next().value
-      if (oldestKey !== undefined) {
-        this.recentIngressFingerprints.delete(oldestKey)
-      }
-    }
+    setBoundedMapEntry(
+      this.recentIngressFingerprints,
+      key,
+      { at: nowMs, botSid },
+      MAX_CROSS_BOT_FINGERPRINTS,
+    )
     return false
   }
 }

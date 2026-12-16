@@ -1606,7 +1606,9 @@ export class GroupMemoryManager {
       )
       if (sanitizedGlobal) {
         if (mode === 'replace') {
-          const saved = await this.store.replaceState(GLOBAL_MEMORY_SCOPE, sanitizedGlobal.state, nowMs)
+          const saved = await this.store.replaceState(GLOBAL_MEMORY_SCOPE, sanitizedGlobal.state, nowMs, {
+            isAlreadySanitized: true,
+          })
           globalMemories = saved.memories.length
           globalProfiles = Object.keys(saved.profiles).length
         } else {
@@ -1657,7 +1659,9 @@ export class GroupMemoryManager {
       if (!sanitized) continue
 
       if (mode === 'replace') {
-        const saved = await this.store.replaceState(groupId, sanitized.state, nowMs)
+        const saved = await this.store.replaceState(groupId, sanitized.state, nowMs, {
+          isAlreadySanitized: true,
+        })
         groupsImported++
         totalMemories += saved.memories.length
         totalProfiles += Object.keys(saved.profiles).length
@@ -1671,7 +1675,9 @@ export class GroupMemoryManager {
           existing.groupCulture.length > 0
 
         if (!hasExistingData) {
-          const saved = await this.store.replaceState(groupId, sanitized.state, nowMs)
+          const saved = await this.store.replaceState(groupId, sanitized.state, nowMs, {
+            isAlreadySanitized: true,
+          })
           groupsImported++
           totalMemories += saved.memories.length
           totalProfiles += Object.keys(saved.profiles).length

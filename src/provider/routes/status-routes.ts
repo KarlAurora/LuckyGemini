@@ -1,8 +1,8 @@
 import {
   LUCKY_GEMINI_TEST_PREVIEW_LEN,
+  createJsonOkResponse,
   handleDiscoverModels,
   handleHealthTest,
-  jsonOk,
   type LuckyGeminiWebUiDeps,
 } from './common.js'
 
@@ -19,7 +19,7 @@ export async function handleStatusRoutes(
       deps.affect ? deps.affect.getSnapshot() : Promise.resolve(undefined),
       deps.bilibiliCache ? deps.bilibiliCache.getStats() : Promise.resolve(undefined),
     ])
-    return jsonOk({
+    return createJsonOkResponse({
       service: deps.provider.list()[0],
       stats: deps.provider.stats.get(deps.provider.defaultName()) ?? { calls: 0, failures: 0 },
       lorebooks: deps.lorebook.listBooks(),

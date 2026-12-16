@@ -20,19 +20,27 @@ import {
   type MacroContext,
 } from '../persona/compiler.js'
 import type { LanguageStyleConfig, PersonaConfig } from '../persona/types.js'
+import { neutralizeActionTags } from '../utils/fs.js'
+import { MS_PER_MINUTE } from '../utils/math.js'
 
 const WEEKDAY_ZH = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const
-const MS_PER_MINUTE = 60_000
 const MINUTES_PER_HOUR = 60
 const HOURS_PER_DAY = 24
 const DAYS_PER_MONTH = 30
 const RECENT_MINUTES_THRESHOLD = 2
 const MAX_RECENT_PROFILE_FACTS = 3
 const MAX_RECENT_GLOBAL_PROFILE_FACTS = 2
+const MAX_MEDIA_SOURCE_CHARS = 60
+const MAX_MEDIA_DETAIL_CHARS = 140
 const SECTION_DIVIDER = '\n\n---\n\n'
 const DEFAULT_MACRO_USER_NAME = '群友'
 const DEFAULT_DIRECT_GROUP_NAME = '私聊'
 const DEFAULT_GROUP_NAME = 'QQ群聊'
+const DEFAULT_OUTLET_NAME = 'default'
+
+const INLINE_CONTROL_TAG_REGEX = /\[\[[^\]]*\]\]/g
+const PROMPT_INLINE_NEWLINES_REGEX = /[\r\n]+/g
+const LEADING_MARKDOWN_SYNTAX_REGEX = /^[#>*`~-]+\s*/
 
 /** Feature flags controlling which native tools and interactive action hints are exposed to the LLM. */
 export interface PromptCapabilities {
@@ -168,6 +176,37 @@ function formatLoreEntries(
   return entries
     .map((activated) => `### ${activated.entry.comment}\n${expandMacros(activated.entry.content, macros)}`)
     .join('\n\n')
+}
+
+function buildOutletIndex(
+  outletEntries: LoreMatchResult[] | undefined,
+  baseMacros: MacroContext,
+): {
+  outlets: Record<string, string>
+  entriesByOutletKey: Map<string, LoreMatchResult[]>
+} {
+  const outlets: Record<string, string> = {}
+  const entriesByOutletKey = new Map<string, LoreMatchResult[]>()
+  if (!outletEntries || outletEntries.length === 0) {
+    return { outlets, entriesByOutletKey }
+  }
+
+  for (const activated of outletEntries) {
+    const rawName = activated.entry.outletName?.trim() || activated.entry.comment.trim() || DEFAULT_OUTLET_NAME
+    const normalizedKey = rawName.toLowerCase()
+    const bucket = entriesByOutletKey.get(normalizedKey) ?? []
+    bucket.push(activated)
+    entriesByOutletKey.set(normalizedKey, bucket)
+  }
+
+  for (const [normalizedKey, groupedEntries] of entriesByOutletKey.entries()) {
+    outlets[normalizedKey] = groupedEntries
+      .map((activated) => expandMacros(activated.entry.content.trim(), baseMacros))
+      .filter(Boolean)
+      .join('\n\n')
+  }
+
+  return { outlets, entriesByOutletKey }
 }
 
 function formatProfileIdentityHeader(profile: MemberProfile, extraLabel?: string): string {
@@ -357,22 +396,31 @@ function formatStandardHistoryLine(message: WorkingMessage, personaName: string)
   return `[${time}] ${speaker}${replyTag}：${message.content}`
 }
 
-const INLINE_CONTROL_TAG_RE = /\[\[[^\]]*\]\]/g
-const PROMPT_INLINE_NEWLINES_RE = /[\r\n]+/g
-const LEADING_MARKDOWN_SYNTAX_RE = /^[#>*`~-]+\s*/
-
 /**
  * Sanitizes untrusted group/user labels before injecting them into Markdown headings or macros,
  * preventing newline heading forgery (`\n\n# ...`) and inline `[[...]]` directive spoofing.
  */
 export function sanitizePromptInlineLabel(raw: string, fallback: string): string {
   const cleaned = raw
-    .replace(PROMPT_INLINE_NEWLINES_RE, ' ')
-    .replace(INLINE_CONTROL_TAG_RE, '')
+    .replace(PROMPT_INLINE_NEWLINES_REGEX, ' ')
+    .replace(INLINE_CONTROL_TAG_REGEX, '')
     .trim()
-    .replace(LEADING_MARKDOWN_SYNTAX_RE, '')
+    .replace(LEADING_MARKDOWN_SYNTAX_REGEX, '')
     .trim()
   return cleaned || fallback
+}
+
+function formatStagedMediaLine(mediaFile: StagedMediaFile, index: number): string {
+  const safeSource = sanitizePromptInlineLabel(mediaFile.source ?? '', '').slice(
+    0,
+    MAX_MEDIA_SOURCE_CHARS,
+  )
+  const sourceTag = safeSource ? ` [来自:${safeSource}]` : ''
+  const safeDetail = neutralizeActionTags(
+    sanitizePromptInlineLabel(mediaFile.metadataSummary ?? mediaFile.label ?? '', ''),
+  ).slice(0, MAX_MEDIA_DETAIL_CHARS)
+  const labelTag = safeDetail ? ` (${safeDetail})` : ''
+  return `${index + 1}. [${mediaFile.kind}]${sourceTag}${labelTag} -> \`${mediaFile.localPath}\``
 }
 
 function injectAtDepthLore(
@@ -592,19 +640,7 @@ function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string)
       directiveLines.push(
         '',
         '## 附带的多模态媒体文件（必须先调用 `view_file` 查看下列本地文件路径后再自然回应；回复群友时绝不要泄露本地路径或 `file://` 链接）',
-        ...requiredMedia.map((mediaFile, index) => {
-          const safeSource = sanitizePromptInlineLabel(mediaFile.source ?? '', '').slice(0, 60)
-          const sourceTag = safeSource ? ` [来自:${safeSource}]` : ''
-          const safeDetail = sanitizePromptInlineLabel(
-            mediaFile.metadataSummary ?? mediaFile.label ?? '',
-            '',
-          )
-            .replace(/\[\[/g, '［［')
-            .replace(/\]\]/g, '］］')
-            .slice(0, 140)
-          const labelTag = safeDetail ? ` (${safeDetail})` : ''
-          return `${index + 1}. [${mediaFile.kind}]${sourceTag}${labelTag} -> \`${mediaFile.localPath}\``
-        }),
+        ...requiredMedia.map((mediaFile, index) => formatStagedMediaLine(mediaFile, index)),
       )
     }
 
@@ -612,19 +648,7 @@ function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string)
       directiveLines.push(
         '',
         '## 聊天记录中已缓存的视频文件（按需观看：仅当当前对话确实涉及该视频的画面、音频、台词或具体内容时，再调用 `view_file` 或 `read_file` 观看对应本地视频文件；若当前话题与视频无关则无需读取。回复群友时绝不要泄露本地路径或 `file://` 链接）',
-        ...onDemandMedia.map((mediaFile, index) => {
-          const safeSource = sanitizePromptInlineLabel(mediaFile.source ?? '', '').slice(0, 60)
-          const sourceTag = safeSource ? ` [来自:${safeSource}]` : ''
-          const safeDetail = sanitizePromptInlineLabel(
-            mediaFile.metadataSummary ?? mediaFile.label ?? '',
-            '',
-          )
-            .replace(/\[\[/g, '［［')
-            .replace(/\]\]/g, '］］')
-            .slice(0, 140)
-          const labelTag = safeDetail ? ` (${safeDetail})` : ''
-          return `${index + 1}. [${mediaFile.kind}]${sourceTag}${labelTag} -> \`${mediaFile.localPath}\``
-        }),
+        ...onDemandMedia.map((mediaFile, index) => formatStagedMediaLine(mediaFile, index)),
       )
     }
   }
@@ -642,10 +666,10 @@ function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string)
 /**
  * SillyTavern-inspired layered prompt assembler:
  *   1. World Info (before_char)
- *   2. Persona + Language Style
- *   3. World Info (after_char)
- *   4. Example Dialogues
- *   5. Dynamic Group Memory (Profiles + Vivid / Hazy / Reactivated)
+ *   2. Persona + Language Style (expanding `{{outlet::Name}}` placeholders)
+ *   3. World Info (after_char + unreferenced outlet entries fallback)
+ *   4. Example Dialogues (with before_em / after_em)
+ *   5. Dynamic Group Memory & Affect
  *   6. World Info (before_an) -> Post-History Instructions -> World Info (after_an)
  *   7. Recent Working Conversation with `at_depth` Lorebook injections
  *   8. Native Capabilities + Current Trigger / Lurking / Active Autonomous Directive
@@ -666,28 +690,31 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
   )
   const currentTime = formatCurrentTimeWithWeekday(nowMs)
 
-  const macros: MacroContext = {
+  const baseMacros: MacroContext = {
     charName: input.persona.name,
     userName: macroUserName,
     groupName: safeGroupName,
     currentTime,
   }
+  const { outlets, entriesByOutletKey } = buildOutletIndex(input.lore?.byPosition.outlet, baseMacros)
+  const usedOutletKeys = new Set<string>()
+  const macros: MacroContext = {
+    ...baseMacros,
+    outlets,
+    onOutletUsed: (key) => usedOutletKeys.add(key),
+  }
 
   const sections: string[] = []
 
-  // 1. World Info: before_char
   const beforeChar = input.lore ? formatLoreEntries(input.lore.byPosition.before_char, macros) : ''
   if (beforeChar) sections.push(`# 世界观与背景知识\n\n${beforeChar}`)
 
-  // 2. Persona & Language Style
   sections.push(compilePersonaBlock(input.persona, macros))
   sections.push(compileStyleBlock(input.style, macros))
 
-  // 3. World Info: after_char
   const afterChar = input.lore ? formatLoreEntries(input.lore.byPosition.after_char, macros) : ''
   if (afterChar) sections.push(`# 补充设定与百科\n\n${afterChar}`)
 
-  // 4. Example Dialogues (with optional SillyTavern before_em / after_em World Info slots)
   const beforeEm = input.lore ? formatLoreEntries(input.lore.byPosition.before_em, macros) : ''
   if (beforeEm) sections.push(`# 对话示例前设定\n\n${beforeEm}`)
 
@@ -697,18 +724,15 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
   const afterEm = input.lore ? formatLoreEntries(input.lore.byPosition.after_em, macros) : ''
   if (afterEm) sections.push(`# 对话示例后设定\n\n${afterEm}`)
 
-  // 5. Dynamic Group Memory
   if (input.memory) {
     const memoryBlock = formatMemorySection(input.memory, nowMs)
     if (memoryBlock) sections.push(memoryBlock)
   }
 
-  // 5.5 Dynamic Mood, Interest & Memory Reminiscences
   if (input.affect) {
     sections.push(formatAffectSection(input.affect, nowMs))
   }
 
-  // 6. before_an / Author's Note / after_an
   const beforeAn = input.lore ? formatLoreEntries(input.lore.byPosition.before_an, macros) : ''
   if (beforeAn) sections.push(`# 情境注释\n\n${beforeAn}`)
 
@@ -719,16 +743,29 @@ export function assembleChatPrompt(input: PromptAssemblyInput): AssembledPrompt 
   const afterAn = input.lore ? formatLoreEntries(input.lore.byPosition.after_an, macros) : ''
   if (afterAn) sections.push(`# 补充注释\n\n${afterAn}`)
 
-  // 7. Conversation Context
   const conversation = formatConversationSection(input, macros, currentTime)
+
+  // Surface any activated `position: 'outlet'` entries not referenced by `{{outlet::Name}}`
+  // so budgeted World Info entries are never silently dropped.
+  if (entriesByOutletKey.size > 0) {
+    const unreferencedEntries: LoreMatchResult[] = []
+    for (const [outletKey, entries] of entriesByOutletKey.entries()) {
+      if (!usedOutletKeys.has(outletKey)) {
+        unreferencedEntries.push(...entries)
+      }
+    }
+    const fallbackOutletBlock = formatLoreEntries(unreferencedEntries, baseMacros)
+    if (fallbackOutletBlock) {
+      sections.push(`# 补充设定\n\n${fallbackOutletBlock}`)
+    }
+  }
+
   if (conversation.section) sections.push(conversation.section)
 
-  // 7.5 Native Capabilities
   if (input.capabilities) {
     sections.push(formatCapabilitiesSection(input.capabilities))
   }
 
-  // 8. Directive Section
   sections.push(formatDirectiveSection(input, currentTime))
 
   return {

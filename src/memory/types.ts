@@ -1,9 +1,13 @@
+/** Reserved scope identifier for the cross-group Global Memory Workspace. */
 export const GLOBAL_MEMORY_SCOPE = '__global__'
 
+/** Memory isolation scope (`group` vs promoted `global`). */
 export type MemoryScope = 'group' | 'global'
 
+/** Reason a group memory ascended into the cross-group Global Memory Workspace. */
 export type PromotionReason = 'ai_essential' | 'long_term_strong' | 'manual'
 
+/** Canonical list of supported cognitive memory node types. */
 export const MEMORY_TYPES = [
   'episode',
   'fact',
@@ -15,10 +19,13 @@ export const MEMORY_TYPES = [
   'reflection',
 ] as const
 
+/** Cognitive category assigned to a persisted `MemoryNode`. */
 export type MemoryType = (typeof MEMORY_TYPES)[number]
 
-/** Shared capacity and retention caps across memory consolidation, promotion, and workspace merge. */
+/** Shared capacity, text-length, and retention caps across memory consolidation, promotion, CRUD, and merge. */
 export const MEMORY_LIMITS = {
+  maxSummaryChars: 600,
+  maxGistChars: 240,
   maxArchivedMemories: 100,
   maxProfileAliases: 12,
   maxProfileTraits: 12,
@@ -32,8 +39,10 @@ export const MEMORY_LIMITS = {
   globalPromotionMinStabilityHours: 336,
 } as const
 
+/** Readonly set of valid `MemoryType` discriminators for fast validation. */
 export const VALID_MEMORY_TYPES: ReadonlySet<MemoryType> = new Set<MemoryType>(MEMORY_TYPES)
 
+/** Discrete forgetting clarity tiers derived from retrievability `R(t)`. */
 export type MemoryClarity = 'vivid' | 'hazy' | 'dormant' | 'forgotten'
 
 /**
@@ -50,6 +59,7 @@ export interface UserIdentity {
   groupNick: string
 }
 
+/** Short-term working-memory chat message entry retained in a group's rolling buffer. */
 export interface WorkingMessage {
   id: string
   /** QQ号 / canonical user ID */
@@ -72,6 +82,7 @@ export interface WorkingMessage {
   mentionedIdentities?: UserIdentity[]
 }
 
+/** Persisted long-term episodic/semantic memory node governed by Ebbinghaus stability decay. */
 export interface MemoryNode {
   id: string
   groupId: string
@@ -115,6 +126,7 @@ export interface MemoryNode {
   relatedIds: string[]
 }
 
+/** Compact archive entry preserved after a forgotten memory is swept out of active recall. */
 export interface ArchivedMemory {
   id: string
   type: MemoryType
@@ -124,6 +136,7 @@ export interface ArchivedMemory {
   recallCount: number
 }
 
+/** Per-member relationship and personality impression indexed by immutable QQ `userId`. */
 export interface MemberProfile {
   /** Primary immutable identifier: QQ号 / canonical userId */
   userId: string
@@ -147,6 +160,7 @@ export interface MemberProfile {
   updatedAt: number
 }
 
+/** Complete persisted JSON state for a single group (or global) memory workspace. */
 export interface GroupMemoryState {
   version: 1
   groupId: string
@@ -164,6 +178,7 @@ export interface GroupMemoryState {
   groupCulture: string[]
 }
 
+/** Configuration parameters governing memory capture, consolidation, forgetting, and global promotion. */
 export interface MemorySystemConfig {
   enabled: boolean
   /** Max messages kept in per-group short-term working memory */
@@ -216,6 +231,7 @@ export interface MemorySystemConfig {
   promotionMinInteractions: number
 }
 
+/** Single scored memory item returned during contextual recall. */
 export interface RecalledMemoryItem {
   memory: MemoryNode
   clarity: Exclude<MemoryClarity, 'forgotten'>
@@ -225,6 +241,7 @@ export interface RecalledMemoryItem {
   isCueReactivated: boolean
 }
 
+/** Structured contextual recall bundle injected into layered chat prompts. */
 export interface MemoryRecallResult {
   vivid: RecalledMemoryItem[]
   hazy: RecalledMemoryItem[]
@@ -239,6 +256,7 @@ export interface MemoryRecallResult {
   globalProfiles?: MemberProfile[]
 }
 
+/** Summary counts emitted after running a forgetting sweep on one group workspace. */
 export interface ForgettingSweepReport {
   groupId: string
   vivid: number

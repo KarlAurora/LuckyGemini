@@ -80,7 +80,7 @@ describe('LLBot 9.0.12+ NTQQ platform & nudge compatibility', () => {
       messageId: 'msg-1',
       emojiInput: '点赞',
     })
-    expect(reactionResult.ok).toBe(true)
+    expect(reactionResult.isOk).toBe(true)
     expect(setMsgEmojiLike).toHaveBeenCalledWith({ message_id: 'msg-1', emoji_id: '76' })
 
     const resolver = buildMediaResolveFileId(ntqqBot)

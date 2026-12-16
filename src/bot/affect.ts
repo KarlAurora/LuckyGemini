@@ -4,15 +4,16 @@ import { classifyClarity, computeRetrievability } from '../memory/forgetting.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import { GLOBAL_MEMORY_SCOPE, type MemoryNode } from '../memory/types.js'
 import type { PersonaConfig } from '../persona/types.js'
+import { dedupeByKey } from '../utils/collections.js'
 import { atomicWriteFile, isSafeObjectKey, readJsonFileSafely } from '../utils/fs.js'
-import { clamp, roundTo } from '../utils/math.js'
+import { clamp, MS_PER_HOUR, roundTo } from '../utils/math.js'
+import { parseFirstJsonObject } from '../utils/text.js'
 
 const AFFECT_SUBDIR = 'affect'
 const AFFECT_STATE_FILENAME = 'state.json'
 const DEFAULT_FLUSH_DEBOUNCE_MS = 1500
 const PASSIVE_FLUSH_DEBOUNCE_MS = 10_000
 const MAX_AFFECT_GROUP_SCOPES = 250
-const MS_PER_HOUR = 3_600_000
 const MIN_DRIFT_ELAPSED_HOURS = 0.05
 const MIN_DRIFT_HALF_LIFE_HOURS = 0.25
 const ATMOSPHERE_DECAY_HALF_LIFE_HOURS = 4
@@ -80,8 +81,6 @@ const ENGAGING_PATTERNS = [
   /\?|？|怎么看|大家|推荐|有没有|一起|今晚|周末|新番|游戏|电影|音乐|八卦|卧槽|离大谱|真的假的|快看|分享/,
   /\[图片|\[合并转发聊天记录\]|\[视频\]/,
 ]
-
-const JSON_FENCE_REGEX = /```(?:json)?\s*([\s\S]*?)```/i
 
 export type ReflectionMode = 'heuristic' | 'llm'
 
@@ -345,72 +344,9 @@ function buildReflectionPrompt(params: {
     '',
     `你当前在该群的心情为 ${params.currentView.groupMood}/100，发言兴趣为 ${params.currentView.groupInterest}/100；全局心情为 ${params.currentView.globalMood}/100。`,
     '请以角色内心视角评估这段回忆对你心情与想不想去水群的兴致产生了怎样的微小波动，并**严格只输出一个 JSON 对象**：',
-    '{"thought":"一句简短的内心感想(<=40字)","groupMoodDelta":0,"groupInterestDelta":0,"globalMoodDelta":0,"globalInterestDelta":0}',
-    '其中各 delta 为 -12 到 +12 之间的数字。',
+    `{"thought":"一句简短的内心感想(<=${MAX_LLM_THOUGHT_CHARS}字)","groupMoodDelta":0,"groupInterestDelta":0,"globalMoodDelta":0,"globalInterestDelta":0}`,
+    `其中群内波动范围约为 -${LLM_REFLECTION_DELTA_BOUNDS.groupMood}~+${LLM_REFLECTION_DELTA_BOUNDS.groupMood}（兴趣 -${LLM_REFLECTION_DELTA_BOUNDS.groupInterest}~+${LLM_REFLECTION_DELTA_BOUNDS.groupInterest}），全局波动范围 -${LLM_REFLECTION_DELTA_BOUNDS.globalMood}~+${LLM_REFLECTION_DELTA_BOUNDS.globalMood}。`,
   ].join('\n')
-}
-
-function extractFirstJsonObject(text: string): Record<string, unknown> | undefined {
-  const candidates: string[] = []
-  const fencedMatch = text.match(JSON_FENCE_REGEX)
-  if (fencedMatch?.[1]) {
-    candidates.push(fencedMatch[1].trim())
-  }
-  candidates.push(text.trim())
-
-  for (const candidate of candidates) {
-    try {
-      const parsed = JSON.parse(candidate)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>
-      }
-    } catch {
-      // Fall through to balanced brace scan
-    }
-  }
-
-  // Scan balanced `{...}` spans so surrounding prose or multiple braces do not break parsing.
-  let startIndex = -1
-  let depth = 0
-  let inString = false
-  let isEscaped = false
-
-  for (let index = 0; index < text.length; index++) {
-    const char = text[index]
-    if (isEscaped) {
-      isEscaped = false
-      continue
-    }
-    if (char === '\\' && inString) {
-      isEscaped = true
-      continue
-    }
-    if (char === '"') {
-      inString = !inString
-      continue
-    }
-    if (inString) continue
-
-    if (char === '{') {
-      if (depth === 0) startIndex = index
-      depth++
-    } else if (char === '}' && depth > 0) {
-      depth--
-      if (depth === 0 && startIndex >= 0) {
-        try {
-          const parsed = JSON.parse(text.slice(startIndex, index + 1))
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            return parsed as Record<string, unknown>
-          }
-        } catch {
-          // Try next JSON object in response
-        }
-        startIndex = -1
-      }
-    }
-  }
-
-  return undefined
 }
 
 function computeHeuristicMemoryReflection(
@@ -972,6 +908,31 @@ export class AffectManager {
     }
   }
 
+  private createDriftedStateView(
+    state: PersistedAffectState,
+    nowMs: number,
+    scopeId?: string,
+  ): PersistedAffectState {
+    const clonedGroups: Record<string, GroupAffectState> = {}
+    if (scopeId) {
+      if (state.groups[scopeId]) {
+        clonedGroups[scopeId] = { ...state.groups[scopeId] }
+      }
+    } else {
+      for (const [id, groupState] of Object.entries(state.groups)) {
+        clonedGroups[id] = { ...groupState }
+      }
+    }
+    const ephemeralState: PersistedAffectState = {
+      version: state.version,
+      global: { ...state.global },
+      groups: clonedGroups,
+      recentReflections: state.recentReflections,
+    }
+    this.applyDriftToState(ephemeralState, nowMs, scopeId)
+    return ephemeralState
+  }
+
   /**
    * Synchronously computes the effective frequency multiplier for a group using cached state
    * without mutating persisted state in-place. Returns 1.0 if disabled or state not yet loaded.
@@ -979,31 +940,23 @@ export class AffectManager {
   getCachedFrequencyMultiplier(scopeId?: string, nowMs = Date.now()): number {
     const effectiveConfig = this.getConfig(scopeId)
     if (!effectiveConfig.enabled || !this.state) return 1.0
-    const clonedGroups: Record<string, GroupAffectState> = {}
-    if (scopeId && this.state.groups[scopeId]) {
-      clonedGroups[scopeId] = { ...this.state.groups[scopeId] }
-    }
-    const ephemeralState: PersistedAffectState = {
-      version: this.state.version,
-      global: { ...this.state.global },
-      groups: clonedGroups,
-      recentReflections: this.state.recentReflections,
-    }
-    this.applyDriftToState(ephemeralState, nowMs, scopeId)
-    return this.buildViewSync(ephemeralState, scopeId).frequencyMultiplier
+    const drifted = this.createDriftedStateView(this.state, nowMs, scopeId)
+    return this.buildViewSync(drifted, scopeId).frequencyMultiplier
   }
 
   /**
-   * Returns the complete effective mood & interest view (group + global blend, frequency multiplier, style guidance).
+   * Returns the complete effective mood & interest view (group + global blend, frequency multiplier, style guidance)
+   * without mutating the persisted state in-place.
    */
   async getEffectiveView(scopeId?: string, nowMs = Date.now()): Promise<EffectiveAffectView> {
     const state = await this.ensureLoaded(nowMs)
-    this.applyDriftToState(state, nowMs, scopeId)
-    return this.buildViewSync(state, scopeId)
+    const drifted = this.createDriftedStateView(state, nowMs, scopeId)
+    return this.buildViewSync(drifted, scopeId)
   }
 
   /**
-   * Returns a full snapshot of global and per-group affect states for WebUI and diagnostics.
+   * Returns a full snapshot of global and per-group affect states for WebUI and diagnostics
+   * without mutating the persisted state in-place.
    */
   async getSnapshot(nowMs = Date.now()): Promise<{
     enabled: boolean
@@ -1012,19 +965,19 @@ export class AffectManager {
     recentReflections: AffectReflectionEntry[]
   }> {
     const state = await this.ensureLoaded(nowMs)
-    this.applyDriftToState(state, nowMs)
-    const groups = Object.values(state.groups)
+    const drifted = this.createDriftedStateView(state, nowMs)
+    const groups = Object.values(drifted.groups)
       .sort((left, right) => right.updatedAt - left.updatedAt)
       .map((groupState) => ({
-        ...this.buildViewSync(state, groupState.scopeId),
+        ...this.buildViewSync(drifted, groupState.scopeId),
         groupName: groupState.groupName,
         updatedAt: groupState.updatedAt,
       }))
     return {
       enabled: this.config.enabled,
-      global: { ...state.global },
+      global: { ...drifted.global },
       groups,
-      recentReflections: state.recentReflections.slice(-SNAPSHOT_RECENT_REFLECTIONS_LIMIT).reverse(),
+      recentReflections: drifted.recentReflections.slice(-SNAPSHOT_RECENT_REFLECTIONS_LIMIT).reverse(),
     }
   }
 
@@ -1246,6 +1199,7 @@ export class AffectManager {
     const state = await this.ensureLoaded(nowMs)
 
     if (params.targetGlobal || !params.scopeId) {
+      this.stateEpoch++
       if (typeof params.mood === 'number') state.global.mood = roundTo(clamp(params.mood, 0, 100), 1)
       if (typeof params.interest === 'number') {
         state.global.interest = roundTo(clamp(params.interest, 0, 100), 1)
@@ -1253,6 +1207,7 @@ export class AffectManager {
       state.global.vibe = describeMood(state.global.mood)
       state.global.updatedAt = nowMs
     } else {
+      this.scopeEpochs.set(params.scopeId, (this.scopeEpochs.get(params.scopeId) ?? 0) + 1)
       const groupState = this.getOrCreateGroupSync(state, params.scopeId, undefined, nowMs)
       if (typeof params.mood === 'number') groupState.mood = roundTo(clamp(params.mood, 0, 100), 1)
       if (typeof params.interest === 'number') {
@@ -1289,8 +1244,10 @@ export class AffectManager {
   async resetAll(scopeId?: string, nowMs = Date.now()): Promise<EffectiveAffectView> {
     const state = await this.ensureLoaded(nowMs)
     if (scopeId && state.groups[scopeId]) {
+      this.scopeEpochs.set(scopeId, (this.scopeEpochs.get(scopeId) ?? 0) + 1)
       resetGroupAffectState(state.groups[scopeId], this.getConfig(scopeId), nowMs)
     } else {
+      this.stateEpoch++
       state.global.mood = this.config.baselineMood
       state.global.interest = this.config.baselineInterest
       state.global.vibe = describeMood(this.config.baselineMood)
@@ -1347,17 +1304,15 @@ export class AffectManager {
           current.groups[scopeId] = structuredClone(incomingGroup)
         }
       }
-      const seenReflectionKeys = new Set<string>()
-      const mergedReflections: AffectReflectionEntry[] = []
-      for (const entry of [...current.recentReflections, ...normalized.recentReflections].sort(
+      const sortedReflections = [...current.recentReflections, ...normalized.recentReflections].sort(
         (left, right) => left.timestamp - right.timestamp,
-      )) {
-        const key = `${entry.timestamp}|${entry.scopeId ?? ''}|${entry.thought}`
-        if (seenReflectionKeys.has(key)) continue
-        seenReflectionKeys.add(key)
-        mergedReflections.push(structuredClone(entry))
-      }
-      current.recentReflections = mergedReflections.slice(-MAX_STORED_REFLECTIONS)
+      )
+      current.recentReflections = dedupeByKey(
+        sortedReflections,
+        (entry) => `${entry.timestamp}|${entry.scopeId ?? ''}|${entry.thought}`,
+      )
+        .map((entry) => structuredClone(entry))
+        .slice(-MAX_STORED_REFLECTIONS)
       this.state = current
     }
 
@@ -1594,7 +1549,7 @@ export class AffectManager {
       enableWebSearch: false,
     })
 
-    const parsed = extractFirstJsonObject(llmResult.text)
+    const parsed = parseFirstJsonObject(llmResult.text)
     if (!parsed) {
       this.logger?.warn?.('LLM memory reflection returned non-JSON payload, falling back to heuristic')
       return undefined

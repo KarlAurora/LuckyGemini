@@ -1,9 +1,13 @@
-import { mergeMemoryMetadata, mergeUniqueCaseInsensitive } from './promotion.js'
+import {
+  mergeMemberProfileCollections,
+  mergeMemoryMetadata,
+  mergeUniqueCaseInsensitive,
+} from './promotion.js'
 import { computeTokenSetOverlap, getMemorySummaryTokenSet } from './retriever.js'
 import { MEMORY_LIMITS, type GroupMemoryState } from './types.js'
 
 const WORKING_KEY_CONTENT_PREVIEW_LEN = 40
-const OPENID_GROUP_NAME_RE = /^群\s+[0-9A-F]{16,}$/i
+const OPENID_GROUP_NAME_REGEX = /^群\s+[0-9A-F]{16,}$/i
 
 function buildWorkingMessageKey(id: string, timestamp: number, content: string): string {
   return `${id || ''}|${timestamp}|${content.slice(0, WORKING_KEY_CONTENT_PREVIEW_LEN)}`
@@ -111,39 +115,17 @@ function mergeProfiles(
     if (sourceProfile.userNick && !existing.userNick) existing.userNick = sourceProfile.userNick
     if (sourceProfile.groupNick && !existing.groupNick) existing.groupNick = sourceProfile.groupNick
 
-    const activeNames = new Set(
-      [existing.userId, existing.displayName, existing.userNick, existing.groupNick]
-        .filter((name): name is string => Boolean(name))
-        .map((name) => name.toLowerCase()),
-    )
-
-    const candidateAliases = [
-      sourceProfile.displayName,
-      sourceProfile.userNick ?? '',
-      sourceProfile.groupNick ?? '',
-      ...sourceProfile.aliases,
-    ].filter((name) => name && !activeNames.has(name.toLowerCase()))
-
-    existing.aliases = mergeUniqueCaseInsensitive(
-      existing.aliases,
-      candidateAliases,
-      MEMORY_LIMITS.maxProfileAliases,
-    )
-    existing.traits = mergeUniqueCaseInsensitive(
-      existing.traits,
-      sourceProfile.traits,
-      MEMORY_LIMITS.maxProfileTraits,
-    )
-    existing.interests = mergeUniqueCaseInsensitive(
-      existing.interests,
-      sourceProfile.interests,
-      MEMORY_LIMITS.maxProfileInterests,
-    )
-    existing.notableFacts = mergeUniqueCaseInsensitive(
-      existing.notableFacts,
-      sourceProfile.notableFacts,
-      MEMORY_LIMITS.maxProfileFacts,
-    )
+    mergeMemberProfileCollections(existing, {
+      candidateAliases: [
+        sourceProfile.displayName,
+        sourceProfile.userNick ?? '',
+        sourceProfile.groupNick ?? '',
+        ...sourceProfile.aliases,
+      ],
+      traits: sourceProfile.traits,
+      interests: sourceProfile.interests,
+      notableFacts: sourceProfile.notableFacts,
+    })
     existing.familiarity = Math.max(existing.familiarity, sourceProfile.familiarity)
     existing.interactionCount += sourceProfile.interactionCount
     existing.lastSeenAt = Math.max(existing.lastSeenAt, sourceProfile.lastSeenAt)
@@ -166,11 +148,10 @@ export function mergeGroupWorkspaceStates(
   mergedProfiles: number
   mergedWorkingMessages: number
 } {
-  // Preserve a readable groupName if target didn't have one (prefer non-placeholder name)
   if (
-    (!targetState.groupName || OPENID_GROUP_NAME_RE.test(targetState.groupName)) &&
+    (!targetState.groupName || OPENID_GROUP_NAME_REGEX.test(targetState.groupName)) &&
     sourceState.groupName &&
-    !OPENID_GROUP_NAME_RE.test(sourceState.groupName)
+    !OPENID_GROUP_NAME_REGEX.test(sourceState.groupName)
   ) {
     targetState.groupName = sourceState.groupName
   }

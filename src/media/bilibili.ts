@@ -536,7 +536,6 @@ export function selectDashStreams(
   if (videoCandidates.length === 0 || audioCandidates.length === 0) return undefined
 
   const sortedAudios = [...audioCandidates].sort((a, b) => (b.bandwidth ?? 0) - (a.bandwidth ?? 0))
-  const lowestAudio = sortedAudios[sortedAudios.length - 1]
 
   const sortedVideos = [...videoCandidates].sort((a, b) => {
     if (b.id !== a.id) return b.id - a.id
@@ -545,21 +544,27 @@ export function selectDashStreams(
     return (b.bandwidth ?? 0) - (a.bandwidth ?? 0)
   })
 
-  if (durationSec > 0 && maxBytes > 0) {
-    for (const video of sortedVideos) {
-      const videoBps = video.bandwidth ?? 0
-      for (const audio of sortedAudios) {
-        const audioBps = audio.bandwidth ?? 0
-        if (videoBps === 0 && audioBps === 0) return { video, audio }
-        const estimatedBytes = ((videoBps + audioBps) / 8) * durationSec * 1.05
-        if (estimatedBytes <= maxBytes) {
-          return { video, audio }
-        }
+  if (durationSec <= 0 || maxBytes <= 0) {
+    return { video: sortedVideos[0], audio: sortedAudios[0] }
+  }
+
+  for (const video of sortedVideos) {
+    const videoBps = video.bandwidth ?? 0
+    for (const audio of sortedAudios) {
+      const audioBps = audio.bandwidth ?? 0
+      if (videoBps === 0 && audioBps === 0) return { video, audio }
+      const estimatedBytes = ((videoBps + audioBps) / 8) * durationSec * 1.05
+      if (estimatedBytes <= maxBytes) {
+        return { video, audio }
       }
     }
   }
 
-  return { video: sortedVideos[0], audio: sortedAudios[0] ?? lowestAudio }
+  // When every stream combination exceeds the size budget, fall back to the lowest-bitrate pair.
+  return {
+    video: sortedVideos[sortedVideos.length - 1],
+    audio: sortedAudios[sortedAudios.length - 1],
+  }
 }
 
 function formatDurationClock(durationSec: number): string {

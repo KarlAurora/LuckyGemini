@@ -1,7 +1,13 @@
 import { Schema } from '@luckylillia/plugin-sdk'
+import {
+  DEFAULT_AGY_BINARY_PATH,
+  DEFAULT_AGY_MAX_CONCURRENCY,
+  DEFAULT_AGY_TIMEOUT_MS,
+} from './agy/driver.js'
 import type { AgyEffort } from './agy/types.js'
 import { DEFAULT_AFFECT_CONFIG, type AffectConfig, type ReflectionMode } from './bot/affect.js'
 import { DEFAULT_PRESENCE_CONFIG, type CircadianProfile, type PresenceConfig } from './bot/presence.js'
+import { DEFAULT_MAX_COLLECTED_STICKERS } from './bot/stickers.js'
 import {
   DEFAULT_BILIBILI_CONFIG,
   type BilibiliConfig,
@@ -11,6 +17,7 @@ import { DEFAULT_MEMORY_CONFIG } from './memory/manager.js'
 import { DEFAULT_PERSONA, DEFAULT_STYLE } from './persona/presets.js'
 import type { DialogueExample, VerbosityLevel } from './persona/types.js'
 
+/** WebUI-configured inline lorebook entry stored inside plugin config. */
 export interface InlineLoreEntryConfig {
   comment: string
   keys: string[]
@@ -25,12 +32,14 @@ export interface InlineLoreEntryConfig {
   enabled: boolean
 }
 
+/** Cross-platform scope alias mapping entry (e.g. QQ OpenID -> canonical group ID). */
 export interface ScopeAliasConfigEntry {
   alias: string
   target: string
   note?: string
 }
 
+/** Per-group workspace override entry stored in plugin configuration. */
 export interface GroupWorkspaceConfigEntry {
   groupId: string
   label: string
@@ -61,6 +70,7 @@ export interface GroupWorkspaceConfigEntry {
   stylePreset: string
 }
 
+/** Root configuration schema interface for the LuckyGemini plugin. */
 export interface Config {
   agy: {
     binaryPath: string
@@ -261,9 +271,10 @@ const GroupWorkspaceEntrySchema: Schema<GroupWorkspaceConfigEntry> = Schema.obje
   stylePreset: Schema.string().default('').description('本群语言风格预设 ID（留空继承全局）'),
 })
 
+/** Cordis Schema definition for LuckyGemini plugin configuration. */
 export const Config: Schema<Config> = Schema.object({
   agy: Schema.object({
-    binaryPath: Schema.string().default('agy').description('原生 agy-cli 可执行文件路径或命令名（默认 agy）'),
+    binaryPath: Schema.string().default(DEFAULT_AGY_BINARY_PATH).description('原生 agy-cli 可执行文件路径或命令名（默认 agy）'),
     serviceName: Schema.string().default('agy-cli').description('注册到 LuckyLilliaBot ctx.ai 的服务名称'),
     defaultModel: Schema.string().default('').description('默认模型 ID（留空使用 agy 默认模型，可通过 `/lg models` 查看）'),
     models: Schema.array(Schema.string())
@@ -283,14 +294,14 @@ export const Config: Schema<Config> = Schema.object({
       Schema.const('xhigh' as const),
       Schema.const('max' as const),
     ]).default('').description('思考深度 (`--effort`)'),
-    timeoutMs: Schema.natural().role('ms').default(120_000).description('单次 agy-cli 调用超时时间（毫秒）'),
+    timeoutMs: Schema.natural().role('ms').default(DEFAULT_AGY_TIMEOUT_MS).description('单次 agy-cli 调用超时时间（毫秒）'),
     sandbox: Schema.boolean().default(true).description('为 agy-cli 启用 `--sandbox` 安全沙箱'),
     disableSlashCommands: Schema.boolean().default(true).description('禁用斜杠命令解析以防止群聊提示词注入'),
     inputTransport: Schema.union([
       Schema.const('arg' as const).description('默认短提示词走 --print=<prompt>，超长或 .cmd/.bat 自动切换 stdin'),
       Schema.const('stdin' as const).description('强制走 --input-format stream-json 经 stdin 投递提示词'),
     ]).default('arg').description('提示词传输方式'),
-    maxConcurrency: Schema.natural().min(1).max(16).default(3).description('最大并发 agy-cli 进程数'),
+    maxConcurrency: Schema.natural().min(1).max(16).default(DEFAULT_AGY_MAX_CONCURRENCY).description('最大并发 agy-cli 进程数'),
     extraArgs: Schema.array(Schema.string()).default([]).description('传递给 agy-cli 的额外参数'),
     enableWebSearch: Schema.boolean().default(true).description('启用原生联网搜索能力（允许模型按需调用 agy-cli 内置 search_web / read_url_content）'),
     enableMultimodal: Schema.boolean().default(true).description('启用原生多模态能力（自动暂存图片/表情包/音视频并挂载给 agy-cli 直接识图理解）'),
@@ -327,7 +338,7 @@ export const Config: Schema<Config> = Schema.object({
     allowModelReactions: Schema.boolean().default(true).description('允许模型在合适的时候给群友消息主动贴表情'),
     allowModelStickers: Schema.boolean().default(true).description('允许模型在合适的时候从表情包库发表情包回复'),
     autoCollectStickers: Schema.boolean().default(false).description('自动收录群友发送的表情包到表情包库（按哈希自动去重）'),
-    maxCollectedStickers: Schema.natural().min(10).max(500).default(80).description('自动收录表情包上限（不影响手动上传）'),
+    maxCollectedStickers: Schema.natural().min(10).max(500).default(DEFAULT_MAX_COLLECTED_STICKERS).description('自动收录表情包上限（不影响手动上传）'),
   }).description('群聊触发与互动控制'),
 
   presence: Schema.object({

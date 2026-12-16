@@ -360,7 +360,6 @@ console.log(JSON.stringify({ status: 'SUCCESS', model: 'm', response: 'ok' }))
     await expect(
       stickers.addFromBytes({
         bytes: svgPayload,
-        mime: 'image/svg+xml',
         name: 'xss.svg',
       }),
     ).rejects.toThrow(/PNG\/JPG\/GIF\/WebP\/BMP/)

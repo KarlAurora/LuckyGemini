@@ -1,15 +1,17 @@
 import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { atomicWriteFile, isSafeObjectKey } from '../utils/fs.js'
+import { atomicWriteFile, isSafeObjectKey, readJsonFileSafely } from '../utils/fs.js'
 import { clamp } from '../utils/math.js'
 import { GLOBAL_MEMORY_SCOPE, type GroupMemoryState, type MemberProfile, type MemoryNode } from './types.js'
 
 const DEFAULT_STORE_DEBOUNCE_MS = 1500
 const PASSIVE_STORE_DEBOUNCE_MS = 10_000
 const DEFAULT_MAX_CACHED_GROUPS = 128
+const MIN_CACHED_GROUPS = 8
 const SUMMARY_READ_CONCURRENCY = 16
 const DEFAULT_FALLBACK_STABILITY_HOURS = 48
 const DEFAULT_FALLBACK_IMPORTANCE = 5
+const DEFAULT_FALLBACK_AROUSAL = 0.25
 const JSON_FILE_EXT = '.json'
 const CORRUPT_BACKUP_MARKER = '.corrupt-'
 const GLOBAL_WORKSPACE_LABEL = '全局工作区'
@@ -107,7 +109,7 @@ function migrateAndSanitizeMemoryNodes(memories: unknown[], nowMs = Date.now()):
       wasMigrated = true
     }
     if (!Number.isFinite(node.emotionalArousal)) {
-      node.emotionalArousal = 0.25
+      node.emotionalArousal = DEFAULT_FALLBACK_AROUSAL
       wasMigrated = true
     }
     if (typeof node.gist !== 'string') {
@@ -221,7 +223,7 @@ export class MemoryStore {
   private readonly readOnlyGroups = new Set<string>()
   private readonly writeChains = new Map<string, Promise<void>>()
   private flushTimer?: ReturnType<typeof setTimeout>
-  private flushTimerIsPassive = false
+  private isFlushTimerPassive = false
   private hasEnsuredDir = false
 
   constructor(
@@ -268,7 +270,7 @@ export class MemoryStore {
   }
 
   private evictColdCacheEntries(): void {
-    const limit = Math.max(8, this.maxCachedGroups)
+    const limit = Math.max(MIN_CACHED_GROUPS, this.maxCachedGroups)
     if (this.cache.size <= limit) return
     for (const key of this.cache.keys()) {
       if (this.cache.size <= limit) break
@@ -316,7 +318,6 @@ export class MemoryStore {
   async load(groupId: string, groupName?: string): Promise<GroupMemoryState> {
     const cached = this.cache.get(groupId)
     if (cached) {
-      // Refresh LRU order
       this.cache.delete(groupId)
       this.cache.set(groupId, cached)
       if (groupName && !cached.groupName) cached.groupName = groupName
@@ -337,47 +338,23 @@ export class MemoryStore {
     return loadPromise
   }
 
-  private async backupCorruptedFile(filePath: string): Promise<string | undefined> {
-    const backupPath = `${filePath}${CORRUPT_BACKUP_MARKER}${Date.now()}.bak`
-    try {
-      await rename(filePath, backupPath)
-      return backupPath
-    } catch {
-      return undefined
-    }
-  }
-
   private async loadFromDisk(groupId: string, groupName?: string): Promise<GroupMemoryState> {
     const startEpoch = this.getScopeEpoch(groupId)
     const filePath = await this.resolveFilePath(groupId)
-    let rawContent: string
-    try {
-      rawContent = await readFile(filePath, 'utf8')
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code
-      if (code === 'ENOENT') {
-        const freshState = createEmptyGroupState(groupId, groupName)
-        if (this.getScopeEpoch(groupId) === startEpoch) {
-          this.setCacheEntry(groupId, freshState)
-        }
-        return this.cache.get(groupId) ?? freshState
-      }
-      // Transient/permission I/O failure (EACCES/EBUSY/EMFILE): never overwrite disk with empty state
-      console.warn(
-        `[LuckyGemini/MemoryStore] Failed reading memory file for ${groupId} (${code ?? 'IO_ERROR'}); entering read-only fallback:`,
-        err,
-      )
-      const safeFallback = createEmptyGroupState(groupId, groupName)
+    const readResult = await readJsonFileSafely<unknown>(filePath, 'MemoryStore', {
+      backupMode: 'move',
+    })
+
+    if (readResult.status === 'missing') {
+      const freshState = createEmptyGroupState(groupId, groupName)
       if (this.getScopeEpoch(groupId) === startEpoch) {
-        this.readOnlyGroups.add(groupId)
-        this.setCacheEntry(groupId, safeFallback)
+        this.setCacheEntry(groupId, freshState)
       }
-      return this.cache.get(groupId) ?? safeFallback
+      return this.cache.get(groupId) ?? freshState
     }
 
-    try {
-      const parsed = JSON.parse(rawContent) as unknown
-      const sanitizedResult = sanitizeGroupMemoryState(parsed, groupId, groupName)
+    if (readResult.status === 'ok') {
+      const sanitizedResult = sanitizeGroupMemoryState(readResult.data, groupId, groupName)
       if (sanitizedResult) {
         if (this.getScopeEpoch(groupId) !== startEpoch) {
           return this.cache.get(groupId) ?? sanitizedResult.state
@@ -389,20 +366,20 @@ export class MemoryStore {
         }
         return sanitizedResult.state
       }
-      throw new Error(`Invalid memory schema version or groupId for "${groupId}"`)
-    } catch (err) {
-      const backupPath = await this.backupCorruptedFile(filePath)
-      const protectedState = createEmptyGroupState(groupId, groupName)
-      if (this.getScopeEpoch(groupId) === startEpoch) {
-        this.readOnlyGroups.add(groupId)
-        this.setCacheEntry(groupId, protectedState)
-      }
+      // Valid JSON but wrong schema version / groupId: quarantine the file and enter read-only protection.
+      const backupPath = `${filePath}${CORRUPT_BACKUP_MARKER}${Date.now()}.bak`
+      await rename(filePath, backupPath).catch(() => {})
       console.warn(
-        `[LuckyGemini/MemoryStore] Corrupted memory file for ${groupId}; preserved backup at ${backupPath ?? 'in-place (rename failed)'} and switched group to read-only protection:`,
-        err,
+        `[LuckyGemini/MemoryStore] Invalid memory schema for ${groupId}; moved to ${backupPath} and switched to read-only protection`,
       )
-      return this.cache.get(groupId) ?? protectedState
     }
+
+    const protectedState = createEmptyGroupState(groupId, groupName)
+    if (this.getScopeEpoch(groupId) === startEpoch) {
+      this.readOnlyGroups.add(groupId)
+      this.setCacheEntry(groupId, protectedState)
+    }
+    return this.cache.get(groupId) ?? protectedState
   }
 
   /** Marks a group state as modified and schedules a debounced atomic flush. */
@@ -422,17 +399,17 @@ export class MemoryStore {
         ? Math.max(this.debounceMs, PASSIVE_STORE_DEBOUNCE_MS)
         : this.debounceMs
 
-    if (this.flushTimer && urgency === 'immediate' && this.flushTimerIsPassive) {
+    if (this.flushTimer && urgency === 'immediate' && this.isFlushTimerPassive) {
       clearTimeout(this.flushTimer)
       this.flushTimer = undefined
-      this.flushTimerIsPassive = false
+      this.isFlushTimerPassive = false
     }
 
     if (!this.flushTimer) {
-      this.flushTimerIsPassive = urgency === 'passive'
+      this.isFlushTimerPassive = urgency === 'passive'
       this.flushTimer = setTimeout(() => {
         this.flushTimer = undefined
-        this.flushTimerIsPassive = false
+        this.isFlushTimerPassive = false
         void this.flushAll().catch(() => {})
       }, targetDelay)
       this.flushTimer.unref?.()
@@ -479,7 +456,7 @@ export class MemoryStore {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
       this.flushTimer = undefined
-      this.flushTimerIsPassive = false
+      this.isFlushTimerPassive = false
     }
     const groupIds = new Set<string>([...this.dirtyGroups, ...this.writeChains.keys()])
     const failures: Array<{ groupId: string; error: unknown }> = []
@@ -498,10 +475,10 @@ export class MemoryStore {
 
     if (failures.length > 0) {
       if (this.dirtyGroups.size > 0 && this.debounceMs > 0 && !this.flushTimer) {
-        this.flushTimerIsPassive = false
+        this.isFlushTimerPassive = false
         this.flushTimer = setTimeout(() => {
           this.flushTimer = undefined
-          this.flushTimerIsPassive = false
+          this.isFlushTimerPassive = false
           void this.flushAll().catch(() => {})
         }, this.debounceMs)
         this.flushTimer.unref?.()
@@ -547,13 +524,13 @@ export class MemoryStore {
     let cursor = 0
 
     const readOneSummary = async (groupId: string): Promise<GroupMemorySummary> => {
-      const hot = this.cache.get(groupId)
-      if (hot) {
+      const cachedState = this.cache.get(groupId)
+      if (cachedState) {
         const summary: GroupMemorySummary = {
           groupId,
-          ...(hot.groupName ? { groupName: hot.groupName } : {}),
-          memories: hot.memories.length,
-          profiles: Object.keys(hot.profiles).length,
+          ...(cachedState.groupName ? { groupName: cachedState.groupName } : {}),
+          memories: cachedState.memories.length,
+          profiles: Object.keys(cachedState.profiles).length,
         }
         this.summaryIndex.set(groupId, summary)
         return summary
@@ -586,8 +563,8 @@ export class MemoryStore {
       { length: Math.min(SUMMARY_READ_CONCURRENCY, Math.max(1, groupIds.length)) },
       async () => {
         while (cursor < groupIds.length) {
-          const idx = cursor++
-          results[idx] = await readOneSummary(groupIds[idx])
+          const index = cursor++
+          results[index] = await readOneSummary(groupIds[index])
         }
       },
     )
@@ -628,15 +605,26 @@ export class MemoryStore {
    * Atomically replaces a group's (or global workspace's) state in cache and persists it to disk,
    * clearing any prior read-only protection flag on that scope.
    */
-  async replaceState(groupId: string, rawState: unknown, nowMs = Date.now()): Promise<GroupMemoryState> {
-    const sanitizedResult = sanitizeGroupMemoryState(
-      rawState,
-      groupId,
-      groupId === GLOBAL_MEMORY_SCOPE ? GLOBAL_WORKSPACE_LABEL : undefined,
-      nowMs,
-    )
-    if (!sanitizedResult) {
-      throw new Error(`Invalid memory state payload for "${groupId}"`)
+  async replaceState(
+    groupId: string,
+    rawState: unknown,
+    nowMs = Date.now(),
+    options: { isAlreadySanitized?: boolean } = {},
+  ): Promise<GroupMemoryState> {
+    let nextState: GroupMemoryState
+    if (options.isAlreadySanitized) {
+      nextState = rawState as GroupMemoryState
+    } else {
+      const sanitizedResult = sanitizeGroupMemoryState(
+        rawState,
+        groupId,
+        groupId === GLOBAL_MEMORY_SCOPE ? GLOBAL_WORKSPACE_LABEL : undefined,
+        nowMs,
+      )
+      if (!sanitizedResult) {
+        throw new Error(`Invalid memory state payload for "${groupId}"`)
+      }
+      nextState = sanitizedResult.state
     }
     this.bumpScopeEpoch(groupId)
     const pendingWrite = this.writeChains.get(groupId)
@@ -644,9 +632,9 @@ export class MemoryStore {
       await pendingWrite.catch(() => {})
     }
     this.readOnlyGroups.delete(groupId)
-    this.setCacheEntry(groupId, sanitizedResult.state)
+    this.setCacheEntry(groupId, nextState)
     this.dirtyGroups.add(groupId)
     await this.flushGroup(groupId)
-    return sanitizedResult.state
+    return nextState
   }
 }

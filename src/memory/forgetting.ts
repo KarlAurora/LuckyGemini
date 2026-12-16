@@ -1,9 +1,6 @@
-import { clamp, roundTo } from '../utils/math.js'
+import { clamp, MS_PER_DAY, MS_PER_HOUR, roundTo } from '../utils/math.js'
 import type { MemoryClarity, MemoryNode, MemorySystemConfig, MemoryType } from './types.js'
 
-const MS_PER_HOUR = 3_600_000
-const HOURS_PER_DAY = 24
-const DEFAULT_BASE_STABILITY_HOURS = 72
 const SUPERSEDED_STABILITY_FACTOR = 0.15
 const MIN_EFFECTIVE_RATE = 0.05
 const IMPORTANCE_BASE_FACTOR = 0.4
@@ -56,14 +53,12 @@ export function computeInitialStabilityHours(params: {
   emotionalArousal: number
   emotionalValence: number
 }): number {
-  const base = BASE_STABILITY_HOURS[params.type] ?? DEFAULT_BASE_STABILITY_HOURS
+  const base = BASE_STABILITY_HOURS[params.type]
   const clampedImportance = clamp(params.importance, 1, 10)
   const clampedArousal = clamp(params.emotionalArousal, 0, 1)
   const clampedValence = clamp(params.emotionalValence, -1, 1)
 
-  // Importance spans 0.565x (importance=1) up to 2.05x (importance=10)
   const importanceFactor = IMPORTANCE_BASE_FACTOR + clampedImportance * IMPORTANCE_SLOPE
-  // Emotionally vivid or strongly valenced memories consolidate deeper (amygdala modulation)
   const emotionFactor = 1 + clampedArousal * AROUSAL_WEIGHT + Math.abs(clampedValence) * VALENCE_WEIGHT
 
   return clamp(base * importanceFactor * emotionFactor, MIN_STABILITY_HOURS, MAX_STABILITY_HOURS)
@@ -81,8 +76,7 @@ export function computeRetrievability(
   if (memory.isPinned) return 1.0
   const safeNow = Number.isFinite(nowMs) ? nowMs : Date.now()
   const safeLastRecalled = Number.isFinite(memory.lastRecalledAt) ? memory.lastRecalledAt : safeNow
-  const elapsedMs = Math.max(0, safeNow - safeLastRecalled)
-  const elapsedHours = elapsedMs / MS_PER_HOUR
+  const elapsedHours = Math.max(0, safeNow - safeLastRecalled) / MS_PER_HOUR
 
   const rawStability =
     Number.isFinite(memory.stabilityHours) && memory.stabilityHours > 0
@@ -96,8 +90,7 @@ export function computeRetrievability(
   )
   const safeRateMultiplier = Number.isFinite(rateMultiplier) ? rateMultiplier : 1.0
   const effectiveRate = Math.max(MIN_EFFECTIVE_RATE, safeRateMultiplier)
-  const retrievability = Math.exp((-elapsedHours * effectiveRate) / effectiveStability)
-  return Number.isFinite(retrievability) ? clamp(retrievability, 0, 1) : 0
+  return Math.exp((-elapsedHours * effectiveRate) / effectiveStability)
 }
 
 /**
@@ -130,19 +123,15 @@ export function reinforceMemoryOnRecall(
 
   let growthFactor: number
   if (relativeInterval < IMMEDIATE_RECALL_INTERVAL_THRESHOLD) {
-    // Immediate re-mention in the same conversation: minimal spacing boost
     growthFactor = IMMEDIATE_RECALL_GROWTH
   } else if (prevRetrievability >= HIGH_RETRIEVABILITY_THRESHOLD) {
     growthFactor = HIGH_RETRIEVABILITY_GROWTH
   } else if (prevRetrievability >= OPTIMAL_SPACING_THRESHOLD) {
-    // Optimal spacing zone: strongest long-term stability gain
     growthFactor = OPTIMAL_SPACING_BASE_GROWTH + (1 - prevRetrievability) * OPTIMAL_SPACING_BONUS
   } else {
-    // Dormant cue reactivation (relearning / reconsolidation)
     growthFactor = DORMANT_REACTIVATION_GROWTH
   }
 
-  // Diminishing returns after many recalls
   const diminishing = 1 / (1 + memory.recallCount * RECALL_DIMINISHING_RATE)
   const appliedFactor = 1 + (growthFactor - 1) * Math.max(RECALL_DIMINISHING_FLOOR, diminishing)
 
@@ -180,7 +169,7 @@ export function computeEffectiveFamiliarity(
   lastSeenAt: number,
   nowMs: number,
 ): number {
-  const daysAbsent = Math.max(0, (nowMs - lastSeenAt) / (MS_PER_HOUR * HOURS_PER_DAY))
+  const daysAbsent = Math.max(0, (nowMs - lastSeenAt) / MS_PER_DAY)
   if (daysAbsent <= FAMILIARITY_GRACE_DAYS) return familiarity
   const excessDays = daysAbsent - FAMILIARITY_GRACE_DAYS
   const floor = familiarity * FAMILIARITY_FLOOR_RATIO

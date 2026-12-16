@@ -54,19 +54,16 @@ describe('Phase 3 pipeline, concurrency, stickers, affect & presence fixes', () 
       name: '开心1',
       tags: ['开心1'],
       bytes: Buffer.concat([TINY_PNG, Buffer.from([1])]),
-      mime: 'image/png',
     })
     const { entry: s2 } = await stickers.addFromBytes({
       name: '开心2',
       tags: ['开心2'],
       bytes: Buffer.concat([TINY_PNG, Buffer.from([2])]),
-      mime: 'image/png',
     })
     const { entry: s3 } = await stickers.addFromBytes({
       name: '开心3',
       tags: ['开心3'],
       bytes: Buffer.concat([TINY_PNG, Buffer.from([3])]),
-      mime: 'image/png',
     })
 
     const sendMessage = vi.fn(async () => [{ id: 'msg-1' }])

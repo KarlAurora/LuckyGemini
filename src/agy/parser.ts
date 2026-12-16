@@ -1,28 +1,32 @@
+import { parseFiniteNumber } from '../utils/math.js'
+import { extractFirstJsonObject } from '../utils/text.js'
 import type { AgyErrorKind, AgyModelInfo, AgyStreamEvent, AgyUsage } from './types.js'
 
 const THINK_OPEN = '<think>'
 const THINK_CLOSE = '</think>'
 
-const THINK_BLOCK_PATTERN = /^\s*<think>([\s\S]*?)<\/think>\s*/
-const FENCED_JSON_PATTERN = /```(?:json)?\s*([\s\S]*?)```/i
-const MODELS_HEADER_PATTERN = /^(fetching|loading|available|model\s+id|id(?:\s{2,}|\t|\s+)name\b|---|===)/i
-const MODEL_LINE_PATTERN = /^([a-zA-Z0-9._:/-]+)(?:\s+(.+))?$/
+const THINK_BLOCK_REGEX = /^\s*<think>([\s\S]*?)<\/think>\s*/
+const FENCED_JSON_REGEX = /```(?:json)?\s*([\s\S]*?)```/i
+const MODELS_HEADER_REGEX = /^(fetching|loading|available|model\s+id|id(?:\s{2,}|\t|\s+)name\b|---|===)/i
+const MODEL_LINE_REGEX = /^([a-zA-Z0-9._:/-]+)(?:\s+(.+))?$/
 
-const AUTH_ERROR_PATTERN =
+const AUTH_ERROR_REGEX =
   /auth(?:entication)?\s*required|not\s+authenticated|unauthenticated|please\s+log\s*in|\b(?:http\s*|status\s*[:=]?\s*|code\s*[:=]?\s*)?(?:401|403)\b/i
-const QUOTA_ERROR_PATTERN = /quota|exhausted|insufficient|credit|balance/i
-const RATE_LIMIT_ERROR_PATTERN =
+const QUOTA_ERROR_REGEX = /quota|exhausted|insufficient|credit|balance/i
+const RATE_LIMIT_ERROR_REGEX =
   /rate[\s_-]?limit|too\s+many\s+requests|\b(?:http\s*|status\s*[:=]?\s*|code\s*[:=]?\s*)?429\b/i
-const REQUEST_ERROR_PATTERN =
+const REQUEST_ERROR_REGEX =
   /unknown\s+model|invalid\s+model|model\s+not\s+found|invalid\s+flag|flag\s+provided/i
-const NETWORK_ERROR_PATTERN = /econnrefused|enotfound|network|connection\s+reset|tls|socket/i
+const NETWORK_ERROR_REGEX = /econnrefused|enotfound|network|connection\s+reset|tls|socket/i
 
 const ERROR_DETAIL_LIMIT = 240
 const SERVER_ERROR_DETAIL_LIMIT = 300
+const MAX_THINKING_FALLBACK_BUFFER_CHARS = 8192
 
 const IGNORED_STEP_TYPES = new Set(['user_input', 'tool_call', 'tool_result'])
 
-interface ParsedAgyJson {
+/** Normalized parsed output returned by `parseAgyJsonOutput` and stream-json collectors. */
+export interface ParsedAgyJson {
   text: string
   model: string
   conversationId?: string
@@ -34,8 +38,9 @@ interface ParsedAgyJson {
   raw: Record<string, unknown>
 }
 
-function splitThinkingBlock(content: string): { text: string; reasoning?: string } {
-  const match = content.match(THINK_BLOCK_PATTERN)
+/** Splits a leading `<think>...</think>` block off an assistant response string. */
+export function splitThinkingBlock(content: string): { text: string; reasoning?: string } {
+  const match = content.match(THINK_BLOCK_REGEX)
   if (!match) return { text: content }
   return {
     text: content.slice(match[0].length),
@@ -49,38 +54,37 @@ function splitThinkingBlock(content: string): { text: string; reasoning?: string
  */
 export class StreamThinkingFilter {
   private state: 'start' | 'thinking' | 'answer' = 'start'
-  private held = ''
+  private pendingBuffer = ''
   private thinkingFallbackBuffer = ''
-  private static readonly MAX_FALLBACK_BUFFER_CHARS = 8192
 
   /** Consumes the next streamed text chunk and returns any visible text ready to emit. */
   push(piece: string): string {
     if (!piece) return ''
     if (this.state === 'answer') return piece
-    this.held += piece
+    this.pendingBuffer += piece
     if (this.state === 'start') {
-      const head = this.held.trimStart()
+      const head = this.pendingBuffer.trimStart()
       if (head.length < THINK_OPEN.length && THINK_OPEN.startsWith(head)) return ''
       if (!head.startsWith(THINK_OPEN)) return this.release()
       this.state = 'thinking'
-      this.held = head.slice(THINK_OPEN.length)
+      this.pendingBuffer = head.slice(THINK_OPEN.length)
     }
-    const closeIndex = this.held.indexOf(THINK_CLOSE)
+    const closeIndex = this.pendingBuffer.indexOf(THINK_CLOSE)
     if (closeIndex < 0) {
-      if (this.thinkingFallbackBuffer.length < StreamThinkingFilter.MAX_FALLBACK_BUFFER_CHARS) {
-        this.thinkingFallbackBuffer += this.held.slice(
+      if (this.thinkingFallbackBuffer.length < MAX_THINKING_FALLBACK_BUFFER_CHARS) {
+        this.thinkingFallbackBuffer += this.pendingBuffer.slice(
           0,
-          Math.max(0, this.held.length - (THINK_CLOSE.length - 1)),
+          Math.max(0, this.pendingBuffer.length - (THINK_CLOSE.length - 1)),
         )
       }
       // Retain only the last `THINK_CLOSE.length - 1` chars so a `</think>` tag
       // split across chunk boundaries is still detected without unbounded buffering.
-      this.held = this.held.slice(-(THINK_CLOSE.length - 1))
+      this.pendingBuffer = this.pendingBuffer.slice(-(THINK_CLOSE.length - 1))
       return ''
     }
-    const remainingText = this.held.slice(closeIndex + THINK_CLOSE.length).trimStart()
+    const remainingText = this.pendingBuffer.slice(closeIndex + THINK_CLOSE.length).trimStart()
     this.state = 'answer'
-    this.held = ''
+    this.pendingBuffer = ''
     this.thinkingFallbackBuffer = ''
     return remainingText
   }
@@ -92,9 +96,9 @@ export class StreamThinkingFilter {
   flush(): string {
     if (this.state === 'start') return this.release()
     if (this.state === 'thinking') {
-      const recovered = (this.thinkingFallbackBuffer + this.held).trim()
+      const recovered = (this.thinkingFallbackBuffer + this.pendingBuffer).trim()
       this.state = 'answer'
-      this.held = ''
+      this.pendingBuffer = ''
       this.thinkingFallbackBuffer = ''
       return recovered
     }
@@ -102,20 +106,12 @@ export class StreamThinkingFilter {
   }
 
   private release(): string {
-    const released = this.held
+    const released = this.pendingBuffer
     this.state = 'answer'
-    this.held = ''
+    this.pendingBuffer = ''
     this.thinkingFallbackBuffer = ''
     return released
   }
-}
-
-function parseNumber(value: unknown): number | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
-    return Number(value)
-  }
-  return undefined
 }
 
 function parsePlainObject(value: unknown): Record<string, unknown> | undefined {
@@ -128,11 +124,13 @@ function parsePlainObject(value: unknown): Record<string, unknown> | undefined {
 function extractUsage(rawUsage: unknown): AgyUsage | undefined {
   const usageObj = parsePlainObject(rawUsage)
   if (!usageObj) return undefined
-  const input = parseNumber(usageObj.input_tokens ?? usageObj.prompt_tokens ?? usageObj.input)
-  const output = parseNumber(usageObj.output_tokens ?? usageObj.completion_tokens ?? usageObj.output)
-  const thinking = parseNumber(usageObj.thinking_tokens ?? usageObj.reasoning_tokens)
-  const cacheRead = parseNumber(usageObj.cache_read_tokens ?? usageObj.cached_tokens)
-  const total = parseNumber(usageObj.total_tokens ?? usageObj.total)
+  const input = parseFiniteNumber(usageObj.input_tokens ?? usageObj.prompt_tokens ?? usageObj.input)
+  const output = parseFiniteNumber(
+    usageObj.output_tokens ?? usageObj.completion_tokens ?? usageObj.output,
+  )
+  const thinking = parseFiniteNumber(usageObj.thinking_tokens ?? usageObj.reasoning_tokens)
+  const cacheRead = parseFiniteNumber(usageObj.cache_read_tokens ?? usageObj.cached_tokens)
+  const total = parseFiniteNumber(usageObj.total_tokens ?? usageObj.total)
   if (input === undefined && output === undefined && total === undefined) return undefined
   return {
     input: input ?? 0,
@@ -149,18 +147,14 @@ function tryParseJsonObject(text: string): Record<string, unknown> | undefined {
   try {
     return parsePlainObject(JSON.parse(trimmed))
   } catch {
-    // Fallback: locate the outermost JSON object if diagnostic text was prefixed/suffixed
-    const firstBrace = trimmed.indexOf('{')
-    const lastBrace = trimmed.lastIndexOf('}')
-    if (firstBrace >= 0 && lastBrace > firstBrace) {
-      try {
-        return parsePlainObject(JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)))
-      } catch {
-        return undefined
-      }
+    const candidate = extractFirstJsonObject(trimmed)
+    if (!candidate) return undefined
+    try {
+      return parsePlainObject(JSON.parse(candidate))
+    } catch {
+      return undefined
     }
   }
-  return undefined
 }
 
 function extractTextFromField(value: unknown): string | undefined {
@@ -196,22 +190,20 @@ function extractSessionId(
   primary: Record<string, unknown>,
   secondary?: Record<string, unknown>,
 ): string | undefined {
-  if (typeof primary.conversation_id === 'string' && primary.conversation_id) {
-    return primary.conversation_id
-  }
-  if (typeof primary.session_id === 'string' && primary.session_id) {
-    return primary.session_id
-  }
-  if (secondary && typeof secondary.conversation_id === 'string' && secondary.conversation_id) {
-    return secondary.conversation_id
-  }
-  if (secondary && typeof secondary.session_id === 'string' && secondary.session_id) {
-    return secondary.session_id
+  for (const source of [primary, secondary]) {
+    if (!source) continue
+    if (typeof source.conversation_id === 'string' && source.conversation_id) {
+      return source.conversation_id
+    }
+    if (typeof source.session_id === 'string' && source.session_id) {
+      return source.session_id
+    }
   }
   return undefined
 }
 
-function tryParseStructuredFromText(text: string): unknown {
+/** Attempts to parse a JSON object/array directly or inside a fenced Markdown block. */
+export function tryParseStructuredFromText(text: string): unknown {
   const trimmed = text.trim()
   if (!trimmed) return undefined
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
@@ -221,7 +213,7 @@ function tryParseStructuredFromText(text: string): unknown {
       return undefined
     }
   }
-  const fenced = trimmed.match(FENCED_JSON_PATTERN)
+  const fenced = trimmed.match(FENCED_JSON_REGEX)
   if (fenced) {
     try {
       return JSON.parse(fenced[1].trim())
@@ -431,7 +423,7 @@ export function parseAgyModelsOutput(stdout: string): AgyModelInfo[] {
 
   for (const rawLine of stdout.split(/\r?\n/)) {
     const line = rawLine.trim()
-    if (!line || MODELS_HEADER_PATTERN.test(line)) continue
+    if (!line || MODELS_HEADER_REGEX.test(line)) continue
 
     let modelId = ''
     let label = ''
@@ -440,7 +432,7 @@ export function parseAgyModelsOutput(stdout: string): AgyModelInfo[] {
       modelId = first.trim()
       label = rest.join(' ').trim() || modelId
     } else {
-      const match = line.match(MODEL_LINE_PATTERN)
+      const match = line.match(MODEL_LINE_REGEX)
       if (!match) continue
       modelId = match[1].trim()
       label = (match[2] ?? modelId).trim()
@@ -484,31 +476,31 @@ export function classifyAgyError(params: {
     parsedStdoutObj && typeof parsedStdoutObj.error === 'string' ? parsedStdoutObj.error.trim() : ''
   const primaryErrorText = [stderrText, stdoutErrorText].filter(Boolean).join('\n')
   const combined = primaryErrorText || params.stdout.trim()
-  if (AUTH_ERROR_PATTERN.test(combined)) {
+  if (AUTH_ERROR_REGEX.test(combined)) {
     return {
       kind: 'auth',
       message: `agy-cli is not authenticated. Run \`agy\` interactively once to sign in. Details: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
-  if (QUOTA_ERROR_PATTERN.test(combined)) {
+  if (QUOTA_ERROR_REGEX.test(combined)) {
     return {
       kind: 'quota',
       message: `agy-cli quota exhausted: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
-  if (RATE_LIMIT_ERROR_PATTERN.test(combined)) {
+  if (RATE_LIMIT_ERROR_REGEX.test(combined)) {
     return {
       kind: 'rate-limit',
       message: `agy-cli rate limited: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
-  if (REQUEST_ERROR_PATTERN.test(combined)) {
+  if (REQUEST_ERROR_REGEX.test(combined)) {
     return {
       kind: 'request',
       message: `agy-cli rejected the request: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,
     }
   }
-  if (NETWORK_ERROR_PATTERN.test(combined)) {
+  if (NETWORK_ERROR_REGEX.test(combined)) {
     return {
       kind: 'network',
       message: `agy-cli network error: ${combined.slice(0, ERROR_DETAIL_LIMIT)}`,

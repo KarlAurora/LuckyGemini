@@ -1,9 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { sniffMimeAndExt } from '../media/staging.js'
 import { mergeUniqueStrings, normalizeStringList } from '../utils/collections.js'
 import { atomicWriteFile, readJsonFileSafely } from '../utils/fs.js'
+import { BYTES_PER_MB } from '../utils/math.js'
+
+/** Default maximum number of auto-collected stickers retained before LRU eviction. */
+export const DEFAULT_MAX_COLLECTED_STICKERS = 80
 
 const STICKERS_SUBDIR = 'stickers'
 const STICKER_INDEX_FILENAME = 'index.json'
@@ -13,10 +17,11 @@ const MAX_STICKER_TAGS = 12
 const MAX_STICKER_NAME_CHARS = 40
 const MAX_STICKER_EMOTION_CHARS = 20
 const MAX_STICKER_DESCRIPTION_CHARS = 120
-const DEFAULT_MAX_COLLECTED_STICKERS = 80
 const DEFAULT_CATALOG_MAX_ITEMS = 24
 const DEFAULT_STICKER_EMOTION = '通用'
-const SAFE_STICKER_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(?:png|jpg|gif|webp|bmp)$/
+const DEFAULT_MAX_IMPORT_STICKER_BYTES = 8 * BYTES_PER_MB
+const SAFE_STICKER_FILENAME_REGEX = /^[a-zA-Z0-9_-]+\.(?:png|jpg|gif|webp|bmp)$/
+const VALID_STICKER_ID_REGEX = /^[a-zA-Z0-9_-]{3,40}$/
 
 /** Strict raster image MIME types permitted for stored stickers (prevents SVG/HTML XSS on WebUI origin). */
 export const ALLOWED_STICKER_MIMES = new Set<string>([
@@ -37,7 +42,7 @@ export function sniffStrictStickerRaster(
 }
 
 function isSafeStickerFilename(filename: unknown): filename is string {
-  return typeof filename === 'string' && SAFE_STICKER_FILENAME_RE.test(filename)
+  return typeof filename === 'string' && SAFE_STICKER_FILENAME_REGEX.test(filename)
 }
 
 const STICKER_MATCH_WEIGHTS = {
@@ -50,6 +55,7 @@ const STICKER_MATCH_WEIGHTS = {
   descriptionMatch: 3,
 } as const
 
+/** Stored sticker metadata record persisted in `stickers/index.json`. */
 export interface StickerEntry {
   id: string
   filename: string
@@ -136,6 +142,17 @@ export class StickerManager {
         : async () => join(baseDir, STICKERS_SUBDIR)
   }
 
+  /** Whether the sticker store is locked read-only due to a corrupted/unreadable `index.json`. */
+  get isReadOnlyMode(): boolean {
+    return this.isReadOnly
+  }
+
+  private assertWritable(): void {
+    if (this.isReadOnly) {
+      throw new Error('表情包索引文件已损坏并进入只读保护模式，请先通过迁移恢复或修复 index.json')
+    }
+  }
+
   private rebuildIndexes(): void {
     this.byId.clear()
     this.bySha256.clear()
@@ -162,35 +179,24 @@ export class StickerManager {
 
   private async ensureLoaded(): Promise<void> {
     if (this.isLoaded) return
-    // Memoize the cold-start load promise so concurrent callers do not clobber each other;
-    // clear the memoized promise on failure so transient disk errors never permanently poison replies.
     if (!this.loadPromise) {
       this.loadPromise = (async () => {
         try {
           const dir = await this.ensureDir()
           const indexPath = join(dir, STICKER_INDEX_FILENAME)
           const readResult = await readJsonFileSafely<StickerIndexFile>(indexPath, 'StickerManager')
-          if (readResult.status === 'ok') {
-            const parsed = readResult.data
-            if (parsed && Array.isArray(parsed.stickers)) {
-              this.stickers = parsed.stickers.filter(
-                (entry) =>
-                  entry &&
-                  typeof entry.id === 'string' &&
-                  isSafeStickerFilename(entry.filename) &&
-                  ALLOWED_STICKER_MIMES.has(entry.mime),
-              )
-              this.isReadOnly = false
-            } else {
-              this.stickers = []
-              this.isReadOnly = true
-            }
-          } else if (readResult.status === 'missing') {
-            this.stickers = []
+          if (readResult.status === 'ok' && Array.isArray(readResult.data?.stickers)) {
+            this.stickers = readResult.data.stickers.filter(
+              (entry) =>
+                entry &&
+                typeof entry.id === 'string' &&
+                isSafeStickerFilename(entry.filename) &&
+                ALLOWED_STICKER_MIMES.has(entry.mime),
+            )
             this.isReadOnly = false
           } else {
             this.stickers = []
-            this.isReadOnly = true
+            this.isReadOnly = readResult.status !== 'missing'
           }
           this.rebuildIndexes()
           this.isLoaded = true
@@ -253,12 +259,13 @@ export class StickerManager {
     tags?: string[]
     emotion?: string
     description?: string
-    mime?: string
     source?: 'manual' | 'collected'
     maxStickers?: number
   }): Promise<{ entry: StickerEntry; deduplicated: boolean }> {
     return this.runSerialized(async () => {
       await this.ensureLoaded()
+      this.assertWritable()
+
       const sha256 = createHash('sha256').update(params.bytes).digest('hex')
       const existing = this.bySha256.get(sha256)
       if (existing) {
@@ -278,7 +285,7 @@ export class StickerManager {
       const { mime, ext } = detected
       const id = `${STICKER_ID_PREFIX}${randomUUID().slice(0, STICKER_ID_RANDOM_CHARS)}`
       const filename = `${id}${ext}`
-      await writeFile(join(dir, filename), params.bytes)
+      await atomicWriteFile(join(dir, filename), params.bytes)
 
       const cleanTags = normalizeStickerTags(params.tags)
       const entry: StickerEntry = {
@@ -311,41 +318,12 @@ export class StickerManager {
   }
 
   /**
-   * Updates mutable metadata fields (`name`, `tags`, `emotion`, `description`) of an existing sticker.
-   */
-  async updateMetadata(
-    id: string,
-    patch: Partial<Pick<StickerEntry, 'name' | 'tags' | 'emotion' | 'description'>>,
-  ): Promise<StickerEntry | undefined> {
-    return this.runSerialized(async () => {
-      await this.ensureLoaded()
-      const entry = this.byId.get(id)
-      if (!entry) return undefined
-
-      if (typeof patch.name === 'string' && patch.name.trim()) {
-        entry.name = patch.name.trim().slice(0, MAX_STICKER_NAME_CHARS)
-      }
-      if (Array.isArray(patch.tags)) {
-        entry.tags = normalizeStickerTags(patch.tags)
-      }
-      if (typeof patch.emotion === 'string') {
-        entry.emotion = patch.emotion.trim().slice(0, MAX_STICKER_EMOTION_CHARS) || DEFAULT_STICKER_EMOTION
-      }
-      if (typeof patch.description === 'string') {
-        entry.description = patch.description.trim().slice(0, MAX_STICKER_DESCRIPTION_CHARS)
-      }
-      this.catalogPromptCache.clear()
-      await this.persistIndex()
-      return entry
-    })
-  }
-
-  /**
    * Deletes a sticker by ID from both the index and disk.
    */
   async remove(id: string): Promise<boolean> {
     return this.runSerialized(async () => {
       await this.ensureLoaded()
+      this.assertWritable()
       const stickerIndex = this.stickers.findIndex((sticker) => sticker.id === id)
       if (stickerIndex < 0) return false
       const [removed] = this.stickers.splice(stickerIndex, 1)
@@ -413,27 +391,21 @@ export class StickerManager {
   }
 
   /**
-   * Increments usage count for a sticker and persists the updated index.
-   */
-  async recordUsage(id: string): Promise<void> {
-    await this.recordUsageBatch([id])
-  }
-
-  /**
    * Increments usage counts for one or more stickers and persists the index once.
    */
   async recordUsageBatch(ids: string[]): Promise<void> {
     if (ids.length === 0) return
     await this.runSerialized(async () => {
       await this.ensureLoaded()
-      let updated = false
+      if (this.isReadOnly) return
+      let hasUpdated = false
       for (const id of ids) {
         const entry = this.byId.get(id)
         if (!entry) continue
         entry.usageCount++
-        updated = true
+        hasUpdated = true
       }
-      if (updated) {
+      if (hasUpdated) {
         this.catalogPromptCache.clear()
         await this.persistIndex()
       }
@@ -494,11 +466,14 @@ export class StickerManager {
   async importSnapshot(
     items: Array<{ entry?: Partial<StickerEntry>; dataBase64?: string }>,
     mode: 'replace' | 'merge',
-    maxBytesPerSticker = 8 * 1024 * 1024,
+    maxBytesPerSticker = DEFAULT_MAX_IMPORT_STICKER_BYTES,
   ): Promise<{ imported: number; deduplicated: number; skipped: number }> {
     return this.runSerialized(async () => {
       await this.ensureLoaded()
       await this.writeChain.catch(() => {})
+      if (mode === 'merge') {
+        this.assertWritable()
+      }
       const dir = await this.ensureDir()
 
       if (mode === 'replace') {
@@ -552,7 +527,7 @@ export class StickerManager {
         const { mime, ext } = detected
 
         const candidateId =
-          typeof rawEntry.id === 'string' && /^[a-zA-Z0-9_-]{3,40}$/.test(rawEntry.id)
+          typeof rawEntry.id === 'string' && VALID_STICKER_ID_REGEX.test(rawEntry.id)
             ? rawEntry.id
             : `${STICKER_ID_PREFIX}${randomUUID().slice(0, STICKER_ID_RANDOM_CHARS)}`
         const id = usedIds.has(candidateId)
@@ -561,7 +536,7 @@ export class StickerManager {
         usedIds.add(id)
 
         const filename = `${id}${ext}`
-        await writeFile(join(dir, filename), bytes)
+        await atomicWriteFile(join(dir, filename), bytes)
 
         const entry: StickerEntry = {
           id,

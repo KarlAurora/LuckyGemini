@@ -3,10 +3,10 @@ import { handleAssetRoutes } from './routes/asset-routes.js'
 import {
   AI_PROVIDER_TEST_PREVIEW_LEN,
   PayloadTooLargeError,
+  createJsonErrorResponse,
+  createJsonOkResponse,
   handleDiscoverModels,
   handleHealthTest,
-  jsonErr,
-  jsonOk,
   type LuckyGeminiWebUiDeps,
 } from './routes/common.js'
 import { handleMemoryRoutes } from './routes/memory-routes.js'
@@ -30,7 +30,7 @@ export function createAiProviderWebUiHandler(provider: AgyAiProviderService) {
 
         if (path === '/api/aiprovider/ais' && request.method === 'GET') {
           const ais = provider.list().map((ai) => ({ ...ai, ...provider.stats.get(ai.name) }))
-          return jsonOk({ default: provider.defaultName(), ais })
+          return createJsonOkResponse({ default: provider.defaultName(), ais })
         }
 
         if (path === '/api/aiprovider/models' && request.method === 'POST') {
@@ -43,12 +43,12 @@ export function createAiProviderWebUiHandler(provider: AgyAiProviderService) {
           })
         }
 
-        return jsonErr('not found', 404)
+        return createJsonErrorResponse('not found', 404)
       } catch (error) {
         if (error instanceof PayloadTooLargeError) {
-          return jsonErr(error.message, 413)
+          return createJsonErrorResponse(error.message, 413)
         }
-        return jsonErr('internal server error', 500)
+        return createJsonErrorResponse('internal server error', 500)
       }
     },
   }
@@ -73,12 +73,12 @@ export function createLuckyGeminiWebUiHandler(deps: LuckyGeminiWebUiDeps) {
           (await handleStickerRoutes(path, request, deps)) ??
           (await handleMigrationRoutes(path, url, request, deps))
 
-        return response ?? jsonErr('not found', 404)
+        return response ?? createJsonErrorResponse('not found', 404)
       } catch (error) {
         if (error instanceof PayloadTooLargeError) {
-          return jsonErr(error.message, 413)
+          return createJsonErrorResponse(error.message, 413)
         }
-        return jsonErr('internal server error', 500)
+        return createJsonErrorResponse('internal server error', 500)
       }
     },
   }

@@ -1,20 +1,23 @@
 import type { Bot, Session } from '@luckylillia/plugin-sdk'
 import type { UserIdentity, WorkingMessage } from '../memory/types.js'
-import { unwrapOneBotPayload } from '../utils/collections.js'
+import { setBoundedMapEntry, unwrapOneBotPayload } from '../utils/collections.js'
+import { MS_PER_MINUTE } from '../utils/math.js'
 import { getQQInternal } from './platform.js'
 
-const IDENTITY_CACHE_TTL_MS = 5 * 60_000
+const IDENTITY_CACHE_TTL_MS = 5 * MS_PER_MINUTE
 const MAX_IDENTITY_CACHE_SIZE = 500
 const DEFAULT_MEMBER_DISPLAY_NAME = '群友'
 const DIRECT_CACHE_KEY_PREFIX = '__direct__'
 const LEADING_AT_REGEX = /^@/
 const USER_ID_PREFIX_REGEX = /^(?:qq|uid|user_id|userid|user|uin)\s*[:：]\s*/i
+const IDENTITY_NEWLINE_REGEX = /[\r\n]+/g
+const IDENTITY_CONTROL_TAG_REGEX = /\[\[[^\]]*\]\]/g
 
 interface CachedIdentityEntry {
   identity: UserIdentity
   updatedAt: number
   /** Records that a remote guild member lookup already ran for this scope (negative cache for empty group card). */
-  groupLookupAttempted?: boolean
+  hasAttemptedGroupLookup?: boolean
 }
 
 const identityCache = new Map<string, CachedIdentityEntry>()
@@ -26,16 +29,16 @@ export function clearIdentityCache(): void {
   identityCache.clear()
 }
 
-const IDENTITY_NEWLINE_RE = /[\r\n]+/g
-const IDENTITY_CONTROL_TAG_RE = /\[\[[^\]]*\]\]/g
-
 /**
  * Normalizes an arbitrary identity field value into a single-line trimmed string
  * with inline `[[...]]` control directives stripped (empty string for nullish values).
  */
 export function cleanIdentityString(value: unknown): string {
   if (value === undefined || value === null) return ''
-  return String(value).replace(IDENTITY_NEWLINE_RE, ' ').replace(IDENTITY_CONTROL_TAG_RE, '').trim()
+  return String(value)
+    .replace(IDENTITY_NEWLINE_REGEX, ' ')
+    .replace(IDENTITY_CONTROL_TAG_REGEX, '')
+    .trim()
 }
 
 /**
@@ -175,25 +178,25 @@ function rememberCachedIdentity(
   guildId: string | undefined,
   identity: UserIdentity,
   nowMs = Date.now(),
-  groupLookupAttempted = false,
+  hasAttemptedGroupLookup = false,
 ): void {
   if (!identity.userId) return
   const key = makeCacheKey(guildId, identity.userId)
   const existing = identityCache.get(key)
-  // Only evict the oldest entry when inserting a new key at capacity.
-  if (!existing && identityCache.size >= MAX_IDENTITY_CACHE_SIZE) {
-    const oldestKey = identityCache.keys().next().value
-    if (oldestKey) identityCache.delete(oldestKey)
-  }
-  identityCache.set(key, {
-    identity: {
-      userId: identity.userId,
-      userNick: identity.userNick,
-      groupNick: guildId ? identity.groupNick : '',
+  setBoundedMapEntry(
+    identityCache,
+    key,
+    {
+      identity: {
+        userId: identity.userId,
+        userNick: identity.userNick,
+        groupNick: guildId ? identity.groupNick : '',
+      },
+      updatedAt: nowMs,
+      hasAttemptedGroupLookup: hasAttemptedGroupLookup || existing?.hasAttemptedGroupLookup || false,
     },
-    updatedAt: nowMs,
-    groupLookupAttempted: groupLookupAttempted || existing?.groupLookupAttempted || false,
-  })
+    MAX_IDENTITY_CACHE_SIZE,
+  )
 }
 
 function getCachedIdentityEntry(
@@ -313,7 +316,7 @@ export async function resolveBotUserIdentity(params: {
 
   // Respect negative cache: if a remote lookup already ran for this guild member within TTL
   // (e.g. a member who simply has no group card), do not hammer remote RPCs on every poke.
-  const hasAttemptedGroupLookup = Boolean(cachedEntry?.groupLookupAttempted)
+  const hasAttemptedGroupLookup = Boolean(cachedEntry?.hasAttemptedGroupLookup)
   const needsGroupLookup = Boolean(guildId) && !groupNick && !hasAttemptedGroupLookup
   const shouldLookupRemote =
     params.allowRemoteLookup !== false && (!userNick || needsGroupLookup)
@@ -363,21 +366,20 @@ export async function resolveSessionIdentity(
     ((rawSender !== undefined && 'card' in rawSender) ||
       (session.event.member !== undefined && 'nick' in session.event.member))
 
-  const cached = getCachedIdentity(guildId, baseIdentity.userId, nowMs)
-  const hasUserNickChanged = Boolean(
-    baseIdentity.userNick && cached?.userNick && baseIdentity.userNick !== cached.userNick,
-  )
+  const cachedEntry = getCachedIdentityEntry(guildId, baseIdentity.userId, nowMs)
+  const cached = cachedEntry?.identity
+  const hasAttemptedGroupLookup = Boolean(cachedEntry?.hasAttemptedGroupLookup)
+
   let userNick = baseIdentity.userNick || cached?.userNick || ''
+  // Keep cached `groupNick` even when a member changes their global QQ `userNick`;
+  // only clear it when the incoming platform payload explicitly carries an empty group card.
   let groupNick = !guildId
     ? ''
-    : baseIdentity.groupNick ||
-      (hasExplicitEmptyGroupNick || hasUserNickChanged ? '' : cached?.groupNick || '')
+    : baseIdentity.groupNick || (hasExplicitEmptyGroupNick ? '' : cached?.groupNick || '')
 
-  // Only attempt remote lookup when we actually missed userNick or (non-explicitly-empty) groupNick
+  const needsGroupLookup = Boolean(guildId) && !groupNick && !hasExplicitEmptyGroupNick && !hasAttemptedGroupLookup
   const shouldLookupRemote =
-    options.allowRemoteLookup !== false &&
-    (!cached || hasUserNickChanged) &&
-    (!userNick || (Boolean(guildId) && !groupNick && !hasExplicitEmptyGroupNick))
+    options.allowRemoteLookup !== false && (!userNick || needsGroupLookup)
 
   if (shouldLookupRemote) {
     const lookedUp = await lookupRemoteUserIdentity({
@@ -397,7 +399,12 @@ export async function resolveSessionIdentity(
     userNick,
     groupNick,
   }
-  rememberCachedIdentity(guildId, resolved, nowMs)
+  rememberCachedIdentity(
+    guildId,
+    resolved,
+    nowMs,
+    Boolean(guildId) && (shouldLookupRemote || hasExplicitEmptyGroupNick || hasAttemptedGroupLookup),
+  )
   return resolved
 }
 

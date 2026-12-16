@@ -1,10 +1,14 @@
 import type { Bot } from '@luckylillia/plugin-sdk'
 import type { WorkingMessage } from '../memory/types.js'
-import { clamp, roundTo } from '../utils/math.js'
+import {
+  clamp,
+  MS_PER_DAY,
+  MS_PER_HOUR,
+  MS_PER_MINUTE,
+  MS_PER_SECOND,
+  roundTo,
+} from '../utils/math.js'
 
-const MS_PER_SECOND = 1_000
-const MS_PER_MINUTE = 60_000
-const MS_PER_HOUR = 3_600_000
 const HOURS_PER_DAY = 24
 const MINUTES_PER_HOUR = 60
 const SUNDAY_DAY_INDEX = 0
@@ -18,9 +22,13 @@ const MIN_AFFECT_MULTIPLIER = 0.1
 const MAX_AFFECT_MULTIPLIER = 3.0
 const CLOCK_SKEW_TOLERANCE_MS = 5_000
 const MIN_LURK_TICK_INTERVAL_SEC = 15
+const MAX_PRESENCE_GROUPS = 500
+const STALE_LURKING_EVICT_MS = 7 * MS_PER_DAY
 
+/** Current group presence activity state (`lurking` vs `active`). */
 export type GroupPresenceMode = 'lurking' | 'active'
 
+/** Circadian activity curve preset governing time-of-day and weekly scan frequency. */
 export type CircadianProfile = 'normal' | 'night_owl' | 'student' | 'uniform'
 
 /**
@@ -59,6 +67,7 @@ export interface PresenceConfig {
   activeMaxSilentScans: number
 }
 
+/** Default settings for `GroupPresenceManager` and `config.presence`. */
 export const DEFAULT_PRESENCE_CONFIG: PresenceConfig = {
   enabled: true,
   lurkTickIntervalSec: 120,
@@ -161,21 +170,18 @@ export interface LurkTickCandidate {
  * Smoothly interpolated by minute within each hour.
  */
 const HOURLY_CURVES: Record<Exclude<CircadianProfile, 'uniform'>, readonly number[]> = {
-  // Typical office worker / daily rhythm: deep sleep 2-5am, lunch spike 12-13, evening prime 19-22
   normal: [
     0.55, 0.28, 0.1, 0.05, 0.05, 0.08, // 00..05
     0.18, 0.48, 0.78, 0.85, 0.65, 0.72, // 06..11
     1.28, 1.22, 0.8, 0.75, 0.85, 1.05, // 12..17
     1.25, 1.45, 1.58, 1.62, 1.4, 0.95, // 18..23
   ],
-  // Night owl: active late night 21-02, sleeps through morning 04-11
   night_owl: [
     1.45, 1.25, 0.85, 0.35, 0.12, 0.06, // 00..05
     0.05, 0.06, 0.1, 0.22, 0.45, 0.75, // 06..11
     0.95, 1.05, 0.95, 0.9, 0.95, 1.05, // 12..17
     1.15, 1.3, 1.45, 1.6, 1.68, 1.6, // 18..23
   ],
-  // Student rhythm: quieter during morning/afternoon classes, lively at lunch, late afternoon & late night
   student: [
     0.85, 0.45, 0.15, 0.06, 0.05, 0.06, // 00..05
     0.12, 0.4, 0.55, 0.45, 0.48, 0.75, // 06..11
@@ -188,13 +194,14 @@ const HOURLY_CURVES: Record<Exclude<CircadianProfile, 'uniform'>, readonly numbe
  * Day-of-week chatting frequency multipliers (`0 = Sun .. 6 = Sat`).
  */
 const WEEKDAY_MULTIPLIERS: Record<Exclude<CircadianProfile, 'uniform'>, readonly number[]> = {
-  //              Sun   Mon   Tue   Wed   Thu   Fri   Sat
-  normal:      [ 1.25, 0.85, 0.9,  0.95, 1.0,  1.15, 1.35 ],
-  night_owl:   [ 1.2,  0.9,  0.92, 0.95, 1.02, 1.22, 1.38 ],
-  student:     [ 1.3,  0.88, 0.9,  0.95, 1.0,  1.2,  1.4  ],
+  normal:    [1.25, 0.85, 0.9,  0.95, 1.0,  1.15, 1.35],
+  night_owl: [1.2,  0.9,  0.92, 0.95, 1.02, 1.22, 1.38],
+  student:   [1.3,  0.88, 0.9,  0.95, 1.0,  1.2,  1.4],
 }
 
-function getLastActivityAt(record: Pick<GroupPresenceRecord, 'enteredActiveAt' | 'lastGroupMessageAt'>): number {
+function getLastActivityAt(
+  record: Pick<GroupPresenceRecord, 'enteredActiveAt' | 'lastGroupMessageAt'>,
+): number {
   return Math.max(record.enteredActiveAt ?? 0, record.lastGroupMessageAt)
 }
 
@@ -220,13 +227,11 @@ export function computeWeekdayMultiplier(date: Date, profile: CircadianProfile =
   const table = WEEKDAY_MULTIPLIERS[profile] ?? WEEKDAY_MULTIPLIERS.normal
   const dayOfWeek = date.getDay()
   const hour = date.getHours()
-  let multiplier = table[dayOfWeek] ?? 1.0
+  let multiplier = table[dayOfWeek]
 
-  // Friday evening (18:00+) feels like the start of the weekend
   if (dayOfWeek === FRIDAY_DAY_INDEX && hour >= FRIDAY_EVENING_START_HOUR) {
     multiplier += FRIDAY_EVENING_BOOST
   }
-  // Sunday late night (22:00+) slightly winds down for Monday
   if (dayOfWeek === SUNDAY_DAY_INDEX && hour >= SUNDAY_LATE_START_HOUR) {
     multiplier -= SUNDAY_LATE_PENALTY
   }
@@ -243,10 +248,9 @@ export function computeBoredomMultiplier(
   hoursSinceActive: number,
   config: Pick<PresenceConfig, 'lurkBoredomGrowthHours' | 'lurkBoredomMaxMultiplier'>,
 ): number {
-  const maxMultiplier = Math.max(1, config.lurkBoredomMaxMultiplier)
+  const maxMultiplier = config.lurkBoredomMaxMultiplier
   if (maxMultiplier <= 1 || hoursSinceActive <= 0) return 1.0
   const tauHours = Math.max(MIN_BOREDOM_TAU_HOURS, config.lurkBoredomGrowthHours)
-  // `1 - exp(-h/tau)` is strictly in `(0, 1)`, so the result is naturally bounded by `maxMultiplier`.
   const multiplier = 1 + (maxMultiplier - 1) * (1 - Math.exp(-hoursSinceActive / tauHours))
   return roundTo(multiplier, 3)
 }
@@ -303,18 +307,16 @@ export function selectLurkShortContext(
   const windowStartMs = nowMs - windowMs
   const maxTimestampMs = nowMs + CLOCK_SKEW_TOLERANCE_MS
 
-  const recentMessages = messages.filter((message) => {
-    if (message.timestamp > maxTimestampMs) return false
-    if (message.timestamp < windowStartMs) return false
-    // Strictly after `lastScanAt` prevents re-scanning already-seen messages when `lastScanAt > 0`.
-    return lastScanAt <= 0 || message.timestamp > lastScanAt
-  })
-  if (recentMessages.length <= maxMessages) return recentMessages
-  return recentMessages.slice(-maxMessages)
+  const recentMessages = messages.filter(
+    (message) =>
+      message.timestamp <= maxTimestampMs &&
+      message.timestamp >= windowStartMs &&
+      (lastScanAt <= 0 || message.timestamp > lastScanAt),
+  )
+  return recentMessages.length <= maxMessages
+    ? recentMessages
+    : recentMessages.slice(-maxMessages)
 }
-
-const MAX_PRESENCE_GROUPS = 500
-const STALE_LURKING_EVICT_MS = 7 * 24 * 3_600_000
 
 /**
  * Manages per-group Lurking / Active presence state machines across all observed groups.
@@ -323,6 +325,14 @@ export class GroupPresenceManager {
   private readonly groups = new Map<string, GroupPresenceRecord>()
   private config: PresenceConfig
   private readonly groupConfigResolver?: (scopeId: string) => PresenceConfig
+
+  constructor(
+    config?: Partial<PresenceConfig>,
+    resolveGroupConfig?: (scopeId: string) => PresenceConfig,
+  ) {
+    this.config = { ...DEFAULT_PRESENCE_CONFIG, ...config }
+    this.groupConfigResolver = resolveGroupConfig
+  }
 
   /** Evicts inactive lurking groups beyond 7 days or capacity limit to prevent unbounded Bot reference leaks. */
   pruneStaleGroups(nowMs = Date.now()): number {
@@ -338,7 +348,7 @@ export class GroupPresenceManager {
     }
     if (this.groups.size > MAX_PRESENCE_GROUPS) {
       const evictCandidates = [...this.groups.values()]
-        .filter((r) => r.mode === 'lurking')
+        .filter((record) => record.mode === 'lurking')
         .sort((a, b) => a.lastGroupMessageAt - b.lastGroupMessageAt)
       for (const candidate of evictCandidates) {
         if (this.groups.size <= MAX_PRESENCE_GROUPS) break
@@ -349,24 +359,12 @@ export class GroupPresenceManager {
     return evicted
   }
 
-  constructor(
-    config?: Partial<PresenceConfig>,
-    resolveGroupConfig?: (scopeId: string) => PresenceConfig,
-  ) {
-    this.config = { ...DEFAULT_PRESENCE_CONFIG, ...config }
-    this.groupConfigResolver = resolveGroupConfig
-  }
-
-  /**
-   * Updates the global fallback presence configuration.
-   */
+  /** Updates the global fallback presence configuration. */
   updateConfig(next: Partial<PresenceConfig>): void {
     this.config = { ...this.config, ...next }
   }
 
-  /**
-   * Returns the effective `PresenceConfig` for `scopeId` (falling back to global config).
-   */
+  /** Returns the effective `PresenceConfig` for `scopeId` (falling back to global config). */
   getConfig(scopeId?: string): Readonly<PresenceConfig> {
     if (scopeId && this.groupConfigResolver) {
       return this.groupConfigResolver(scopeId)
@@ -374,30 +372,22 @@ export class GroupPresenceManager {
     return this.config
   }
 
-  /**
-   * Returns the mutable presence record for `scopeId`, if tracked.
-   */
+  /** Returns the mutable presence record for `scopeId`, if tracked. */
   get(scopeId: string): GroupPresenceRecord | undefined {
     return this.groups.get(scopeId)
   }
 
-  /**
-   * Removes presence tracking for `scopeId`.
-   */
+  /** Removes presence tracking for `scopeId`. */
   deleteGroup(scopeId: string): boolean {
     return this.groups.delete(scopeId)
   }
 
-  /**
-   * Clears all tracked in-memory group presence records.
-   */
+  /** Clears all tracked in-memory group presence records. */
   clearAll(): void {
     this.groups.clear()
   }
 
-  /**
-   * Lists all tracked group presence records.
-   */
+  /** Lists all tracked group presence records. */
   listRecords(): GroupPresenceRecord[] {
     return [...this.groups.values()]
   }
@@ -456,9 +446,7 @@ export class GroupPresenceManager {
     return existing
   }
 
-  /**
-   * Updates timestamps after the bot sends a message in the group (including while lurking).
-   */
+  /** Updates timestamps after the bot sends a message in the group (including while lurking). */
   recordBotMessage(scopeId: string, nowMs = Date.now(), options: { isColdRevive?: boolean } = {}): void {
     const record = this.groups.get(scopeId)
     if (!record) return
@@ -474,9 +462,7 @@ export class GroupPresenceManager {
     }
   }
 
-  /**
-   * Transitions a group into `active` state (or refreshes active timestamps).
-   */
+  /** Transitions a group into `active` state (or refreshes active timestamps). */
   enterActive(scopeId: string, reason: string, nowMs = Date.now()): GroupPresenceRecord | undefined {
     const record = this.groups.get(scopeId)
     if (!record) return undefined
@@ -520,9 +506,7 @@ export class GroupPresenceManager {
     return record
   }
 
-  /**
-   * Advances the scan watermark for a group after completing a scan.
-   */
+  /** Advances the scan watermark for a group after completing a scan. */
   markScanned(scopeId: string, nowMs = Date.now()): void {
     const record = this.groups.get(scopeId)
     if (!record) return
@@ -555,16 +539,14 @@ export class GroupPresenceManager {
     if (!record) return false
     const groupConfig = this.getConfig(scopeId)
     const thresholdMs = Math.max(1, groupConfig.lurkColdGroupThresholdMinutes) * MS_PER_MINUTE
-    const silenceMs = nowMs - record.lastGroupMessageAt
-    if (silenceMs < thresholdMs) return false
     const maxColdRevives = groupConfig.lurkMaxConsecutiveColdRevives
-    if (maxColdRevives >= 0 && record.consecutiveColdRevives >= maxColdRevives) return false
-    return true
+    return (
+      nowMs - record.lastGroupMessageAt >= thresholdMs &&
+      (maxColdRevives < 0 || record.consecutiveColdRevives < maxColdRevives)
+    )
   }
 
-  /**
-   * Checks a single active group for idle timeout, transitioning it to `lurking` if expired.
-   */
+  /** Checks a single active group for idle timeout, transitioning it to `lurking` if expired. */
   expireIfIdle(scopeId: string, nowMs = Date.now()): boolean {
     const record = this.groups.get(scopeId)
     if (!record || record.mode !== 'active') return false
@@ -601,7 +583,7 @@ export class GroupPresenceManager {
    */
   evaluateLurkTick(
     nowMs = Date.now(),
-    rng: () => number = Math.random,
+    nextRandom: () => number = Math.random,
     isGroupBusy?: (scopeId: string) => boolean,
     getAffectMultiplier?: (scopeId: string) => number,
     options: { shouldRespectGroupInterval?: boolean } = {},
@@ -615,7 +597,8 @@ export class GroupPresenceManager {
       if (!groupConfig.enabled) continue
 
       if (options.shouldRespectGroupInterval) {
-        const intervalMs = Math.max(MIN_LURK_TICK_INTERVAL_SEC, groupConfig.lurkTickIntervalSec) * MS_PER_SECOND
+        const intervalMs =
+          Math.max(MIN_LURK_TICK_INTERVAL_SEC, groupConfig.lurkTickIntervalSec) * MS_PER_SECOND
         if (record.lastTickEvaluatedAt > 0 && nowMs - record.lastTickEvaluatedAt < intervalMs) {
           continue
         }
@@ -629,16 +612,14 @@ export class GroupPresenceManager {
         groupConfig,
         affectMultiplier,
       )
-      if (breakdown.probability > 0 && rng() < breakdown.probability) {
+      if (breakdown.probability > 0 && nextRandom() < breakdown.probability) {
         selectedCandidates.push({ record, breakdown })
       }
     }
     return selectedCandidates
   }
 
-  /**
-   * Returns a read-only presence snapshot for a single group.
-   */
+  /** Returns a read-only presence snapshot for a single group. */
   getSnapshot(
     scopeId: string,
     nowMs = Date.now(),
@@ -649,9 +630,7 @@ export class GroupPresenceManager {
     return this.toSnapshot(record, nowMs, affectMultiplier)
   }
 
-  /**
-   * Lists presence snapshots across all tracked groups sorted by most recent message.
-   */
+  /** Lists presence snapshots across all tracked groups sorted by most recent message. */
   listSnapshots(
     nowMs = Date.now(),
     getAffectMultiplier?: (scopeId: string) => number,

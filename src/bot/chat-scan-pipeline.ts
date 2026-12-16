@@ -16,13 +16,15 @@ import type {
   TrustedLocalMediaFile,
 } from '../media/staging.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
-import type { MemorySystemConfig, UserIdentity, WorkingMessage } from '../memory/types.js'
+import type { UserIdentity, WorkingMessage } from '../memory/types.js'
 import type { LanguageStyleConfig, PersonaConfig } from '../persona/types.js'
 import {
   assembleChatPrompt,
   type PromptCapabilities,
   type PromptMessageRef,
 } from '../prompt/assembler.js'
+import { BYTES_PER_MB, MS_PER_MINUTE } from '../utils/math.js'
+import { formatErrorMessage } from '../utils/text.js'
 import type { ResolvedWorkspaceConfig } from '../workspace/config.js'
 import {
   cleanModelReply,
@@ -32,7 +34,6 @@ import {
   type ParsedModelActions,
 } from './actions.js'
 import type { AffectManager } from './affect.js'
-import { getQQInternal } from './platform.js'
 import {
   buildParticipantRoster,
   deliverAutonomousActions,
@@ -44,19 +45,18 @@ import {
   splitBubbleTextForDelivery,
   type ParticipantRosterEntry,
 } from './chat-delivery.js'
-import type { ChatRuntimeState } from './chat-handler.js'
 import { formatReactionCatalogHint } from './emoji-catalog.js'
 import { formatMessageForLoreScan } from './identity.js'
+import { getQQInternal } from './platform.js'
 import {
   computeLurkScanProbability,
   selectLurkShortContext,
   type GroupPresenceManager,
   type GroupPresenceRecord,
 } from './presence.js'
+import type { ChatRuntimeState } from './session-scope.js'
 import type { StickerManager } from './stickers.js'
 
-const BYTES_PER_MEGABYTE = 1024 * 1024
-const MS_PER_MINUTE = 60_000
 const LOW_AFFECT_COLD_REVIVE_THRESHOLD = 28
 const LURK_STICKER_CATALOG_LIMIT = 16
 const ACTIVE_STICKER_CATALOG_LIMIT = 20
@@ -66,15 +66,16 @@ const ACTIVE_RECALL_USERS_SLICE = 10
 const ACTIVE_RECALL_QUERY_SLICE = 8
 const DIRECT_RECALL_USERS_SLICE = 6
 const DIRECT_RECALL_QUERY_SLICE = 4
+const RECENT_BILIBILI_CUE_MESSAGES = 4
 const FORWARD_QUERY_PREVIEW_CHARS = 300
 const GLOBAL_PROMOTION_IMPORTANCE = 9
 const LOCAL_STAGED_PROMOTION_IMPORTANCE = 8
 const ERROR_PREVIEW_MAX_CHARS = 140
 const DIRECT_STICKER_QUEUE_DELAY_MS = 500
-const BILIBILI_OR_VIDEO_CUE_RE =
+const BILIBILI_OR_VIDEO_CUE_REGEX =
   /bilibili\.com|b23\.tv|\bBV[0-9A-Za-z]{10}\b|\bav\d{4,}\b|b站|哔哩|视频|up主|番剧|分p|小程序|链接|刚才那个|上面那个|这个片/i
 
-/** Preserves explicit `@` wakeup metadata when an incoming turn queues behind an in-flight scope lock. */
+/** Preserves unread/explicit-wakeup metadata when an incoming turn queues behind an in-flight scope lock. */
 export interface PendingUnreadActiveTurn {
   hasExplicitWakeup: boolean
   explicitTriggerNote?: string
@@ -83,7 +84,7 @@ export interface PendingUnreadActiveTurn {
   quoteId?: string
   extraMedia?: IncomingMediaRef[]
   extraForwardTranscript?: string
-  notifyErrorOnExplicit?: boolean
+  shouldNotifyErrorOnExplicit?: boolean
 }
 
 /**
@@ -112,12 +113,10 @@ export interface ChatScanPipelineDeps {
   bilibiliCache?: BilibiliVideoCache
   stickers?: StickerManager
   affect?: AffectManager
-  busyScopes: Set<string>
-  tryAcquireScopeLock?: (scopeId: string) => (() => void) | undefined
-  isDisposed?: () => boolean
-  getAbortSignal?: () => AbortSignal | undefined
-  hasUnreadInActive: Set<string>
-  recordPendingUnreadTurn?: (scopeId: string, pending: PendingUnreadActiveTurn) => void
+  tryAcquireScopeLock: (scopeId: string) => (() => void) | undefined
+  isDisposed: () => boolean
+  getAbortSignal: () => AbortSignal
+  recordPendingUnreadTurn: (scopeId: string, pending: PendingUnreadActiveTurn) => void
   resolveScopeConfig: (scopeId?: string) => ResolvedWorkspaceConfig
   collectMediaForMessages: (scopeId: string, messages: WorkingMessage[]) => IncomingMediaRef[]
   collectForwardForMessages: (scopeId: string, messages: WorkingMessage[]) => string | undefined
@@ -200,10 +199,7 @@ function hasBilibiliOrVideoCue(params: {
   quoteId?: string
 }): boolean {
   if (params.quoteId) return true
-  for (const text of params.texts) {
-    if (text && BILIBILI_OR_VIDEO_CUE_RE.test(text)) return true
-  }
-  return false
+  return params.texts.some((text) => Boolean(text && BILIBILI_OR_VIDEO_CUE_REGEX.test(text)))
 }
 
 /**
@@ -220,17 +216,19 @@ async function maybeWaitForInflightBilibiliBeforeSnapshot(params: {
   if (
     !params.deps.runtime.config.agy.enableMultimodal ||
     !params.scopeBilibili.enabled ||
-    !params.deps.bilibiliCache ||
-    !params.deps.bilibiliCache.hasScopeInflight(params.scopeId)
+    !params.deps.bilibiliCache?.hasScopeInflight(params.scopeId)
   ) {
     return
   }
 
   let shouldWait = hasBilibiliOrVideoCue({ texts: params.cueTexts, quoteId: params.quoteId })
   if (!shouldWait) {
-    const recentTail = await params.deps.memory.getRecentWorkingMessages(params.scopeId, 4)
+    const recentTail = await params.deps.memory.getRecentWorkingMessages(
+      params.scopeId,
+      RECENT_BILIBILI_CUE_MESSAGES,
+    )
     shouldWait = hasBilibiliOrVideoCue({
-      texts: recentTail.map((msg) => msg.content),
+      texts: recentTail.map((message) => message.content),
     })
   }
   if (!shouldWait) return
@@ -238,13 +236,10 @@ async function maybeWaitForInflightBilibiliBeforeSnapshot(params: {
   await params.deps.bilibiliCache.waitForScopeInflight(
     params.scopeId,
     params.scopeBilibili.parseWaitTimeoutMs,
-    params.deps.getAbortSignal?.(),
+    params.deps.getAbortSignal(),
   )
 }
 
-/**
- * Selects relevant cached Bilibili videos on demand for `agy-cli` video multimodal inspection.
- */
 async function resolveBilibiliVideosForTurn(params: {
   deps: ChatScanPipelineDeps
   scopeId: string
@@ -326,7 +321,7 @@ export async function stageMediaForTurn(params: {
   }
   return params.mediaStager.stage(params.mediaRefs, {
     maxFiles: params.config.agy.maxMediaPerTurn,
-    maxBytesPerFile: params.config.agy.maxMediaSizeMb * BYTES_PER_MEGABYTE,
+    maxBytesPerFile: params.config.agy.maxMediaSizeMb * BYTES_PER_MB,
     trustedLocalFiles,
     resolveFileId: buildMediaResolveFileId(params.bot),
     onWarn: params.onWarn,
@@ -339,7 +334,6 @@ export async function stageMediaForTurn(params: {
 export function buildPromptCapabilities(params: {
   agyConfig: Config['agy']
   chatConfig: Config['chat']
-  memoryConfig: MemorySystemConfig
   stickerCatalog: string
   hasEffectiveAffect: boolean
   supportsNativeFace: boolean
@@ -365,33 +359,91 @@ export function buildPromptCapabilities(params: {
   }
 }
 
-function acquirePipelineScopeLock(
-  deps: ChatScanPipelineDeps,
-  scopeId: string,
-): (() => void) | undefined {
-  if (deps.tryAcquireScopeLock) {
-    return deps.tryAcquireScopeLock(scopeId)
+function buildScanTextsWithForward(
+  messages: WorkingMessage[],
+  forwardTranscript?: string,
+): string[] {
+  const scanTexts = messages.map((message, index) => {
+    const baseText = formatMessageForLoreScan(message)
+    return index === messages.length - 1 && forwardTranscript
+      ? `${baseText}\n${forwardTranscript}`
+      : baseText
+  })
+  if (scanTexts.length === 0 && forwardTranscript) {
+    scanTexts.push(forwardTranscript)
   }
-  if (deps.busyScopes.has(scopeId)) return undefined
-  deps.busyScopes.add(scopeId)
-  return () => {
-    deps.busyScopes.delete(scopeId)
-  }
+  return scanTexts
 }
 
 async function safeBuildStickerCatalogPrompt(
   stickers: StickerManager | undefined,
-  enabled: boolean,
+  isEnabled: boolean,
   limit: number,
   onWarn: (message: string, error: unknown) => void,
 ): Promise<string> {
-  if (!enabled || !stickers) return ''
+  if (!isEnabled || !stickers) return ''
   try {
     return await stickers.buildCatalogPrompt(limit)
   } catch (error) {
     onWarn('Sticker catalog unavailable, continuing without stickers:', error)
     return ''
   }
+}
+
+async function stageRichTurnMedia(params: {
+  deps: ChatScanPipelineDeps
+  scopeId: string
+  scopeBilibili: BilibiliConfig
+  bot: Session['bot']
+  mediaRefs: IncomingMediaRef[]
+  messages: WorkingMessage[]
+  unreadMessages?: WorkingMessage[]
+  currentText?: string
+  quoteId?: string
+  quoteText?: string
+  triggerMessageId?: string
+  forwardTranscript?: string
+  nowMs: number
+  shouldSelectBilibili?: boolean
+  richLogLabel?: string
+}): Promise<StagedMediaBundle | undefined> {
+  const bilibiliVideos =
+    params.shouldSelectBilibili === false
+      ? []
+      : await resolveBilibiliVideosForTurn({
+          deps: params.deps,
+          scopeId: params.scopeId,
+          scopeBilibili: params.scopeBilibili,
+          messages: params.messages,
+          unreadMessages: params.unreadMessages,
+          currentText: params.currentText,
+          quoteId: params.quoteId,
+          quoteText: params.quoteText,
+          triggerMessageId: params.triggerMessageId,
+          nowMs: params.nowMs,
+        })
+
+  const stagedMedia = await stageMediaForTurn({
+    config: params.deps.runtime.config,
+    mediaRefs: params.mediaRefs,
+    bilibiliVideos,
+    mediaStager: params.deps.mediaStager,
+    bot: params.bot,
+    onWarn: (message) => params.deps.ctx.logger('lucky-gemini').warn(message),
+  })
+
+  if (
+    params.richLogLabel &&
+    (params.mediaRefs.length > 0 || bilibiliVideos.length > 0 || params.forwardTranscript)
+  ) {
+    params.deps.ctx
+      .logger('lucky-gemini')
+      .info(
+        `Rich input (${params.richLogLabel}) -> forward=${params.forwardTranscript ? 'yes' : 'no'}, mediaDetected=${params.mediaRefs.length}, biliVideos=${bilibiliVideos.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}`,
+      )
+  }
+
+  return stagedMedia
 }
 
 /**
@@ -478,18 +530,18 @@ export async function promoteGlobalMemories(params: {
  * - Inspects only recent messages that arrived after `lastScanAt` within `lurkShortContextWindowMinutes`.
  * - If no recent messages exist, checks whether the group has been cold long enough to consider reviving.
  * - If AI decides to speak, sends the reply and transitions `lurking -> active`.
- * - Drains `hasUnreadInActive` in `finally` so explicit `@` wakeups arriving mid-scan are never swallowed.
+ * - Drains pending unread turns in `finally` so explicit `@` wakeups arriving mid-scan are never swallowed.
  */
 export async function executeLurkScanTurn(
   deps: ChatScanPipelineDeps,
   record: GroupPresenceRecord,
   nowMs: number,
 ): Promise<ScanOutcome> {
-  if (deps.isDisposed?.()) {
+  if (deps.isDisposed()) {
     return createSkippedScanOutcome(record.mode, 'disposed')
   }
   // Acquire the per-scope lock synchronously BEFORE any await to eliminate TOCTOU races.
-  const releaseLock = acquirePipelineScopeLock(deps, record.scopeId)
+  const releaseLock = deps.tryAcquireScopeLock(record.scopeId)
   if (!releaseLock) {
     return createSkippedScanOutcome(record.mode, 'busy')
   }
@@ -547,12 +599,10 @@ export async function executeLurkScanTurn(
       ? undefined
       : deps.collectForwardForMessages(record.scopeId, shortContext)
 
-    const scanTexts = indexedMessages.map((entry, index) => {
-      const baseText = formatMessageForLoreScan(entry.message)
-      return index === indexedMessages.length - 1 && forwardTranscript
-        ? `${baseText}\n${forwardTranscript}`
-        : baseText
-    })
+    const scanTexts = buildScanTextsWithForward(
+      indexedMessages.map((entry) => entry.message),
+      forwardTranscript,
+    )
     const lore =
       deps.runtime.config.lorebook.enabled && scanTexts.length > 0
         ? deps.lorebook.scan({
@@ -581,24 +631,17 @@ export async function executeLurkScanTurn(
       nowMs,
     })
 
-    const bilibiliVideos = isColdGroup
-      ? []
-      : await resolveBilibiliVideosForTurn({
-          deps,
-          scopeId: record.scopeId,
-          scopeBilibili: scopeCfg.bilibili,
-          messages: shortContext,
-          unreadMessages: shortContext,
-          nowMs,
-        })
-
-    const stagedMedia = await stageMediaForTurn({
-      config: deps.runtime.config,
-      mediaRefs,
-      bilibiliVideos,
-      mediaStager: deps.mediaStager,
+    const stagedMedia = await stageRichTurnMedia({
+      deps,
+      scopeId: record.scopeId,
+      scopeBilibili: scopeCfg.bilibili,
       bot: record.bot,
-      onWarn: (message) => deps.ctx.logger('lucky-gemini').warn(message),
+      mediaRefs,
+      messages: shortContext,
+      unreadMessages: shortContext,
+      forwardTranscript,
+      nowMs,
+      shouldSelectBilibili: !isColdGroup,
     })
 
     try {
@@ -642,7 +685,6 @@ export async function executeLurkScanTurn(
         capabilities: buildPromptCapabilities({
           agyConfig: deps.runtime.config.agy,
           chatConfig: scopeCfg.chat,
-          memoryConfig: scopeCfg.memory,
           stickerCatalog,
           hasEffectiveAffect: Boolean(effectiveAffect),
           supportsNativeFace,
@@ -664,7 +706,7 @@ export async function executeLurkScanTurn(
         enableWebSearch: deps.runtime.config.agy.enableWebSearch,
         prompt: assembledPrompt.prompt,
         stagedDir: stagedMedia?.dir,
-        signal: deps.getAbortSignal?.(),
+        signal: deps.getAbortSignal(),
         multiBubbleDelimiter: style.multiBubbleDelimiter,
         affect: deps.affect,
         isAffectEnabled: scopeCfg.affect.enabled,
@@ -672,7 +714,7 @@ export async function executeLurkScanTurn(
         groupName: record.groupName,
       })
 
-      if (deps.isDisposed?.()) {
+      if (deps.isDisposed()) {
         return createSkippedScanOutcome(record.mode, 'disposed')
       }
 
@@ -746,7 +788,7 @@ export async function executeLurkScanTurn(
     return createSkippedScanOutcome(record.mode, 'error')
   } finally {
     releaseLock()
-    if (!deps.isDisposed?.()) {
+    if (!deps.isDisposed()) {
       deps.drainUnreadActiveScan(record.scopeId)
     }
   }
@@ -767,24 +809,23 @@ export async function executeActiveScanTurn(
     quoteId?: string
     extraMedia?: IncomingMediaRef[]
     extraForwardTranscript?: string
-    notifyErrorOnExplicit?: boolean
+    shouldNotifyErrorOnExplicit?: boolean
   },
 ): Promise<ScanOutcome> {
-  if (deps.isDisposed?.()) {
+  if (deps.isDisposed()) {
     return createSkippedScanOutcome(record.mode, 'disposed')
   }
-  const releaseLock = acquirePipelineScopeLock(deps, record.scopeId)
+  const releaseLock = deps.tryAcquireScopeLock(record.scopeId)
   if (!releaseLock) {
-    deps.hasUnreadInActive.add(record.scopeId)
-    deps.recordPendingUnreadTurn?.(record.scopeId, {
-      hasExplicitWakeup: Boolean(options.explicitTriggerNote || options.notifyErrorOnExplicit),
+    deps.recordPendingUnreadTurn(record.scopeId, {
+      hasExplicitWakeup: Boolean(options.explicitTriggerNote || options.shouldNotifyErrorOnExplicit),
       explicitTriggerNote: options.explicitTriggerNote,
       triggerMessageId: options.triggerMessageId,
       triggerUserId: options.triggerUserId,
       quoteId: options.quoteId,
       extraMedia: options.extraMedia,
       extraForwardTranscript: options.extraForwardTranscript,
-      notifyErrorOnExplicit: options.notifyErrorOnExplicit,
+      shouldNotifyErrorOnExplicit: options.shouldNotifyErrorOnExplicit,
     })
     return createSkippedScanOutcome(record.mode, 'busy')
   }
@@ -823,15 +864,7 @@ export async function executeActiveScanTurn(
     const forwardTranscript =
       options.extraForwardTranscript ?? deps.collectForwardForMessages(record.scopeId, unreadMessages)
 
-    const scanTexts = fullHistory.map((message, index) => {
-      const baseText = formatMessageForLoreScan(message)
-      return index === fullHistory.length - 1 && forwardTranscript
-        ? `${baseText}\n${forwardTranscript}`
-        : baseText
-    })
-    if (scanTexts.length === 0 && forwardTranscript) {
-      scanTexts.push(forwardTranscript)
-    }
+    const scanTexts = buildScanTextsWithForward(fullHistory, forwardTranscript)
     const lore = deps.runtime.config.lorebook.enabled
       ? deps.lorebook.scan({
           messages: scanTexts,
@@ -859,33 +892,20 @@ export async function executeActiveScanTurn(
       nowMs,
     })
 
-    const bilibiliVideos = await resolveBilibiliVideosForTurn({
+    const stagedMedia = await stageRichTurnMedia({
       deps,
       scopeId: record.scopeId,
       scopeBilibili: scopeCfg.bilibili,
+      bot: record.bot,
+      mediaRefs,
       messages: fullHistory,
       unreadMessages,
       quoteId: options.quoteId,
       triggerMessageId: options.triggerMessageId,
+      forwardTranscript,
       nowMs,
+      richLogLabel: 'active',
     })
-
-    const stagedMedia = await stageMediaForTurn({
-      config: deps.runtime.config,
-      mediaRefs,
-      bilibiliVideos,
-      mediaStager: deps.mediaStager,
-      bot: record.bot,
-      onWarn: (message) => deps.ctx.logger('lucky-gemini').warn(message),
-    })
-
-    if (mediaRefs.length > 0 || bilibiliVideos.length > 0 || forwardTranscript) {
-      deps.ctx
-        .logger('lucky-gemini')
-        .info(
-          `Rich input (active) -> forward=${forwardTranscript ? 'yes' : 'no'}, mediaDetected=${mediaRefs.length}, biliVideos=${bilibiliVideos.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}`,
-        )
-    }
 
     try {
       const supportsNativeFace = Boolean(record.bot.features?.includes('message.face'))
@@ -921,7 +941,6 @@ export async function executeActiveScanTurn(
         capabilities: buildPromptCapabilities({
           agyConfig: deps.runtime.config.agy,
           chatConfig: scopeCfg.chat,
-          memoryConfig: scopeCfg.memory,
           stickerCatalog,
           hasEffectiveAffect: Boolean(effectiveAffect),
           supportsNativeFace,
@@ -943,7 +962,7 @@ export async function executeActiveScanTurn(
         enableWebSearch: deps.runtime.config.agy.enableWebSearch,
         prompt: assembledPrompt.prompt,
         stagedDir: stagedMedia?.dir,
-        signal: deps.getAbortSignal?.(),
+        signal: deps.getAbortSignal(),
         multiBubbleDelimiter: style.multiBubbleDelimiter,
         affect: deps.affect,
         isAffectEnabled: scopeCfg.affect.enabled,
@@ -951,7 +970,7 @@ export async function executeActiveScanTurn(
         groupName: record.groupName,
       })
 
-      if (deps.isDisposed?.()) {
+      if (deps.isDisposed()) {
         return createSkippedScanOutcome(record.mode, 'disposed')
       }
 
@@ -1048,23 +1067,99 @@ export async function executeActiveScanTurn(
     }
   } catch (error) {
     deps.ctx.logger('lucky-gemini').error('Failed during active scan:', error)
-    if (options.notifyErrorOnExplicit) {
-      const errorMessage = error instanceof Error ? error.message : String(error)
+    if (options.shouldNotifyErrorOnExplicit) {
+      const errorMessage = formatErrorMessage(error)
+      const errorText = h.text(`（agy-cli 暂时开小差了：${errorMessage.slice(0, ERROR_PREVIEW_MAX_CHARS)}）`)
       const elements = options.triggerMessageId
-        ? [
-            h.quote(options.triggerMessageId),
-            h.text(`（agy-cli 暂时开小差了：${errorMessage.slice(0, ERROR_PREVIEW_MAX_CHARS)}）`),
-          ]
-        : [h.text(`（agy-cli 暂时开小差了：${errorMessage.slice(0, ERROR_PREVIEW_MAX_CHARS)}）`)]
+        ? [h.quote(options.triggerMessageId), errorText]
+        : [errorText]
       await record.bot.sendMessage(record.channelId, elements).catch(() => {})
     }
     return createSkippedScanOutcome(record.mode, 'error')
   } finally {
     releaseLock()
-    if (!deps.isDisposed?.()) {
+    if (!deps.isDisposed()) {
       deps.drainUnreadActiveScan(record.scopeId)
     }
   }
+}
+
+async function deliverDirectReplyBubbles(params: {
+  session: Session
+  bubbles: string[]
+  quoteReply: boolean
+  multiBubbleDelayMs: number
+  supportsNativeFace: boolean
+  roster: ParticipantRosterEntry[]
+}): Promise<{ firstSentMessageId?: string; spokenMemoryChunks: string[] }> {
+  let firstSentMessageId: string | undefined
+  const spokenMemoryChunks: string[] = []
+  const resolveDirectAtTarget = (query: string) =>
+    resolveParticipantFromRoster(query, params.roster, { shouldAllowPartialMatch: false })
+
+  for (let index = 0; index < params.bubbles.length; index++) {
+    const bubbleText = params.bubbles[index]
+    const fragment = renderBubbleElements(bubbleText, {
+      supportsFace: params.supportsNativeFace,
+      resolveAtTarget: resolveDirectAtTarget,
+    })
+    try {
+      let sentMessages
+      if (index === 0 && params.quoteReply) {
+        sentMessages = await params.session.reply(fragment)
+      } else if (params.bubbles.length === 1) {
+        sentMessages = await params.session.send(fragment)
+      } else {
+        sentMessages = await params.session.sendQueued(fragment, params.multiBubbleDelayMs)
+      }
+      if (!firstSentMessageId && sentMessages?.[0]?.id) {
+        firstSentMessageId = String(sentMessages[0].id)
+      }
+      spokenMemoryChunks.push(formatSpokenSummaryForMemory(bubbleText, params.roster))
+    } catch {
+      // Continue delivering remaining bubbles even if one fails.
+    }
+  }
+
+  return { firstSentMessageId, spokenMemoryChunks }
+}
+
+async function deliverDirectReplyStickers(params: {
+  session: Session
+  stickers: StickerManager
+  stickerQueries: string[]
+  hasSpokenText: boolean
+  initialMessageId?: string
+}): Promise<{ firstSentMessageId?: string; sentStickers: string[] }> {
+  let firstSentMessageId = params.initialMessageId
+  const sentStickers: string[] = []
+  const usedStickerIds: string[] = []
+
+  for (const stickerQuery of params.stickerQueries) {
+    if (sentStickers.length >= MAX_CHAT_STICKERS_PER_TURN) break
+    const matchedSticker = await params.stickers.findBestMatch(stickerQuery)
+    if (!matchedSticker) continue
+    const dataUrl = await params.stickers.readStickerDataUrl(matchedSticker.id)
+    if (!dataUrl) continue
+    try {
+      const sentMessages = params.hasSpokenText
+        ? await params.session.sendQueued(h.image(dataUrl), DIRECT_STICKER_QUEUE_DELAY_MS)
+        : await params.session.send(h.image(dataUrl))
+      if (!firstSentMessageId && sentMessages?.[0]?.id) {
+        firstSentMessageId = String(sentMessages[0].id)
+      }
+      sentStickers.push(stickerQuery)
+      usedStickerIds.push(matchedSticker.id)
+    } catch {
+      // Continue on single sticker send error.
+    }
+  }
+
+  if (usedStickerIds.length > 0) {
+    await params.stickers.recordUsageBatch(usedStickerIds).catch(() => {})
+  }
+
+  return { firstSentMessageId, sentStickers }
 }
 
 /**
@@ -1120,6 +1215,7 @@ export async function executeDirectReplyTurn(
         messages: scanTexts,
         scopeId: params.scopeId,
         conversationLength: recentMessages.length,
+        dryRun: true,
       })
     : undefined
 
@@ -1142,34 +1238,21 @@ export async function executeDirectReplyTurn(
     nowMs,
   })
 
-  const bilibiliVideos = await resolveBilibiliVideosForTurn({
+  const stagedMedia = await stageRichTurnMedia({
     deps,
     scopeId: params.scopeId,
     scopeBilibili: scopeCfg.bilibili,
+    bot: params.session.bot,
+    mediaRefs: params.media,
     messages: recentMessages,
     currentText: params.cleanInput,
     quoteId: params.quoteId,
     quoteText: params.quoteText,
     triggerMessageId: params.session.messageId,
+    forwardTranscript: params.forwardTranscript,
     nowMs,
+    richLogLabel: 'direct',
   })
-
-  const stagedMedia = await stageMediaForTurn({
-    config: deps.runtime.config,
-    mediaRefs: params.media,
-    bilibiliVideos,
-    mediaStager: deps.mediaStager,
-    bot: params.session.bot,
-    onWarn: (message) => deps.ctx.logger('lucky-gemini').warn(message),
-  })
-
-  if (params.media.length > 0 || bilibiliVideos.length > 0 || params.forwardTranscript) {
-    deps.ctx
-      .logger('lucky-gemini')
-      .info(
-        `Rich input (direct) -> forward=${params.forwardTranscript ? 'yes' : 'no'}, mediaDetected=${params.media.length}, biliVideos=${bilibiliVideos.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}`,
-      )
-  }
 
   const supportsNativeFace = Boolean(params.session.bot.features?.includes('message.face'))
   const stickerCatalog = await safeBuildStickerCatalogPrompt(
@@ -1208,7 +1291,6 @@ export async function executeDirectReplyTurn(
       capabilities: buildPromptCapabilities({
         agyConfig: deps.runtime.config.agy,
         chatConfig: scopeCfg.chat,
-        memoryConfig: scopeCfg.memory,
         stickerCatalog,
         hasEffectiveAffect: Boolean(effectiveAffect),
         supportsNativeFace,
@@ -1224,7 +1306,7 @@ export async function executeDirectReplyTurn(
       enableWebSearch: deps.runtime.config.agy.enableWebSearch,
       prompt: assembledPrompt.prompt,
       stagedDir: stagedMedia?.dir,
-      signal: deps.getAbortSignal?.(),
+      signal: deps.getAbortSignal(),
       multiBubbleDelimiter: params.style.multiBubbleDelimiter,
       affect: deps.affect,
       isAffectEnabled: scopeCfg.affect.enabled,
@@ -1232,7 +1314,7 @@ export async function executeDirectReplyTurn(
       groupName: params.groupName,
     })
 
-    if (deps.isDisposed?.()) return
+    if (deps.isDisposed()) return
 
     const executedReactions: string[] = []
     if (scopeCfg.chat.allowModelReactions && actions.reactions.length > 0) {
@@ -1243,94 +1325,50 @@ export async function executeDirectReplyTurn(
           messageId: params.session.messageId,
           emojiInput,
         })
-        if (result.ok) {
+        if (result.isOk) {
           executedReactions.push(result.emojiName ?? emojiInput)
         }
       }
     }
 
     const roster = buildParticipantRoster(recentMessages, recalledMemories.profiles)
-    const resolveDirectAtTarget = (query: string) =>
-      resolveParticipantFromRoster(query, roster, { allowPartialMatch: false })
+    const cleanedBubbles = actions.isSilent
+      ? []
+      : actions.bubbles
+          .map((bubble) => cleanModelReply(bubble.text, params.persona.name))
+          .filter(Boolean)
+          .flatMap((bubbleText) => splitBubbleTextForDelivery(bubbleText))
 
-    const replyText = actions.isSilent ? '' : cleanModelReply(actions.cleanText, params.persona.name)
-    let firstSentMessageId: string | undefined
-    const spokenMemoryChunks: string[] = []
+    const textDelivery = await deliverDirectReplyBubbles({
+      session: params.session,
+      bubbles: cleanedBubbles,
+      quoteReply: scopeCfg.chat.quoteReply,
+      multiBubbleDelayMs: scopeCfg.chat.multiBubbleDelayMs,
+      supportsNativeFace,
+      roster,
+    })
 
-    if (replyText) {
-      const cleanedBubbles = actions.bubbles
-        .map((bubble) => cleanModelReply(bubble.text, params.persona.name))
-        .filter(Boolean)
-        .flatMap((bubbleText) => splitBubbleTextForDelivery(bubbleText))
-      const effectiveBubbles =
-        cleanedBubbles.length > 0 ? cleanedBubbles : splitBubbleTextForDelivery(replyText)
-
-      if (effectiveBubbles.length === 1) {
-        const fragment = renderBubbleElements(effectiveBubbles[0], {
-          supportsFace: supportsNativeFace,
-          resolveAtTarget: resolveDirectAtTarget,
-        })
-        try {
-          const sentMessages = scopeCfg.chat.quoteReply
-            ? await params.session.reply(fragment)
-            : await params.session.send(fragment)
-          firstSentMessageId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
-          spokenMemoryChunks.push(formatSpokenSummaryForMemory(effectiveBubbles[0], roster))
-        } catch {
-          // Preserve turn completion on single-bubble delivery failure
-        }
-      } else {
-        const delayMs = scopeCfg.chat.multiBubbleDelayMs
-        for (let index = 0; index < effectiveBubbles.length; index++) {
-          const fragment = renderBubbleElements(effectiveBubbles[index], {
-            supportsFace: supportsNativeFace,
-            resolveAtTarget: resolveDirectAtTarget,
-          })
-          try {
-            const sentMessages =
-              index === 0 && scopeCfg.chat.quoteReply
-                ? await params.session.reply(fragment)
-                : await params.session.sendQueued(fragment, delayMs)
-            if (!firstSentMessageId && sentMessages?.[0]?.id) {
-              firstSentMessageId = String(sentMessages[0].id)
-            }
-            spokenMemoryChunks.push(formatSpokenSummaryForMemory(effectiveBubbles[index], roster))
-          } catch {
-            // Continue sending remaining bubbles even if one fails
-          }
-        }
-      }
+    let firstSentMessageId = textDelivery.firstSentMessageId
+    let sentStickers: string[] = []
+    if (!actions.isSilent && scopeCfg.chat.allowModelStickers && actions.stickers.length > 0 && deps.stickers) {
+      const stickerDelivery = await deliverDirectReplyStickers({
+        session: params.session,
+        stickers: deps.stickers,
+        stickerQueries: actions.stickers,
+        hasSpokenText: cleanedBubbles.length > 0,
+        initialMessageId: firstSentMessageId,
+      })
+      firstSentMessageId = stickerDelivery.firstSentMessageId
+      sentStickers = stickerDelivery.sentStickers
     }
 
-    const sentStickers: string[] = []
-    const usedStickerIds: string[] = []
-    if (!actions.isSilent && scopeCfg.chat.allowModelStickers && actions.stickers.length > 0 && deps.stickers) {
-      for (const stickerQuery of actions.stickers) {
-        if (sentStickers.length >= MAX_CHAT_STICKERS_PER_TURN) break
-        const matchedSticker = await deps.stickers.findBestMatch(stickerQuery)
-        if (!matchedSticker) continue
-        const dataUrl = await deps.stickers.readStickerDataUrl(matchedSticker.id)
-        if (!dataUrl) continue
-        try {
-          const sentMessages = replyText
-            ? await params.session.sendQueued(h.image(dataUrl), DIRECT_STICKER_QUEUE_DELAY_MS)
-            : await params.session.send(h.image(dataUrl))
-          if (!firstSentMessageId && sentMessages?.[0]?.id) {
-            firstSentMessageId = String(sentMessages[0].id)
-          }
-          sentStickers.push(stickerQuery)
-          usedStickerIds.push(matchedSticker.id)
-        } catch {
-          // Continue on single sticker send error
-        }
-      }
-      if (usedStickerIds.length > 0) {
-        await deps.stickers.recordUsageBatch(usedStickerIds).catch(() => {})
-      }
+    const hasSpoken = textDelivery.spokenMemoryChunks.length > 0 || sentStickers.length > 0
+    if (hasSpoken && lore) {
+      deps.lorebook.commitScanResult(params.scopeId, lore.activated)
     }
 
     const memorySummary = [
-      ...spokenMemoryChunks,
+      ...textDelivery.spokenMemoryChunks,
       ...sentStickers.map((sticker) => `[发表情包:${sticker}]`),
       ...executedReactions.map((emoji) => `[贴表情:${emoji}]`),
     ]

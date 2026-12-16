@@ -1,5 +1,6 @@
 import { h, type Bot } from '@luckylillia/plugin-sdk'
-import { dedupeWithLimit } from '../utils/collections.js'
+import { dedupeByKey, dedupeWithLimit } from '../utils/collections.js'
+import { escapeRegExp } from '../utils/text.js'
 import type { ModelAffectFeedback } from './affect.js'
 import { QQ_EMOJI_CATALOG, resolveEmojiSpec } from './emoji-catalog.js'
 import { getQQInternal } from './platform.js'
@@ -17,7 +18,6 @@ const MAX_GLOBAL_MEMORIES = 2
 const MAX_AT_PER_BUBBLE = 3
 const DEFAULT_POKE_TARGET_KEY = '__default__'
 
-const REGEXP_SPECIAL_CHARS_REGEX = /[.*+?^${}()|[\]\\]/g
 const LOCAL_FILE_MARKDOWN_LINK_REGEX = /\[([^\]]+)\]\(file:\/\/\/[^)]+\)/gi
 const CODE_SPAN_PATTERN_SOURCE = '```[\\s\\S]*?```|`[^`\\r\\n]+`'
 const TARGETED_REACTION_REGEX = /^#?([a-zA-Z0-9_-]+)\s*[:：]\s*(.+)$/
@@ -130,23 +130,6 @@ export interface ResolvedAtTarget {
   name?: string
 }
 
-function escapeRegExp(input: string): string {
-  return input.replace(REGEXP_SPECIAL_CHARS_REGEX, '\\$&')
-}
-
-function dedupeObjectsByKey<T>(items: T[], getKey: (item: T) => string, limit: number): T[] {
-  const seenKeys = new Set<string>()
-  const result: T[] = []
-  for (const item of items) {
-    const key = getKey(item)
-    if (seenKeys.has(key)) continue
-    seenKeys.add(key)
-    result.push(item)
-    if (result.length >= limit) break
-  }
-  return result
-}
-
 /**
  * Strips accidental role-name prefixes (e.g. `白鸟奈久留：`) and leaked local `file:///` markdown links.
  */
@@ -157,7 +140,6 @@ export function cleanModelReply(rawText: string, charName: string): string {
     const escaped = escapeRegExp(trimmedCharName)
     text = text.replace(new RegExp(`^${escaped}(?:\\(你\\))?\\s*[:：]\\s*`), '')
   }
-  // Strip accidental local file markdown links like `[image_1.png](file:///C:/...)`
   text = text.replace(LOCAL_FILE_MARKDOWN_LINK_REGEX, '$1')
   return text.trim()
 }
@@ -202,7 +184,6 @@ function parseReactionPayload(payload: string): TargetedReactionAction | undefin
   const trimmed = payload.trim()
   if (!trimmed) return undefined
 
-  // Format: `[[react:#m12:狗头]]` or `[[react:m12:76]]` or `[[react:msgId:点赞]]`
   const targetedMatch = trimmed.match(TARGETED_REACTION_REGEX)
   if (targetedMatch) {
     return {
@@ -321,7 +302,6 @@ function buildBubbleSplitRegex(customDelimiter?: string): RegExp {
   const trimmedDelimiter = customDelimiter?.trim()
   if (trimmedDelimiter) {
     if (trimmedDelimiter === '||') {
-      // Match half-width/full-width double pipe without splitting single `|` or runs of 3+ pipes
       splitPatterns.push(DOUBLE_PIPE_DELIMITER_PATTERN)
     } else {
       splitPatterns.push(escapeRegExp(trimmedDelimiter))
@@ -374,15 +354,11 @@ function parseBubbleSegments(
 /**
  * Extracts structured lightweight action tags emitted by the model:
  * - `[[silent]]` / `[[skip]]` / `[[wait]]` — stay silent this turn
- * - `[[leave]]` / `[[lurk]]` / `[[exit]]` — exit active state back to lurking (may accompany a farewell bubble)
- * - `[[affect:mood=+5,interest=+8,vibe=热闹开心]]` — optional invisible mood/interest self-feedback
- * - `[[next]]` (or optional `multiBubbleDelimiter`) — split into multiple bubbles with independent targets
- * - `[[reply:m12]]` / `[[quote:#m12]]` — quote-reply a specific message for that bubble
- * - `[[at:10001]]` / `[[at:阿哲]]` — inline @-mention (kept in bubble text for `renderBubbleElements()`)
- * - `[[react:点赞]]` / `[[react:#m12:狗头]]` — emoji reaction on default or targeted message
- * - `[[sticker:stk_123]]` / `[[sticker:震惊]]` — send a sticker from the sticker library
- * - `[[poke]]` / `[[poke:阿哲]]` — poke trigger user or targeted user
- * - Inline `[[face:277]]` or `[[face:狗头]]` are preserved and rendered via `renderTextWithFaces()` / `renderBubbleElements()`.
+ * - `[[leave]]` / `[[lurk]]` / `[[exit]]` — exit active state back to lurking
+ * - `[[affect:...]]` — optional invisible mood/interest self-feedback
+ * - `[[next]]` (or optional `multiBubbleDelimiter`) — split into multiple bubbles
+ * - `[[reply:m12]]` / `[[quote:#m12]]` — quote-reply a specific message
+ * - `[[at:...]]`, `[[react:...]]`, `[[sticker:...]]`, `[[poke:...]]`, `[[face:...]]`
  */
 export function parseModelActions(
   rawText: string,
@@ -394,12 +370,12 @@ export function parseModelActions(
   const maxBubbles = Math.max(1, options.maxBubbles ?? DEFAULT_MAX_BUBBLES)
   const { bubbles, allStickers } = parseBubbleSegments(rawSegments, maxBubbles)
 
-  const dedupedReactions = dedupeObjectsByKey(
+  const dedupedReactions = dedupeByKey(
     extracted.targetedReactions,
     (reaction) => `${reaction.targetRef ?? ''}|${reaction.emoji}`,
     MAX_REACTIONS,
   )
-  const dedupedPokes = dedupeObjectsByKey(
+  const dedupedPokes = dedupeByKey(
     extracted.pokes,
     (poke) => poke.target ?? DEFAULT_POKE_TARGET_KEY,
     MAX_POKES,
@@ -429,8 +405,7 @@ export function parseModelActions(
 /**
  * Converts text containing inline `[[face:狗头]]`, `[[face:277]]`, or accidental `[狗头]`
  * (for exact QQ catalog face names) into Satori `h[]` elements.
- * When `supportsFace` is false (e.g. QQ Official Bot, which lacks `message.face` and would
- * otherwise downgrade `<face>` into literal `[狗头]` text), renders crisp Unicode emojis instead.
+ * When `supportsFace` is false (e.g. QQ Official Bot), renders crisp Unicode emojis instead.
  */
 export function renderTextWithFaces(text: string, supportsFace = true): h[] {
   const elements: h[] = []
@@ -439,7 +414,6 @@ export function renderTextWithFaces(text: string, supportsFace = true): h[] {
   let match: RegExpExecArray | null
 
   while ((match = tokenRegex.exec(text)) !== null) {
-    // Preserve inline & fenced code spans verbatim without turning `[表情]` inside code into faces.
     if (match[1] !== undefined) continue
 
     const isExplicitTag = match[2] !== undefined
@@ -467,7 +441,6 @@ export function renderTextWithFaces(text: string, supportsFace = true): h[] {
 
 function appendMentionWithSpacing(elements: h[], mentionElement: h, nextChar?: string): void {
   elements.push(mentionElement)
-  // Insert a natural space after an @-mention when immediately followed by non-whitespace text.
   if (nextChar && !WHITESPACE_CHAR_REGEX.test(nextChar)) {
     elements.push(h.text(' '))
   }
@@ -498,7 +471,6 @@ export function renderBubbleElements(
   let match: RegExpExecArray | null
 
   while ((match = atRegex.exec(text)) !== null) {
-    // Skip code blocks / inline code spans verbatim.
     if (match[1] !== undefined) continue
 
     if (match.index > lastIndex) {
@@ -541,15 +513,14 @@ export async function executeBotReaction(params: {
   channelId?: string
   messageId?: string
   emojiInput: string
-}): Promise<{ ok: boolean; emojiId?: string; emojiName?: string }> {
+}): Promise<{ isOk: boolean; emojiName?: string }> {
   const { bot, channelId, messageId, emojiInput } = params
-  if (!messageId) return { ok: false }
+  if (!messageId) return { isOk: false }
 
   const spec = resolveEmojiSpec(emojiInput)
   const emojiId = spec?.id ?? emojiInput.trim()
-  if (!emojiId) return { ok: false }
+  if (!emojiId) return { isOk: false }
 
-  // Prefer NTQQ / OneBot11 `setMsgEmojiLike` when on NTQQ (`ntqq` or legacy `luckylillia`)
   const internal = getQQInternal(bot)
   if (internal?.setMsgEmojiLike) {
     try {
@@ -557,7 +528,7 @@ export async function executeBotReaction(params: {
         message_id: messageId,
         emoji_id: emojiId,
       })
-      return { ok: true, emojiId, emojiName: spec?.name }
+      return { isOk: true, emojiName: spec?.name }
     } catch {
       // Fall through to standard Satori `createReaction`
     }
@@ -566,13 +537,13 @@ export async function executeBotReaction(params: {
   if (bot.createReaction && channelId) {
     try {
       await bot.createReaction(channelId, messageId, emojiId)
-      return { ok: true, emojiId, emojiName: spec?.name }
+      return { isOk: true, emojiName: spec?.name }
     } catch {
-      return { ok: false, emojiId, emojiName: spec?.name }
+      return { isOk: false, emojiName: spec?.name }
     }
   }
 
-  return { ok: false, emojiId, emojiName: spec?.name }
+  return { isOk: false, emojiName: spec?.name }
 }
 
 function isNTQQNativeErrorResult(result: unknown): boolean {
@@ -597,7 +568,6 @@ export async function executeBotPoke(params: {
   const numericUserId = Number(params.userId)
   const numericGuildId = isGroupPoke ? Number(params.guildId) : Number.NaN
 
-  // 1. Prefer LLBot 9.0.12+ NTQQ native capability groups (`internal.groups.sendGroupNudge` / `internal.friends.sendFriendNudge`)
   if (
     isGroupPoke &&
     internal.groups?.sendGroupNudge &&
@@ -620,7 +590,6 @@ export async function executeBotPoke(params: {
     }
   }
 
-  // 2. Fallback to OneBot-compatible root methods (`groupPoke` / `friendPoke` / `sendPoke`)
   try {
     if (isGroupPoke && internal.groupPoke) {
       await internal.groupPoke({ group_id: params.guildId!, user_id: params.userId })

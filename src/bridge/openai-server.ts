@@ -2,19 +2,37 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { formatChatMessagesForAgy, type AgyChatMessage } from '../agy/message-format.js'
 import type { AgyExecutor } from '../agy/types.js'
+import { BYTES_PER_MB, MS_PER_SECOND } from '../utils/math.js'
+import { formatErrorMessage } from '../utils/text.js'
 
-const MAX_BODY_BYTES = 4 * 1024 * 1024
-const MS_PER_SECOND = 1000
+const MAX_BODY_BYTES = 4 * BYTES_PER_MB
 const DEFAULT_PROVIDER_OWNER = 'antigravity-cli'
 const DEFAULT_MODEL_ID = 'agy-default'
-const BEARER_PREFIX_PATTERN = /^Bearer\s+/i
+const BEARER_PREFIX_REGEX = /^Bearer\s+/i
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost'])
+
+const HTTP_STATUS = {
+  OK: 200,
+  BAD_REQUEST: 400,
+  UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  PAYLOAD_TOO_LARGE: 413,
+  UNSUPPORTED_MEDIA_TYPE: 415,
+  INTERNAL_ERROR: 500,
+  BAD_GATEWAY: 502,
+} as const
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body too large')
+    this.name = 'PayloadTooLargeError'
+  }
+}
 
 function isLoopbackHost(host: string): boolean {
   const normalized = host.trim().toLowerCase()
-  if (LOOPBACK_HOSTS.has(normalized)) return true
-  if (normalized.startsWith('127.')) return true
-  return false
+  return LOOPBACK_HOSTS.has(normalized) || normalized.startsWith('127.')
 }
 
 function safeCompareSecrets(actual: string, expected: string): boolean {
@@ -30,21 +48,22 @@ function extractHostnameFromHostHeader(hostHeader: string): string {
     const endBracket = trimmed.indexOf(']')
     return endBracket > 0 ? trimmed.slice(0, endBracket + 1) : trimmed
   }
-  const colonIdx = trimmed.lastIndexOf(':')
-  return colonIdx > 0 ? trimmed.slice(0, colonIdx) : trimmed
+  const colonIndex = trimmed.lastIndexOf(':')
+  return colonIndex > 0 ? trimmed.slice(0, colonIndex) : trimmed
 }
 
 function isAllowedHostHeader(hostHeader: string, configuredHost: string): boolean {
   const hostname = extractHostnameFromHostHeader(hostHeader)
   if (!hostname) return false
   const normalizedConfigured = configuredHost.trim().toLowerCase()
-  if (
-    hostname === normalizedConfigured ||
-    hostname === `[${normalizedConfigured}]`
-  ) {
+  if (hostname === normalizedConfigured || hostname === `[${normalizedConfigured}]`) {
     return true
   }
-  if (isLoopbackHost(normalizedConfigured) || normalizedConfigured === '0.0.0.0' || normalizedConfigured === '::') {
+  if (
+    isLoopbackHost(normalizedConfigured) ||
+    normalizedConfigured === '0.0.0.0' ||
+    normalizedConfigured === '::'
+  ) {
     return isLoopbackHost(hostname)
   }
   return false
@@ -59,7 +78,10 @@ function isAllowedOriginHeader(originHeader: string, configuredHost: string): bo
   }
 }
 
+/** Default loopback listen host for `OpenAIBridgeServer`. */
 export const DEFAULT_BRIDGE_HOST = '127.0.0.1'
+
+/** Default local TCP port for `OpenAIBridgeServer`. */
 export const DEFAULT_BRIDGE_PORT = 18790
 
 /** Configuration options for `OpenAIBridgeServer`. */
@@ -72,7 +94,7 @@ export interface OpenAIBridgeConfig {
   transformPrompt?: (prompt: string, messages: Array<{ role: string; content: unknown }>) => string
 }
 
-function jsonOpenAiError(message: string, type: string, status: number): Response {
+function createOpenAiErrorResponse(message: string, type: string, status: number): Response {
   return Response.json({ error: { message, type } }, { status })
 }
 
@@ -84,17 +106,45 @@ function readNodeBody(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promise<
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = []
     let totalBytes = 0
-    req.on('data', (chunk: Buffer) => {
+    let isSettled = false
+
+    const cleanup = () => {
+      req.off('data', onData)
+      req.off('end', onEnd)
+      req.off('error', onError)
+    }
+
+    const onData = (chunk: Buffer) => {
+      if (isSettled) return
       totalBytes += chunk.length
       if (totalBytes > maxBytes) {
-        req.destroy()
-        reject(new Error('Request body too large'))
+        isSettled = true
+        cleanup()
+        // Pause instead of destroying the socket so the server can write a proper 413 response.
+        req.pause()
+        reject(new PayloadTooLargeError())
         return
       }
       chunks.push(chunk)
-    })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
+    }
+
+    const onEnd = () => {
+      if (isSettled) return
+      isSettled = true
+      cleanup()
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    }
+
+    const onError = (err: Error) => {
+      if (isSettled) return
+      isSettled = true
+      cleanup()
+      reject(err)
+    }
+
+    req.on('data', onData)
+    req.on('end', onEnd)
+    req.on('error', onError)
   })
 }
 
@@ -142,14 +192,20 @@ export class OpenAIBridgeServer {
 
     const server = createServer((req, res) => {
       void this.handleNodeRequest(req, res).catch((error) => {
+        if (res.destroyed) return
         if (!res.headersSent) {
+          const isTooLarge = error instanceof PayloadTooLargeError
+          const status = isTooLarge ? HTTP_STATUS.PAYLOAD_TOO_LARGE : HTTP_STATUS.INTERNAL_ERROR
           const payload = JSON.stringify({
             error: {
-              message: error instanceof Error ? error.message : String(error),
-              type: 'server_error',
+              message: formatErrorMessage(error),
+              type: isTooLarge ? 'invalid_request_error' : 'server_error',
             },
           })
-          res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+          res.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            ...(isTooLarge ? { connection: 'close' } : {}),
+          })
           res.end(payload)
         } else {
           res.end()
@@ -185,11 +241,11 @@ export class OpenAIBridgeServer {
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 
-  private checkAuth(headers: Headers): boolean {
+  private hasValidAuth(headers: Headers): boolean {
     const expected = this.config.apiKey?.trim()
     if (!expected) return true
     const authHeader = headers.get('authorization') ?? ''
-    const token = authHeader.replace(BEARER_PREFIX_PATTERN, '').trim()
+    const token = authHeader.replace(BEARER_PREFIX_REGEX, '').trim()
     if (!token) return false
     return safeCompareSecrets(token, expected)
   }
@@ -201,12 +257,12 @@ export class OpenAIBridgeServer {
   async fetch(request: Request): Promise<Response> {
     const hostHeader = request.headers.get('host')
     if (hostHeader && !isAllowedHostHeader(hostHeader, this.config.host)) {
-      return jsonOpenAiError('Forbidden Host header', 'forbidden_error', 403)
+      return createOpenAiErrorResponse('Forbidden Host header', 'forbidden_error', HTTP_STATUS.FORBIDDEN)
     }
 
     const originHeader = request.headers.get('origin')
     if (originHeader && !isAllowedOriginHeader(originHeader, this.config.host)) {
-      return jsonOpenAiError('Forbidden Origin header', 'forbidden_error', 403)
+      return createOpenAiErrorResponse('Forbidden Origin header', 'forbidden_error', HTTP_STATUS.FORBIDDEN)
     }
 
     const url = new URL(request.url)
@@ -216,8 +272,8 @@ export class OpenAIBridgeServer {
       return Response.json({ ok: true, service: 'LuckyGemini OpenAI Bridge' })
     }
 
-    if (!this.checkAuth(request.headers)) {
-      return jsonOpenAiError('Invalid API key', 'authentication_error', 401)
+    if (!this.hasValidAuth(request.headers)) {
+      return createOpenAiErrorResponse('Invalid API key', 'authentication_error', HTTP_STATUS.UNAUTHORIZED)
     }
 
     if ((path === '/v1/models' || path === '/models') && request.method === 'GET') {
@@ -230,16 +286,16 @@ export class OpenAIBridgeServer {
     ) {
       const contentType = (request.headers.get('content-type') ?? '').toLowerCase()
       if (!contentType.startsWith('application/json')) {
-        return jsonOpenAiError(
+        return createOpenAiErrorResponse(
           'Content-Type must be application/json',
           'invalid_request_error',
-          415,
+          HTTP_STATUS.UNSUPPORTED_MEDIA_TYPE,
         )
       }
       return this.handleChatCompletions(request)
     }
 
-    return jsonOpenAiError(`Not found: ${path}`, 'not_found_error', 404)
+    return createOpenAiErrorResponse(`Not found: ${path}`, 'not_found_error', HTTP_STATUS.NOT_FOUND)
   }
 
   private async handleModelsRequest(): Promise<Response> {
@@ -257,8 +313,7 @@ export class OpenAIBridgeServer {
         })),
       })
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      return jsonOpenAiError(message, 'upstream_error', 502)
+      return createOpenAiErrorResponse(formatErrorMessage(error), 'upstream_error', HTTP_STATUS.BAD_GATEWAY)
     }
   }
 
@@ -267,12 +322,12 @@ export class OpenAIBridgeServer {
     try {
       body = (await request.json()) as Record<string, unknown>
     } catch {
-      return jsonOpenAiError('Invalid JSON request body', 'invalid_request_error', 400)
+      return createOpenAiErrorResponse('Invalid JSON request body', 'invalid_request_error', HTTP_STATUS.BAD_REQUEST)
     }
 
     const rawMessages = Array.isArray(body.messages) ? body.messages : []
     if (rawMessages.length === 0) {
-      return jsonOpenAiError('`messages` array is required', 'invalid_request_error', 400)
+      return createOpenAiErrorResponse('`messages` array is required', 'invalid_request_error', HTTP_STATUS.BAD_REQUEST)
     }
 
     const model =
@@ -329,8 +384,7 @@ export class OpenAIBridgeServer {
           : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       })
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      return jsonOpenAiError(message, 'upstream_error', 502)
+      return createOpenAiErrorResponse(formatErrorMessage(error), 'upstream_error', HTTP_STATUS.BAD_GATEWAY)
     }
   }
 
@@ -376,7 +430,7 @@ export class OpenAIBridgeServer {
         } catch (error) {
           const errorPayload = {
             error: {
-              message: error instanceof Error ? error.message : String(error),
+              message: formatErrorMessage(error),
               type: 'server_error',
             },
           }
@@ -387,7 +441,7 @@ export class OpenAIBridgeServer {
     })
 
     return new Response(readable, {
-      status: 200,
+      status: HTTP_STATUS.OK,
       headers: {
         'content-type': 'text/event-stream; charset=utf-8',
         'cache-control': 'no-cache, no-transform',
@@ -405,7 +459,7 @@ export class OpenAIBridgeServer {
 
     const rawHostHeader = req.headers.host
     if (rawHostHeader && !isAllowedHostHeader(rawHostHeader, this.config.host)) {
-      res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' })
+      res.writeHead(HTTP_STATUS.FORBIDDEN, { 'content-type': 'application/json; charset=utf-8' })
       res.end(JSON.stringify({ error: { message: 'Forbidden Host header', type: 'forbidden_error' } }))
       return
     }

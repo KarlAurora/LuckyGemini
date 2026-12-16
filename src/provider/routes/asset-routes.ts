@@ -1,22 +1,24 @@
 import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parseLorebookJson } from '../../lorebook/loader.js'
-import { atomicWriteFile } from '../../utils/fs.js'
 import {
   BUILTIN_PERSONA_PRESETS,
   BUILTIN_STYLE_PRESETS,
   normalizePersonaPreset,
 } from '../../persona/presets.js'
+import { atomicWriteFile } from '../../utils/fs.js'
 import {
   MAX_LORE_PREVIEW_LEN,
+  createJsonErrorResponse,
+  createJsonOkResponse,
   getErrorMessage,
-  jsonErr,
-  jsonOk,
   readJsonBody,
   sanitizeFileStem,
   tryReadJsonBody,
   type LuckyGeminiWebUiDeps,
 } from './common.js'
+
+const LINE_SPLIT_REGEX = /\r?\n/
 
 interface JsonImportPayload {
   filename?: string
@@ -38,7 +40,7 @@ async function importJsonAsset<T>(params: {
 }): Promise<Response> {
   const payload = await tryReadJsonBody<JsonImportPayload>(params.request)
   if (!payload || payload.content === undefined) {
-    return jsonErr(params.emptyMessage, 400)
+    return createJsonErrorResponse(params.emptyMessage, 400)
   }
 
   try {
@@ -50,7 +52,7 @@ async function importJsonAsset<T>(params: {
     )
     const validated = params.validate(parsed, stem)
     if (!validated) {
-      return jsonErr(params.invalidMessage, 400)
+      return createJsonErrorResponse(params.invalidMessage, 400)
     }
 
     const dataDir = await params.deps.getDataDir()
@@ -58,9 +60,9 @@ async function importJsonAsset<T>(params: {
     await mkdir(targetDir, { recursive: true })
     await atomicWriteFile(join(targetDir, `${stem}.json`), JSON.stringify(parsed, null, 2))
     await params.deps.reloadAssets()
-    return jsonOk(params.buildResponse(validated))
+    return createJsonOkResponse(params.buildResponse(validated))
   } catch (error) {
-    return jsonErr(`${params.errorPrefix}${getErrorMessage(error)}`, 400)
+    return createJsonErrorResponse(`${params.errorPrefix}${getErrorMessage(error)}`, 400)
   }
 }
 
@@ -103,7 +105,7 @@ export async function handleAssetRoutes(
       id,
       ...style,
     }))
-    return jsonOk({ personas: [...mergedPersonas.values()], styles })
+    return createJsonOkResponse({ personas: [...mergedPersonas.values()], styles })
   }
 
   if (path === '/api/luckygemini/presets/import' && request.method === 'POST') {
@@ -132,12 +134,12 @@ export async function handleAssetRoutes(
   }
 
   if (path === '/api/luckygemini/lorebooks' && request.method === 'GET') {
-    return jsonOk({ books: deps.lorebook.listBooks() })
+    return createJsonOkResponse({ books: deps.lorebook.listBooks() })
   }
 
   if (path === '/api/luckygemini/lorebooks/reload' && request.method === 'POST') {
     const counts = await deps.reloadAssets()
-    return jsonOk({ ...counts, books: deps.lorebook.listBooks() })
+    return createJsonOkResponse({ ...counts, books: deps.lorebook.listBooks() })
   }
 
   if (path === '/api/luckygemini/lorebooks/import' && request.method === 'POST') {
@@ -172,11 +174,11 @@ export async function handleAssetRoutes(
         ? payload.scopeId.trim()
         : undefined
     const scan = deps.lorebook.scan({
-      messages: text.split(/\r?\n/).filter(Boolean),
+      messages: text.split(LINE_SPLIT_REGEX).filter(Boolean),
       scopeId,
       dryRun: true,
     })
-    return jsonOk({
+    return createJsonOkResponse({
       totalTokens: scan.totalTokens,
       budgetTruncated: scan.budgetTruncated,
       activated: scan.activated.map((match) => ({

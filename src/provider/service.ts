@@ -19,12 +19,13 @@ import {
   compileStyleBlock,
   expandMacros,
 } from '../persona/compiler.js'
+import { MS_PER_SECOND } from '../utils/math.js'
+import { formatErrorMessage } from '../utils/text.js'
 import type { WorkspaceConfigManager } from '../workspace/config.js'
 
 const DEFAULT_SERVICE_NAME = 'agy-cli'
 const DEFAULT_PROVIDER_OWNER = 'antigravity-cli'
 const IMAGE_ATTACHMENT_FALLBACK_TEXT = '图片附件'
-const MS_PER_SECOND = 1000
 
 /**
  * Options accepted by `ctx.ai.resolvePersonaContext()` so downstream LLBot plugins
@@ -97,9 +98,6 @@ export interface AgyProviderPluginConfig {
   workspaces?: WorkspaceConfigManager
   lorebook?: LorebookEngine
   getConfig?: () => Config
-  resolvePersonaContext?: (
-    options?: LLBotAiPersonaResolveOptions,
-  ) => Promise<ResolvedPersonaContext | null> | ResolvedPersonaContext | null
 }
 
 interface PreparedTurn {
@@ -124,9 +122,6 @@ export class AgyAiProviderService extends Service implements AiProvider {
   private readonly workspaces?: WorkspaceConfigManager
   private readonly lorebook?: LorebookEngine
   private readonly getConfig?: () => Config
-  private readonly customPersonaResolver?: (
-    options?: LLBotAiPersonaResolveOptions,
-  ) => Promise<ResolvedPersonaContext | null> | ResolvedPersonaContext | null
 
   constructor(ctx: Context, config: AgyProviderPluginConfig) {
     super(ctx, 'ai')
@@ -136,7 +131,6 @@ export class AgyAiProviderService extends Service implements AiProvider {
     this.workspaces = config.workspaces
     this.lorebook = config.lorebook
     this.getConfig = config.getConfig
-    this.customPersonaResolver = config.resolvePersonaContext
   }
 
   private extractMediaFromInput(input: string | ChatMessage[]): IncomingMediaRef[] {
@@ -238,9 +232,6 @@ export class AgyAiProviderService extends Service implements AiProvider {
   async resolvePersonaContext(
     options: LLBotAiPersonaResolveOptions = {},
   ): Promise<ResolvedPersonaContext | null> {
-    if (this.customPersonaResolver) {
-      return await this.customPersonaResolver(options)
-    }
     if (!this.workspaces) return null
 
     const rawScopeId =
@@ -460,7 +451,7 @@ export class AgyAiProviderService extends Service implements AiProvider {
     stats.failures++
     stats.lastError = {
       at: Date.now(),
-      message: error instanceof Error ? error.message : String(error),
+      message: formatErrorMessage(error),
     }
   }
 
@@ -469,10 +460,6 @@ export class AgyAiProviderService extends Service implements AiProvider {
     if (error instanceof AgyDriverError) {
       return new LuckyAiError(error.message, error.kind, { ai, code: error.code })
     }
-    return new LuckyAiError(
-      error instanceof Error ? error.message : String(error),
-      'server',
-      { ai },
-    )
+    return new LuckyAiError(formatErrorMessage(error), 'server', { ai })
   }
 }

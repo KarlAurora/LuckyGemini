@@ -7,19 +7,26 @@ import type { MemoryClarity, MemoryNode } from '../memory/types.js'
 import { listLocalBackups, saveLocalBackupSnapshot } from '../migration/manager.js'
 import { BUILTIN_PERSONA_PRESETS, BUILTIN_STYLE_PRESETS } from '../persona/presets.js'
 import type { AgyAiProviderService } from '../provider/service.js'
+import { cleanupGroupWorkspace } from '../provider/routes/common.js'
 import { clamp } from '../utils/math.js'
-import type { GroupWorkspaceOverride, WorkspaceConfigManager } from '../workspace/config.js'
-import type { AffectManager, MemoryReflectionResult } from './affect.js'
-import { isGroupAllowedByConfig } from './chat-delivery.js'
 import {
+  normalizeWorkspaceScopeId,
+  type GroupWorkspaceOverride,
+  type WorkspaceConfigManager,
+} from '../workspace/config.js'
+import type { AffectManager, MemoryReflectionResult } from './affect.js'
+import type { GroupChatHandler, ScanOutcome } from './chat-handler.js'
+import type { BotEventHandler } from './events.js'
+import type { CircadianProfile, GroupPresenceManager } from './presence.js'
+import {
+  extractCanonicalGroupId,
   isBotAllowedByConfig,
+  isGroupAllowedForScope,
   resolveEffectivePersonaAndStyle,
   resolveSessionScopeId,
   resolveSessionUserId,
   type ChatRuntimeState,
-  type ScanOutcome,
-} from './chat-handler.js'
-import type { CircadianProfile, GroupPresenceManager } from './presence.js'
+} from './session-scope.js'
 import type { StickerManager } from './stickers.js'
 
 const MAX_OVERRIDE_KEYS_PREVIEW = 6
@@ -66,6 +73,8 @@ export interface LuckyGeminiCommandDeps {
   presence?: GroupPresenceManager
   affect?: AffectManager
   workspaces?: WorkspaceConfigManager
+  getChatHandler?: () => Pick<GroupChatHandler, 'clearScopeCaches'> | undefined
+  getEventHandler?: () => Pick<BotEventHandler, 'clearScopeCaches'> | undefined
   triggerLurkScan?: (scopeId: string) => Promise<ScanOutcome>
   triggerReflection?: (scopeId: string) => Promise<MemoryReflectionResult>
   getDataDir?: () => Promise<string>
@@ -479,35 +488,32 @@ async function handleWorkspaceAliasCommand({ deps, argText }: CommandContext): P
 }
 
 async function handleWorkspaceMergeCommand({ deps, argText }: CommandContext): Promise<string> {
-  const { workspaces, memory, affect, presence } = deps
+  const { workspaces, memory, affect } = deps
   if (!workspaces) return '工作区配置管理器尚未初始化。'
   const tokens = argText.trim().split(/\s+/).filter(Boolean)
-  const sourceScope = tokens[0]?.trim()
-  const targetScope = tokens[1]?.trim()
+  const sourceScope = tokens[0] ? normalizeWorkspaceScopeId(tokens[0]) : undefined
+  const targetScope = tokens[1] ? normalizeWorkspaceScopeId(tokens[1]) : undefined
   if (!sourceScope || !targetScope) {
     return '用法：lg ws merge <来源scope> <目标scope>'
   }
   const mergeResult = await memory.mergeGroupWorkspaces(sourceScope, targetScope)
   if (!mergeResult.ok) return '合并失败：来源与目标工作区无效或相同。'
-  await affect?.deleteGroup(sourceScope)
-  presence?.deleteGroup(sourceScope)
-  workspaces.resetGroupOverride(sourceScope)
+  await cleanupGroupWorkspace(deps, sourceScope)
   const addedAlias = workspaces.setScopeAlias(sourceScope, targetScope)
   await Promise.all([workspaces.flush(), affect?.flush(), memory.flushAll()])
   return `已将工作区 ${sourceScope} 合并至 ${targetScope}（合并记忆 ${mergeResult.mergedMemories} 条、画像 ${mergeResult.mergedProfiles} 份、短期记录 ${mergeResult.mergedWorkingMessages} 条）${addedAlias ? `，并已自动绑定归并别名 ${addedAlias.alias} -> ${addedAlias.target}` : ''}。`
 }
 
 async function handleWorkspaceDeleteCommand({ deps, argText }: CommandContext): Promise<string> {
-  const { workspaces, memory, affect, presence } = deps
+  const { workspaces, memory, affect } = deps
   if (!workspaces) return '工作区配置管理器尚未初始化。'
-  const targetScope = argText.trim().split(/\s+/)[0]?.trim()
+  const rawScope = argText.trim().split(/\s+/)[0]
+  const targetScope = rawScope ? normalizeWorkspaceScopeId(rawScope) : undefined
   if (!targetScope) {
     return '用法：lg ws delete <目标scope>'
   }
   const isDeleted = await memory.deleteGroupWorkspace(targetScope)
-  await affect?.deleteGroup(targetScope)
-  presence?.deleteGroup(targetScope)
-  workspaces.resetGroupOverride(targetScope)
+  await cleanupGroupWorkspace(deps, targetScope)
   await Promise.all([workspaces.flush(), affect?.flush()])
   return isDeleted
     ? `已删除重复工作区 ${targetScope}。`
@@ -771,10 +777,7 @@ async function handleStyleCommand({ deps, scopeId, argText }: CommandContext): P
 
   if (target in BUILTIN_STYLE_PRESETS) {
     workspaces.unsetGroupOverrideField(scopeId, 'style')
-    workspaces.setGroupOverride(scopeId, {
-      stylePresetId: target,
-      style: { ...BUILTIN_STYLE_PRESETS[target] },
-    })
+    workspaces.setGroupOverride(scopeId, { stylePresetId: target })
     await workspaces.flush()
     return `已将当前群聊语言风格切换为「${BUILTIN_STYLE_PRESETS[target].name}」。`
   }
@@ -1018,7 +1021,7 @@ async function handleStickerCommand({ deps, argText }: CommandContext): Promise<
   const { stickers } = deps
   if (!stickers) return '表情包库尚未初始化。'
 
-  const { operation, restText } = parseSubcommandArgs(argText, 'list')
+  const { operation } = parseSubcommandArgs(argText, 'list')
   if (operation === 'list') {
     const stickerList = await stickers.list()
     if (stickerList.length === 0) {
@@ -1246,12 +1249,9 @@ function isCommandSessionAllowed(
   if (!isBotAllowedByConfig(session, chatCfg)) return false
   if (session.isDirect) return true
 
-  const canonicalGroupId = scopeId.startsWith('group:') ? scopeId.slice('group:'.length) : undefined
   const rawGroupId = session.guildId || session.channelId
-  const primaryGroupId = canonicalGroupId ?? rawGroupId
-  if (!primaryGroupId) return true
-  if (isGroupAllowedByConfig(primaryGroupId, chatCfg)) return true
-  return Boolean(rawGroupId && isGroupAllowedByConfig(rawGroupId, chatCfg))
+  const canonicalGroupId = extractCanonicalGroupId(scopeId, rawGroupId)
+  return isGroupAllowedForScope(canonicalGroupId, rawGroupId, chatCfg)
 }
 
 function registerGuardedCommand(

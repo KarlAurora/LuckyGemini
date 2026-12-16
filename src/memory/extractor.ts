@@ -6,7 +6,8 @@ import {
   getPreferredDisplayName,
   stripUserIdPrefix,
 } from '../bot/identity.js'
-import { clamp } from '../utils/math.js'
+import { clamp, parseFiniteNumberOr } from '../utils/math.js'
+import { extractFirstJsonObject } from '../utils/text.js'
 import { createHazyGist } from './forgetting.js'
 import {
   MEMORY_TYPES,
@@ -61,14 +62,14 @@ const HEURISTIC_FALLBACK_IMPORTANCE = 4
 const HEURISTIC_FALLBACK_VALENCE = 0.1
 const HEURISTIC_FALLBACK_AROUSAL = 0.25
 
-const NUMERIC_QQ_RE = /^\d{5,}$/
-const TEXT_UID_RE = /(?:QQ|qq|uid)\s*[:：]\s*([A-Za-z0-9_-]+)/g
-const PREFERENCE_RE = /(?:我(?:很|超|挺|最|比较)?(?:喜欢|爱玩|爱吃|爱听|沉迷|推)|我讨厌|我不喜欢)([^，。！？\n]{2,28})/
-const NEGATIVE_PREFERENCE_RE = /讨厌|不喜欢/
-const PLAN_RE = /(?:明天|后天|周末|下周|今晚|待会儿|准备|打算|约定)([^。！？\n]{3,36})/
-const FACT_RE = /(?:以后叫我|我其实是|我现在在|我最近在|我买了个?|我养了)([^，。！？\n]{2,30})/
-const REMEMBER_RE = /(?:记住|别忘了|帮我记一下)[：:\s]*(.{3,80})/
-const JSON_FENCE_RE = /```(?:json)?\s*([\s\S]*?)```/i
+const NUMERIC_QQ_REGEX = /^\d{5,}$/
+const TEXT_UID_REGEX = /(?:QQ|qq|uid)\s*[:：]\s*([A-Za-z0-9_-]+)/g
+const PREFERENCE_REGEX = /(?:我(?:很|超|挺|最|比较)?(?:喜欢|爱玩|爱吃|爱听|沉迷|推)|我讨厌|我不喜欢)([^，。！？\n]{2,28})/
+const NEGATIVE_PREFERENCE_REGEX = /讨厌|不喜欢/
+const PLAN_REGEX = /(?:明天|后天|周末|下周|今晚|待会儿|准备|打算|约定)([^。！？\n]{3,36})/
+const FACT_REGEX = /(?:以后叫我|我其实是|我现在在|我最近在|我买了个?|我养了)([^，。！？\n]{2,30})/
+const REMEMBER_REGEX = /(?:记住|别忘了|帮我记一下)[：:\s]*(.{3,80})/
+const JSON_FENCE_REGEX = /```(?:json)?\s*([\s\S]*?)```/i
 
 /** Candidate memory node extracted from recent conversation before persistence. */
 export interface ExtractedMemoryDraft {
@@ -243,14 +244,6 @@ function buildExtractionPrompt(params: {
   ].join('\n')
 }
 
-function parseFiniteNumber(value: unknown, fallback: number): number {
-  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
-    return fallback
-  }
-  const parsed = Number(value)
-  return Number.isFinite(parsed) ? parsed : fallback
-}
-
 function buildIdentityResolver(
   messages: WorkingMessage[],
   profiles: Record<string, MemberProfile> = {},
@@ -322,13 +315,13 @@ function buildIdentityResolver(
       return [...matched][0]
     }
 
-    if (NUMERIC_QQ_RE.test(stripped)) return stripped
+    if (NUMERIC_QQ_REGEX.test(stripped)) return stripped
     return undefined
   }
 
   const inferParticipantIdsFromText = (text: string): string[] => {
     const found = new Set<string>()
-    for (const match of text.matchAll(TEXT_UID_RE)) {
+    for (const match of text.matchAll(TEXT_UID_REGEX)) {
       const resolved = resolveUserId(match[1])
       if (resolved) found.add(resolved)
     }
@@ -390,14 +383,14 @@ function sanitizeMemoryDrafts(
       participantIds,
       participantNames,
       entities,
-      importance: clamp(parseFiniteNumber(rawMemory.importance, DEFAULT_IMPORTANCE), 1, 10),
+      importance: clamp(parseFiniteNumberOr(rawMemory.importance, DEFAULT_IMPORTANCE), 1, 10),
       emotionalValence: clamp(
-        parseFiniteNumber(rawMemory.emotionalValence, DEFAULT_EMOTIONAL_VALENCE),
+        parseFiniteNumberOr(rawMemory.emotionalValence, DEFAULT_EMOTIONAL_VALENCE),
         -1,
         1,
       ),
       emotionalArousal: clamp(
-        parseFiniteNumber(rawMemory.emotionalArousal, DEFAULT_EMOTIONAL_AROUSAL),
+        parseFiniteNumberOr(rawMemory.emotionalArousal, DEFAULT_EMOTIONAL_AROUSAL),
         0,
         1,
       ),
@@ -436,10 +429,11 @@ function sanitizeProfileUpdates(
     const addFacts = Array.isArray(rawProfile.addFacts)
       ? rawProfile.addFacts.map((item) => String(item).trim()).filter(Boolean)
       : []
-    const warmthDelta =
-      typeof rawProfile.warmthDelta === 'number' && Number.isFinite(rawProfile.warmthDelta)
-        ? clamp(rawProfile.warmthDelta, -MAX_WARMTH_DELTA, MAX_WARMTH_DELTA)
-        : 0
+    const warmthDelta = clamp(
+      parseFiniteNumberOr(rawProfile.warmthDelta, 0),
+      -MAX_WARMTH_DELTA,
+      MAX_WARMTH_DELTA,
+    )
 
     const existing = mergedProfiles.get(userId)
     if (existing) {
@@ -497,9 +491,9 @@ interface HeuristicMessageContext {
 }
 
 function tryExtractPreference(ctx: HeuristicMessageContext): ExtractedMemoryDraft | undefined {
-  const match = ctx.text.match(PREFERENCE_RE)
+  const match = ctx.text.match(PREFERENCE_REGEX)
   if (!match) return undefined
-  const isNegative = NEGATIVE_PREFERENCE_RE.test(match[0])
+  const isNegative = NEGATIVE_PREFERENCE_REGEX.test(match[0])
   const target = match[1].trim()
   const profile = ctx.getProfile(ctx.identity)
   if (!isNegative && target.length <= MAX_HEURISTIC_INTEREST_LENGTH) {
@@ -519,7 +513,7 @@ function tryExtractPreference(ctx: HeuristicMessageContext): ExtractedMemoryDraf
 }
 
 function tryExtractPlan(ctx: HeuristicMessageContext): ExtractedMemoryDraft | undefined {
-  const match = ctx.text.match(PLAN_RE)
+  const match = ctx.text.match(PLAN_REGEX)
   if (!match) return undefined
   const plan = match[0].trim()
   return {
@@ -536,7 +530,7 @@ function tryExtractPlan(ctx: HeuristicMessageContext): ExtractedMemoryDraft | un
 }
 
 function tryExtractFact(ctx: HeuristicMessageContext): ExtractedMemoryDraft | undefined {
-  const match = ctx.text.match(FACT_RE)
+  const match = ctx.text.match(FACT_REGEX)
   if (!match) return undefined
   const detail = match[0].trim()
   const profile = ctx.getProfile(ctx.identity)
@@ -555,7 +549,7 @@ function tryExtractFact(ctx: HeuristicMessageContext): ExtractedMemoryDraft | un
 }
 
 function tryExtractRememberRequest(ctx: HeuristicMessageContext): ExtractedMemoryDraft | undefined {
-  const match = ctx.text.match(REMEMBER_RE)
+  const match = ctx.text.match(REMEMBER_REGEX)
   if (!match) return undefined
   const item = match[1].trim()
   return {
@@ -677,15 +671,14 @@ function tryParseJson(text: string): unknown {
   try {
     return JSON.parse(trimmed)
   } catch {
-    const match = trimmed.match(JSON_FENCE_RE)
-    if (match) {
-      try {
-        return JSON.parse(match[1].trim())
-      } catch {
-        return undefined
-      }
+    const fenced = trimmed.match(JSON_FENCE_REGEX)
+    const candidate = fenced ? fenced[1].trim() : extractFirstJsonObject(trimmed)
+    if (!candidate) return undefined
+    try {
+      return JSON.parse(candidate)
+    } catch {
+      return undefined
     }
-    return undefined
   }
 }
 

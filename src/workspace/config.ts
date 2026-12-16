@@ -254,6 +254,7 @@ export class WorkspaceConfigManager {
   private writeChain: Promise<void> = Promise.resolve()
   private readonly debounceMs: number
   private readonly logger?: { warn?: (message: string) => void }
+  private onOverridesChanged?: () => void
 
   constructor(params: {
     config: Config
@@ -261,16 +262,23 @@ export class WorkspaceConfigManager {
     filePresets?: Map<string, PersonaPreset>
     flushDebounceMs?: number
     logger?: { warn?: (message: string) => void }
+    onOverridesChanged?: () => void
   }) {
     this.config = params.config
     this.filePresets = params.filePresets ?? new Map()
     this.debounceMs = params.flushDebounceMs ?? DEFAULT_FLUSH_DEBOUNCE_MS
     this.logger = params.logger
+    this.onOverridesChanged = params.onOverridesChanged
     if (params.dataDir !== undefined) {
       const base = params.dataDir
       this.dirResolver = typeof base === 'function' ? base : async () => base
     }
     this.syncStaticOverridesFromConfig(params.config)
+  }
+
+  /** Registers or replaces the listener notified whenever runtime overrides change. */
+  setOnOverridesChanged(listener?: () => void): void {
+    this.onOverridesChanged = listener
   }
 
   /** Replaces the global plugin configuration and re-syncs static workspace overrides and aliases. */
@@ -288,21 +296,25 @@ export class WorkspaceConfigManager {
     this.staticOverrides.clear()
     this.staticAliases.clear()
 
-    const aliasEntries = config.workspaces?.scopeAliases ?? []
-    for (const item of aliasEntries) {
-      if (!item?.alias?.trim() || !item?.target?.trim()) continue
-      const fromScope = normalizeWorkspaceScopeId(item.alias)
-      const toScope = normalizeWorkspaceScopeId(item.target)
-      if (fromScope && toScope && fromScope !== toScope) {
-        this.staticAliases.set(fromScope, toScope)
+    const aliasEntries = config.workspaces?.scopeAliases
+    if (aliasEntries) {
+      for (const item of aliasEntries) {
+        if (!item?.alias?.trim() || !item?.target?.trim()) continue
+        const fromScope = normalizeWorkspaceScopeId(item.alias)
+        const toScope = normalizeWorkspaceScopeId(item.target)
+        if (fromScope && toScope && fromScope !== toScope) {
+          this.staticAliases.set(fromScope, toScope)
+        }
       }
     }
 
-    const groupEntries = config.workspaces?.groups ?? []
-    for (const item of groupEntries) {
-      const override = buildStaticGroupOverride(item)
-      if (override) {
-        this.staticOverrides.set(override.scopeId, override)
+    const groupEntries = config.workspaces?.groups
+    if (groupEntries) {
+      for (const item of groupEntries) {
+        const override = buildStaticGroupOverride(item)
+        if (override) {
+          this.staticOverrides.set(override.scopeId, override)
+        }
       }
     }
   }
@@ -333,8 +345,9 @@ export class WorkspaceConfigManager {
     if (readResult.status !== 'ok') {
       this.isReadOnly = true
       this.isLoaded = true
-      const message = `Failed to load persisted workspace config (${readResult.status}); switched to read-only protection`
-      if (this.logger?.warn) this.logger.warn(message)
+      this.logger?.warn?.(
+        `Failed to load persisted workspace config (${readResult.status}); switched to read-only protection`,
+      )
       return
     }
 
@@ -343,7 +356,7 @@ export class WorkspaceConfigManager {
       for (const [key, rawOverride] of Object.entries(parsed.groups)) {
         if (!isSafeObjectKey(key) || !rawOverride || typeof rawOverride !== 'object') continue
         const scopeId = normalizeWorkspaceScopeId(rawOverride.scopeId || key)
-        if (!scopeId || !isSafeObjectKey(scopeId)) continue
+        if (!scopeId) continue
         const styleMigration = normalizeStylePartial(
           rawOverride.style as Record<string, unknown> | undefined,
         )
@@ -354,8 +367,14 @@ export class WorkspaceConfigManager {
           ...(styleMigration.style ? { style: styleMigration.style } : {}),
         }
         const normalized = mergeOverrideLayer(undefined, migratedOverride, scopeId)
-        if (normalized) {
-          this.runtimeOverrides.set(scopeId, normalized)
+        if (!normalized) continue
+        // Preserve any newer in-memory override mutated during cold start before disk load finished.
+        const existingInMemory = this.runtimeOverrides.get(scopeId)
+        const merged = existingInMemory
+          ? mergeOverrideLayer(normalized, existingInMemory, scopeId)
+          : normalized
+        if (merged) {
+          this.runtimeOverrides.set(scopeId, merged)
         }
       }
     }
@@ -365,7 +384,7 @@ export class WorkspaceConfigManager {
         if (!isSafeObjectKey(aliasRaw)) continue
         const fromScope = normalizeWorkspaceScopeId(aliasRaw)
         const toScope = normalizeWorkspaceScopeId(String(targetRaw ?? ''))
-        if (fromScope && toScope && fromScope !== toScope) {
+        if (fromScope && toScope && fromScope !== toScope && !this.runtimeAliases.has(fromScope)) {
           this.runtimeAliases.set(fromScope, toScope)
         }
       }
@@ -392,6 +411,10 @@ export class WorkspaceConfigManager {
       }, this.debounceMs)
       this.flushTimer.unref?.()
     }
+  }
+
+  private notifyOverridesChanged(): void {
+    this.onOverridesChanged?.()
   }
 
   /** Atomically persists any pending runtime overrides and aliases to `workspaces/groups.json`. */
@@ -526,6 +549,7 @@ export class WorkspaceConfigManager {
       this.runtimeOverrides.delete(canonicalScope)
     }
     this.markDirty()
+    this.notifyOverridesChanged()
     return this.getOverride(canonicalScope)
   }
 
@@ -556,6 +580,7 @@ export class WorkspaceConfigManager {
       else this.runtimeOverrides.delete(canonicalScope)
     }
     this.markDirty()
+    this.notifyOverridesChanged()
     return this.getOverride(canonicalScope)
   }
 
@@ -591,6 +616,7 @@ export class WorkspaceConfigManager {
       this.runtimeOverrides.set(canonicalScope, previous)
     }
     this.markDirty()
+    this.notifyOverridesChanged()
     return true
   }
 
@@ -600,7 +626,10 @@ export class WorkspaceConfigManager {
   resetGroupOverride(scopeId: string): boolean {
     const canonicalScope = this.resolveCanonicalScopeId(scopeId)
     const existed = this.runtimeOverrides.delete(canonicalScope)
-    if (existed) this.markDirty()
+    if (existed) {
+      this.markDirty()
+      this.notifyOverridesChanged()
+    }
     return existed
   }
 
@@ -754,6 +783,7 @@ export class WorkspaceConfigManager {
 
     this.markDirty()
     await this.flush()
+    this.notifyOverridesChanged()
     return { groupsImported, aliasesImported }
   }
 }

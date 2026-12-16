@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { dedupeByKey } from '../utils/collections.js'
 import { neutralizeActionTags } from '../utils/fs.js'
-import { roundTo } from '../utils/math.js'
+import { MS_PER_HOUR, roundTo } from '../utils/math.js'
 import { computeTokenOverlapSimilarity } from './retriever.js'
 import {
   GLOBAL_MEMORY_SCOPE,
@@ -12,30 +13,23 @@ import {
   type PromotionReason,
 } from './types.js'
 
-const MS_PER_HOUR = 3_600_000
 const LONG_AGE_STABILITY_MULTIPLIER = 1.5
 const PROFILE_PROMOTION_MIN_DETAILS = 2
 const PROFILE_PROMOTION_WARMTH_THRESHOLD = 0.45
 const PROFILE_SYNC_FAMILIARITY_DELTA = 5
 const EXISTING_GLOBAL_STABILITY_BOOST = 1.2
 const NEW_GLOBAL_STABILITY_BOOST = 1.35
+const SUMMARY_REPLACE_LENGTH_RATIO = 0.85
 
 /**
- * Trims, case-insensitively deduplicates, and caps a list of strings preserving insertion order.
+ * Trims, neutralizes action tags, case-insensitively deduplicates, and caps a list of strings.
  */
 export function cleanStringList(items: string[], maxLen = 20): string[] {
-  const seen = new Set<string>()
-  const result: string[] = []
-  for (const item of items) {
-    const trimmed = neutralizeActionTags(item.trim())
-    if (!trimmed) continue
-    const key = trimmed.toLowerCase()
-    if (seen.has(key)) continue
-    seen.add(key)
-    result.push(trimmed)
-    if (result.length >= maxLen) break
-  }
-  return result
+  return dedupeByKey(
+    items.map((item) => neutralizeActionTags(item.trim())),
+    (trimmed) => trimmed.toLowerCase(),
+    maxLen,
+  )
 }
 
 /**
@@ -57,6 +51,57 @@ export function mergeUniqueCaseInsensitive(
     merged.push(trimmed)
   }
   return merged.slice(-maxLen)
+}
+
+/**
+ * Archives superseded nicknames into `profile.aliases` (excluding currently active names)
+ * and merges trait/interest/fact lists onto `profile` within `MEMORY_LIMITS`.
+ */
+export function mergeMemberProfileCollections(
+  profile: MemberProfile,
+  additions: {
+    candidateAliases?: string[]
+    traits?: string[]
+    interests?: string[]
+    notableFacts?: string[]
+  },
+): void {
+  if (additions.candidateAliases && additions.candidateAliases.length > 0) {
+    const activeNames = new Set(
+      [profile.userId, profile.displayName, profile.userNick, profile.groupNick]
+        .filter((name): name is string => Boolean(name))
+        .map((name) => name.toLowerCase()),
+    )
+    const filteredAliases = additions.candidateAliases.filter(
+      (name) => name && !activeNames.has(name.toLowerCase()),
+    )
+    profile.aliases = mergeUniqueCaseInsensitive(
+      profile.aliases,
+      filteredAliases,
+      MEMORY_LIMITS.maxProfileAliases,
+    )
+  }
+  if (additions.traits && additions.traits.length > 0) {
+    profile.traits = mergeUniqueCaseInsensitive(
+      profile.traits,
+      additions.traits,
+      MEMORY_LIMITS.maxProfileTraits,
+    )
+  }
+  if (additions.interests && additions.interests.length > 0) {
+    profile.interests = mergeUniqueCaseInsensitive(
+      profile.interests,
+      additions.interests,
+      MEMORY_LIMITS.maxProfileInterests,
+    )
+  }
+  if (additions.notableFacts && additions.notableFacts.length > 0) {
+    profile.notableFacts = mergeUniqueCaseInsensitive(
+      profile.notableFacts,
+      additions.notableFacts,
+      MEMORY_LIMITS.maxProfileFacts,
+    )
+  }
 }
 
 /**
@@ -171,16 +216,14 @@ export function promoteNodeToGlobalState(params: {
       existing.stabilityHours,
       sourceNode.stabilityHours * EXISTING_GLOBAL_STABILITY_BOOST,
     )
-    // Preserve richer or newer summary wording instead of silently discarding source details
     if (
       sourceNode.summary.length > existing.summary.length ||
       (sourceNode.createdAt > existing.createdAt &&
-        sourceNode.summary.length >= Math.floor(existing.summary.length * 0.85))
+        sourceNode.summary.length >= Math.floor(existing.summary.length * SUMMARY_REPLACE_LENGTH_RATIO))
     ) {
       existing.summary = sourceNode.summary
       if (sourceNode.gist) existing.gist = sourceNode.gist
     }
-    // Do not artificially reset forgetting decay on deduplication — only carry forward actual recall timestamp
     if (Number.isFinite(sourceNode.lastRecalledAt)) {
       existing.lastRecalledAt = Math.max(existing.lastRecalledAt, sourceNode.lastRecalledAt)
     }
@@ -244,12 +287,6 @@ export function promoteProfileToGlobalState(
   if (sourceProfile.userNick) existing.userNick = sourceProfile.userNick
   if (sourceProfile.groupNick) existing.groupNick = sourceProfile.groupNick
 
-  const activeNames = new Set(
-    [existing.userId, existing.displayName, existing.userNick, existing.groupNick]
-      .filter((name): name is string => Boolean(name))
-      .map((name) => name.toLowerCase()),
-  )
-
   const candidateAliases = [
     ...sourceProfile.aliases,
     ...(previousGroupNick && sourceProfile.groupNick && previousGroupNick !== sourceProfile.groupNick
@@ -258,28 +295,13 @@ export function promoteProfileToGlobalState(
     ...(previousUserNick && sourceProfile.userNick && previousUserNick !== sourceProfile.userNick
       ? [previousUserNick]
       : []),
-  ].filter((name) => !activeNames.has(name.toLowerCase()))
-
-  existing.aliases = mergeUniqueCaseInsensitive(
-    existing.aliases,
+  ]
+  mergeMemberProfileCollections(existing, {
     candidateAliases,
-    MEMORY_LIMITS.maxProfileAliases,
-  )
-  existing.traits = mergeUniqueCaseInsensitive(
-    existing.traits,
-    sourceProfile.traits,
-    MEMORY_LIMITS.maxProfileTraits,
-  )
-  existing.interests = mergeUniqueCaseInsensitive(
-    existing.interests,
-    sourceProfile.interests,
-    MEMORY_LIMITS.maxProfileInterests,
-  )
-  existing.notableFacts = mergeUniqueCaseInsensitive(
-    existing.notableFacts,
-    sourceProfile.notableFacts,
-    MEMORY_LIMITS.maxProfileFacts,
-  )
+    traits: sourceProfile.traits,
+    interests: sourceProfile.interests,
+    notableFacts: sourceProfile.notableFacts,
+  })
   existing.familiarity = Math.max(existing.familiarity, sourceProfile.familiarity)
   existing.warmth = roundTo((existing.warmth + sourceProfile.warmth) / 2, 2)
   existing.interactionCount = Math.max(existing.interactionCount, sourceProfile.interactionCount)

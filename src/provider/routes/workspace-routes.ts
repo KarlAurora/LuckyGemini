@@ -1,14 +1,13 @@
 import { GLOBAL_MEMORY_SCOPE } from '../../memory/types.js'
-import type { GroupWorkspaceOverride } from '../../workspace/config.js'
 import {
   cleanupGroupWorkspace,
-  jsonErr,
-  jsonOk,
+  createJsonErrorResponse,
+  createJsonOkResponse,
   readJsonBody,
   type LuckyGeminiWebUiDeps,
 } from './common.js'
 
-/** Handles group workspace discovery, merge/delete lifecycle, and per-group override routes. */
+/** Handles group workspace discovery, merge/delete lifecycle, and read-only detail inspection routes. */
 export async function handleWorkspaceRoutes(
   path: string,
   url: URL,
@@ -37,7 +36,7 @@ export async function handleWorkspaceRoutes(
         isGlobal: false,
       })),
     ]
-    return jsonOk({
+    return createJsonOkResponse({
       groups: [GLOBAL_MEMORY_SCOPE, ...groups],
       groupDetails,
       scopeAliases: deps.workspaces?.listScopeAliases() ?? [],
@@ -54,15 +53,15 @@ export async function handleWorkspaceRoutes(
     const targetGroupId = String(body.targetGroupId ?? '').trim()
     const shouldCreateAlias = body.createAlias !== false
     if (!sourceGroupId || !targetGroupId || sourceGroupId === targetGroupId) {
-      return jsonErr('请指定两个不同的来源与目标工作区 ID', 400)
+      return createJsonErrorResponse('请指定两个不同的来源与目标工作区 ID', 400)
     }
     if (sourceGroupId === GLOBAL_MEMORY_SCOPE || targetGroupId === GLOBAL_MEMORY_SCOPE) {
-      return jsonErr('全局工作区不可作为普通群合并对象', 400)
+      return createJsonErrorResponse('全局工作区不可作为普通群合并对象', 400)
     }
 
     const merged = await deps.memory.mergeGroupWorkspaces(sourceGroupId, targetGroupId)
     if (!merged.ok) {
-      return jsonErr('合并工作区失败', 400)
+      return createJsonErrorResponse('合并工作区失败', 400)
     }
 
     await cleanupGroupWorkspace(deps, sourceGroupId)
@@ -70,26 +69,26 @@ export async function handleWorkspaceRoutes(
       ? deps.workspaces?.setScopeAlias(sourceGroupId, targetGroupId)
       : undefined
     await Promise.all([deps.workspaces?.flush(), deps.affect?.flush(), deps.memory.flushAll()])
-    return jsonOk({ ...merged, alias: alias ?? null })
+    return createJsonOkResponse({ ...merged, alias: alias ?? null })
   }
 
   if (path === '/api/luckygemini/groups/delete' && request.method === 'POST') {
     const body = await readJsonBody<{ groupId?: unknown }>(request)
     const groupId = String(body.groupId ?? '').trim()
     if (!groupId || groupId === GLOBAL_MEMORY_SCOPE) {
-      return jsonErr('请指定要删除的非全局工作区 ID', 400)
+      return createJsonErrorResponse('请指定要删除的非全局工作区 ID', 400)
     }
 
     const ok = await deps.memory.deleteGroupWorkspace(groupId)
     await cleanupGroupWorkspace(deps, groupId)
     await Promise.all([deps.workspaces?.flush(), deps.affect?.flush()])
-    return jsonOk({ ok })
+    return createJsonOkResponse({ ok })
   }
 
   if (path === '/api/luckygemini/workspaces' && request.method === 'GET') {
     const workspaces = deps.workspaces
     if (!workspaces) {
-      return jsonOk({ workspaces: [] })
+      return createJsonOkResponse({ workspaces: [] })
     }
     const observedGroups = await deps.memory.listGroupIds()
     const allScopes = [...new Set([...workspaces.listConfiguredScopeIds(), ...observedGroups])]
@@ -112,66 +111,22 @@ export async function handleWorkspaceRoutes(
         },
       }
     })
-    return jsonOk({ workspaces: items })
+    return createJsonOkResponse({ workspaces: items })
   }
 
   if (path === '/api/luckygemini/workspaces/detail' && request.method === 'GET') {
     if (!deps.workspaces) {
-      return jsonErr('工作区配置管理器未初始化', 503)
+      return createJsonErrorResponse('工作区配置管理器未初始化', 503)
     }
     const scopeId = url.searchParams.get('scopeId')?.trim()
     if (!scopeId) {
-      return jsonErr('scopeId 为必填项', 400)
+      return createJsonErrorResponse('scopeId 为必填项', 400)
     }
-    return jsonOk({
+    return createJsonOkResponse({
       scopeId,
       override: deps.workspaces.getOverride(scopeId) ?? null,
       resolved: deps.workspaces.resolve(scopeId),
     })
-  }
-
-  if (path === '/api/luckygemini/workspaces/update' && request.method === 'POST') {
-    if (!deps.workspaces) {
-      return jsonErr('工作区配置管理器未初始化', 503)
-    }
-    const body = await readJsonBody<{
-      scopeId?: unknown
-      replace?: unknown
-      override?: unknown
-    }>(request)
-    const scopeId = String(body.scopeId ?? '').trim()
-    if (!scopeId) {
-      return jsonErr('scopeId 为必填项', 400)
-    }
-
-    const isReplace = Boolean(body.replace)
-    const rawOverride =
-      body.override && typeof body.override === 'object'
-        ? (body.override as Omit<GroupWorkspaceOverride, 'scopeId' | 'updatedAt'>)
-        : undefined
-    if (!isReplace && !rawOverride) {
-      return jsonErr('override 对象为必填项', 400)
-    }
-
-    const override = isReplace
-      ? deps.workspaces.replaceGroupOverride(scopeId, rawOverride)
-      : deps.workspaces.setGroupOverride(scopeId, rawOverride!)
-    await deps.workspaces.flush()
-    return jsonOk({ override: override ?? null, resolved: deps.workspaces.resolve(scopeId) })
-  }
-
-  if (path === '/api/luckygemini/workspaces/reset' && request.method === 'POST') {
-    if (!deps.workspaces) {
-      return jsonErr('工作区配置管理器未初始化', 503)
-    }
-    const body = await readJsonBody<{ scopeId?: unknown }>(request)
-    const scopeId = String(body.scopeId ?? '').trim()
-    if (!scopeId) {
-      return jsonErr('scopeId 为必填项', 400)
-    }
-    const ok = deps.workspaces.resetGroupOverride(scopeId)
-    await deps.workspaces.flush()
-    return jsonOk({ ok, resolved: deps.workspaces.resolve(scopeId) })
   }
 
   return undefined

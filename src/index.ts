@@ -4,14 +4,14 @@ import type { Context } from '@luckylillia/plugin-sdk'
 import { AgyDriver } from './agy/driver.js'
 import type { AgyDriverConfig, AgyExecutor } from './agy/types.js'
 import { AffectManager } from './bot/affect.js'
-import {
-  GroupChatHandler,
-  resolveEffectivePersonaAndStyle,
-  type ChatRuntimeState,
-} from './bot/chat-handler.js'
+import { GroupChatHandler } from './bot/chat-handler.js'
 import { registerLuckyGeminiCommands } from './bot/commands.js'
 import { BotEventHandler } from './bot/events.js'
 import { GroupPresenceManager } from './bot/presence.js'
+import {
+  resolveEffectivePersonaAndStyle,
+  type ChatRuntimeState,
+} from './bot/session-scope.js'
 import { StickerManager } from './bot/stickers.js'
 import { OpenAIBridgeServer, type OpenAIBridgeConfig } from './bridge/openai-server.js'
 import { Config } from './config.js'
@@ -20,13 +20,14 @@ import { loadLorebooksFromDir, normalizeLoreEntry } from './lorebook/loader.js'
 import { BilibiliVideoCache } from './media/bilibili.js'
 import { MediaStager } from './media/staging.js'
 import { GroupMemoryManager } from './memory/manager.js'
-import { compilePersonaBlock, compileStyleBlock } from './persona/compiler.js'
+import { compilePersonaBlock, compileStyleBlock, expandMacros } from './persona/compiler.js'
 import { loadPersonaPresetsFromDir } from './persona/presets.js'
 import { AgyAiProviderService, type AgyProviderState } from './provider/service.js'
 import {
   createAiProviderWebUiHandler,
   createLuckyGeminiWebUiHandler,
 } from './provider/webui-routes.js'
+import { MS_PER_MINUTE, MS_PER_SECOND } from './utils/math.js'
 import { WorkspaceConfigManager } from './workspace/config.js'
 
 const DEFAULT_DATA_DIR_NAME = '.lucky-gemini-data'
@@ -40,16 +41,13 @@ const MIN_LURK_TICK_INTERVAL_SEC = 15
 const MAX_LURK_POLL_INTERVAL_SEC = 30
 const IDLE_CHECK_INTERVAL_MS = 30_000
 const MIN_REFLECTION_INTERVAL_MIN = 5
-const MS_PER_MINUTE = 60_000
-const MS_PER_SECOND = 1_000
 
 export const name = 'lucky-gemini'
 export { Config }
 export type { Config as LuckyGeminiConfig } from './config.js'
 
-// Re-export core modules for programmatic use & testing
+// Public programmatic API & cross-plugin type exports
 export { AgyDriver } from './agy/driver.js'
-export { formatChatMessagesForAgy } from './agy/message-format.js'
 export { AgyDriverError } from './agy/types.js'
 export type {
   AgyDriverConfig,
@@ -58,164 +56,12 @@ export type {
   AgyRunRequest,
   AgyRunResult,
 } from './agy/types.js'
-export { LorebookEngine } from './lorebook/engine.js'
-export { loadLorebookFile, loadLorebooksFromDir, parseLorebookJson } from './lorebook/loader.js'
-export type { Lorebook, LoreEntry, LoreScanOutput } from './lorebook/types.js'
-export {
-  GroupMemoryManager,
-  isEligibleForLongTermPromotion,
-  isProfileEligibleForGlobalPromotion,
-} from './memory/manager.js'
-export { GLOBAL_MEMORY_SCOPE } from './memory/types.js'
-export { WorkspaceConfigManager, normalizeWorkspaceScopeId } from './workspace/config.js'
-export type {
-  GroupChatOverride,
-  GroupMemoryOverride,
-  GroupWorkspaceOverride,
-  ResolvedWorkspaceConfig,
-} from './workspace/config.js'
-export {
-  classifyClarity,
-  computeInitialStabilityHours,
-  computeRetrievability,
-  reinforceMemoryOnRecall,
-} from './memory/forgetting.js'
-export type {
-  GroupMemoryState,
-  MemberProfile,
-  MemoryNode,
-  MemoryRecallResult,
-} from './memory/types.js'
-export { assembleChatPrompt } from './prompt/assembler.js'
 export { AgyAiProviderService, LuckyAiError } from './provider/service.js'
 export type {
   LLBotAiPersonaResolveOptions,
   ResolvedPersonaContext,
 } from './provider/service.js'
 export { OpenAIBridgeServer } from './bridge/openai-server.js'
-export { MediaStager } from './media/staging.js'
-export {
-  BilibiliVideoCache,
-  DEFAULT_BILIBILI_CONFIG,
-  computeWbiMixinKey,
-  extractBilibiliLinks,
-  formatBilibiliVideoSummary,
-  parseBilibiliUrl,
-  selectDashStreams,
-  signWbiParams,
-} from './media/bilibili.js'
-export type {
-  BilibiliCachedVideo,
-  BilibiliConfig,
-  BilibiliDashPayload,
-  BilibiliDashStream,
-  BilibiliLinkCandidate,
-  BilibiliMaxQuality,
-  BilibiliResolveResult,
-  BilibiliScopeSighting,
-  BilibiliSelectedVideo,
-  BilibiliVideoCacheOptions,
-  ExtractedCardLink,
-} from './media/bilibili.js'
-export { StickerManager } from './bot/stickers.js'
-export { extractRichMessageContent } from './bot/forward.js'
-export {
-  parseModelActions,
-  renderTextWithFaces,
-  renderBubbleElements,
-  executeBotReaction,
-  executeBotPoke,
-} from './bot/actions.js'
-export type {
-  ParsedModelActions,
-  ParsedReplyBubble,
-  TargetedReactionAction,
-  TargetedPokeAction,
-  ResolvedAtTarget,
-} from './bot/actions.js'
-export {
-  GroupPresenceManager,
-  DEFAULT_PRESENCE_CONFIG,
-  computeHourMultiplier,
-  computeWeekdayMultiplier,
-  computeBoredomMultiplier,
-  computeLurkScanProbability,
-  selectLurkShortContext,
-} from './bot/presence.js'
-export type {
-  GroupPresenceMode,
-  CircadianProfile,
-  PresenceConfig,
-  LurkProbabilityBreakdown,
-  GroupPresenceRecord,
-  GroupPresenceSnapshot,
-} from './bot/presence.js'
-export {
-  AffectManager,
-  DEFAULT_AFFECT_CONFIG,
-  analyzeMessageAtmosphere,
-  applyHomeostaticDrift,
-  buildAffectStyleGuidance,
-  computeAffectFrequencyMultiplier,
-  describeAtmosphereScore,
-  describeInterest,
-  describeMood,
-} from './bot/affect.js'
-export type {
-  AffectConfig,
-  AffectReflectionEntry,
-  EffectiveAffectView,
-  GlobalAffectState,
-  GroupAffectState,
-  MemoryReflectionResult,
-  ModelAffectFeedback,
-  ReflectionMode,
-} from './bot/affect.js'
-export { GroupChatHandler } from './bot/chat-handler.js'
-export type { ScanOutcome } from './bot/chat-handler.js'
-export {
-  BotEventHandler,
-  detectPokeEvent,
-  detectReactionEvent,
-  parseNTGroupNudge,
-  parseNTFriendNudge,
-} from './bot/events.js'
-export type { NTFriendNudgePayload, NTGroupNudgePayload } from './bot/events.js'
-export { getQQInternal, isNTQQPlatform } from './bot/platform.js'
-export type { NTQQNativeGroups, QQInternalApi } from './bot/platform.js'
-export { resolveEmojiSpec, describeEmojiId, QQ_EMOJI_CATALOG } from './bot/emoji-catalog.js'
-export {
-  BACKUP_FORMAT,
-  BACKUP_SCHEMA_VERSION,
-  BACKUP_SECTION_KEYS,
-  buildBackupFilename,
-  computeSectionsChecksum,
-  decodeAndValidateBackupBundle,
-  encodeBackupBundle,
-  exportMigrationBundle,
-  getMigrationSummary,
-  importMigrationBundle,
-  listLocalBackups,
-  readLocalBackupFile,
-  resolveImportedConfig,
-  saveLocalBackupSnapshot,
-} from './migration/manager.js'
-export type {
-  BackupAssetFile,
-  BackupCounts,
-  BackupExportOptions,
-  BackupImportMode,
-  BackupImportOptions,
-  BackupImportResult,
-  BackupInspectionReport,
-  BackupSectionKey,
-  BackupStickerItem,
-  LocalBackupFileInfo,
-  LuckyGeminiBackupBundle,
-  LuckyGeminiBackupSections,
-  MigrationDeps,
-  MigrationSummary,
-} from './migration/manager.js'
 
 /** Optional dependency overrides and test hooks accepted by `apply()`. */
 export interface LuckyGeminiApplyOptions {
@@ -517,7 +363,11 @@ function setupOpenAIBridge(params: {
           const loreScan = params.runtime.config.lorebook.enabled
             ? params.lorebook.scan({ messages: [prompt], dryRun: true })
             : undefined
-          const loreText = loreScan?.activated.map((match) => match.entry.content).join('\n\n') ?? ''
+          const loreText =
+            loreScan?.activated
+              .map((match) => expandMacros(match.entry.content.trim(), macros))
+              .filter(Boolean)
+              .join('\n\n') ?? ''
           return [
             compilePersonaBlock(persona, macros),
             compileStyleBlock(style, macros),
@@ -615,11 +465,8 @@ export function apply(
     return resolvedDataDirPromise
   }
 
-  const resolveAgySandboxCwd = async (): Promise<string> => {
-    const dir = join(await getDataDir(), AGY_SANDBOX_CWD_SUBDIR)
-    await mkdir(dir, { recursive: true })
-    return dir
-  }
+  const resolveAgySandboxCwd = async (): Promise<string> =>
+    join(await getDataDir(), AGY_SANDBOX_CWD_SUBDIR)
 
   const ownDriver = options.executor
     ? undefined
@@ -652,6 +499,7 @@ export function apply(
     resolveGroupConfig: (scopeId) => workspaces.resolveAffect(scopeId),
   })
   let activeChatHandler: GroupChatHandler | undefined
+  let activeEventHandler: BotEventHandler | undefined
 
   const lorebook = new LorebookEngine(buildLorebookConfig(config.lorebook))
   const memory = new GroupMemoryManager({
@@ -701,6 +549,7 @@ export function apply(
     rng,
     getChatHandler: () => activeChatHandler,
   })
+  workspaces.setOnOverridesChanged(() => timers.rescheduleLurk())
 
   const bridgeController = setupOpenAIBridge({ ctx, logger, executor, runtime, lorebook })
 
@@ -769,6 +618,7 @@ export function apply(
         affect,
         workspaces,
         getChatHandler: () => activeChatHandler,
+        getEventHandler: () => activeEventHandler,
         runtime,
         getDataDir,
         reloadAssets,
@@ -822,6 +672,12 @@ export function apply(
       (scopeId) => handler.tryAcquireScopeLock(scopeId),
     )
     eventHandler.register()
+    activeEventHandler = eventHandler
+    botCtx.effect(() => () => {
+      if (activeEventHandler === eventHandler) {
+        activeEventHandler = undefined
+      }
+    })
   })
 
   // Register `/lg` command suite
@@ -838,6 +694,8 @@ export function apply(
       presence,
       affect,
       workspaces,
+      getChatHandler: () => activeChatHandler,
+      getEventHandler: () => activeEventHandler,
       triggerLurkScan: (scopeId) =>
         activeChatHandler
           ? activeChatHandler.triggerLurkScanForGroup(scopeId)

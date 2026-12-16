@@ -1,11 +1,15 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { createGunzip, gunzipSync, gzip as gzipCallback, gzipSync } from 'node:zlib'
 import type { AffectManager, PersistedAffectState } from '../bot/affect.js'
-import type { ChatRuntimeState, GroupChatHandler } from '../bot/chat-handler.js'
+import type { GroupChatHandler } from '../bot/chat-handler.js'
+import type { BotEventHandler } from '../bot/events.js'
 import type { GroupPresenceManager } from '../bot/presence.js'
+import type { ChatRuntimeState } from '../bot/session-scope.js'
 import type { StickerEntry, StickerManager } from '../bot/stickers.js'
 import { Config } from '../config.js'
 import { parseLorebookJson } from '../lorebook/loader.js'
@@ -15,9 +19,22 @@ import { normalizePersonaPreset } from '../persona/presets.js'
 import { atomicWriteFile } from '../utils/fs.js'
 import type { GroupWorkspaceOverride, WorkspaceConfigManager } from '../workspace/config.js'
 
+function readPluginPackageVersion(): string {
+  try {
+    const pkgPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../package.json')
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown }
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim()
+    }
+  } catch {
+    // Fallback if package.json is unavailable in an exotic test bundle
+  }
+  return '0.2.0'
+}
+
 export const BACKUP_FORMAT = 'luckygemini-migration-bundle' as const
 export const BACKUP_SCHEMA_VERSION = 1 as const
-export const PLUGIN_BACKUP_VERSION = '0.2.0'
+export const PLUGIN_BACKUP_VERSION = readPluginPackageVersion()
 
 export const BACKUP_SECTION_KEYS = [
   'config',
@@ -208,6 +225,10 @@ export interface MigrationDeps {
     | (Pick<GroupChatHandler, 'clearScopeCaches'> &
         Partial<Pick<GroupChatHandler, 'clearAllScopeCaches'>>)
     | undefined
+  getEventHandler?: () =>
+    | (Pick<BotEventHandler, 'clearScopeCaches'> &
+        Partial<Pick<BotEventHandler, 'clearAllScopeCaches'>>)
+    | undefined
   getDataDir: () => Promise<string>
   reloadAssets: () => Promise<{ presets: number; lorebooks: number }>
   applyConfigInRuntime?: (next: Config) => void
@@ -305,7 +326,7 @@ function mergeConfigSection<T extends object>(
 export function resolveImportedConfig(
   currentConfig: Config,
   incomingConfig: unknown,
-  options: { preserveLocalPaths?: boolean; hasBundledAssets?: { personas?: boolean; lorebooks?: boolean } } = {},
+  options: { preserveLocalPaths?: boolean } = {},
 ): Config {
   const incoming = isPlainObject(incomingConfig) ? incomingConfig : {}
   const preserveLocalPaths = options.preserveLocalPaths !== false
@@ -444,7 +465,13 @@ function parseAndValidateBundleJsonText(
   } catch {
     throw new Error('无法解析迁移包 JSON：文件格式不正确或已截断')
   }
+  return validateParsedBundleObject(parsed, meta)
+}
 
+function validateParsedBundleObject(
+  parsed: unknown,
+  meta: { compressed: boolean; sizeBytes: number },
+): { bundle: LuckyGeminiBackupBundle; inspection: BackupInspectionReport } {
   if (!isPlainObject(parsed)) {
     throw new Error('迁移包根节点必须为 JSON 对象')
   }
@@ -1022,10 +1049,10 @@ export async function importMigrationBundle(
   const { bundle, inspection } =
     typeof rawInput === 'string' || rawInput instanceof Uint8Array
       ? await decodeAndValidateBackupBundleAsync(rawInput)
-      : {
-          bundle: rawInput,
-          inspection: (await decodeAndValidateBackupBundleAsync(JSON.stringify(rawInput))).inspection,
-        }
+      : validateParsedBundleObject(rawInput, {
+          compressed: false,
+          sizeBytes: Buffer.byteLength(JSON.stringify(rawInput), 'utf8'),
+        })
 
   const mode: BackupImportMode = options.mode === 'merge' ? 'merge' : 'replace'
   const preserveLocalPaths = options.preserveLocalPaths !== false
@@ -1085,10 +1112,6 @@ export async function importMigrationBundle(
   if (selectedSet.has('config') && bundle.sections.config) {
     appliedConfig = resolveImportedConfig(deps.runtime.config, bundle.sections.config, {
       preserveLocalPaths,
-      hasBundledAssets: {
-        personas: selectedSet.has('personas'),
-        lorebooks: selectedSet.has('lorebooks'),
-      },
     })
     if (deps.applyConfigInRuntime) {
       deps.applyConfigInRuntime(appliedConfig)
@@ -1188,10 +1211,11 @@ export async function importMigrationBundle(
     appliedSections.push('stickers')
   }
 
-  // 7. Reset volatile runtime caches on full replacement so stale buffers/presence don't linger
+  // 7. Reset volatile runtime caches on full replacement so stale buffers/presence/cooldowns don't linger
   if (mode === 'replace' && (selectedSet.has('memories') || selectedSet.has('workspaces'))) {
     deps.presence?.clearAll()
     deps.getChatHandler?.()?.clearAllScopeCaches?.()
+    deps.getEventHandler?.()?.clearAllScopeCaches?.()
   }
 
   // Ensure global memory scope is never left out of sync

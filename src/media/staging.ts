@@ -5,14 +5,17 @@ import { isIP } from 'node:net'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Http } from '@luckylillia/plugin-sdk'
+import { BYTES_PER_KB, BYTES_PER_MB, MS_PER_MINUTE } from '../utils/math.js'
+import { formatErrorMessage, readStreamBytesBounded } from '../utils/text.js'
 
 const MEDIA_CACHE_SUBDIR = 'media-cache'
 const DEFAULT_MAX_STAGED_FILES = 6
-const MIN_MAX_BYTES_PER_FILE = 256 * 1024
-const DEFAULT_MAX_BYTES_PER_FILE = 10 * 1024 * 1024
+const STAGE_FETCH_CONCURRENCY = 3
+const MIN_MAX_BYTES_PER_FILE = 256 * BYTES_PER_KB
+const DEFAULT_MAX_BYTES_PER_FILE = 10 * BYTES_PER_MB
 const HTTP_DOWNLOAD_TIMEOUT_MS = 15_000
 const MAX_HTTP_REDIRECTS = 3
-const DEFAULT_PRUNE_MAX_AGE_MS = 30 * 60_000
+const DEFAULT_PRUNE_MAX_AGE_MS = 30 * MS_PER_MINUTE
 const UNC_PATH_REGEX = /^(?:\\\\|\/\/)/
 const ERROR_SNIFF_HEAD_BYTES = 64
 const TURN_ID_RANDOM_CHARS = 6
@@ -48,8 +51,10 @@ const ERROR_TEXT_MIMES = new Set([
 
 const ERROR_TEXT_HEAD_PREFIXES = ['<!doctype html', '<html', '{"retcode"', '{"error"']
 
+/** Supported incoming multimodal media categories. */
 export type MediaKind = 'image' | 'sticker' | 'audio' | 'video' | 'file'
 
+/** Reference to a media attachment extracted from an incoming chat message or `ctx.ai` call. */
 export interface IncomingMediaRef {
   kind: MediaKind
   /** Remote URL, data: URI, base64:// URI, or local file path */
@@ -65,6 +70,7 @@ export interface IncomingMediaRef {
   source?: string
 }
 
+/** Locally staged media file exposed to `agy-cli` inside a per-turn directory. */
 export interface StagedMediaFile {
   kind: MediaKind
   localPath: string
@@ -79,23 +85,16 @@ export interface StagedMediaFile {
 }
 
 /** Pre-cached trusted local media file (e.g. Bilibili cache MP4) linked into a turn directory. */
-export interface TrustedLocalMediaFile {
-  kind: MediaKind
-  localPath: string
-  mime: string
-  sizeBytes: number
-  label?: string
-  source?: string
-  inspectionMode?: 'required' | 'on_demand'
-  metadataSummary?: string
-}
+export type TrustedLocalMediaFile = StagedMediaFile
 
+/** Bundle returned by `MediaStager.stage()` along with its cleanup callback. */
 export interface StagedMediaBundle {
   dir?: string
   files: StagedMediaFile[]
   cleanup: () => Promise<void>
 }
 
+/** Platform file lookup result returned by `bot.internal.getImage` / `getFile`. */
 export interface ResolvedFileResult {
   url?: string
   file?: string
@@ -223,19 +222,22 @@ function sanitizeMediaUrl(rawUrl?: string): string | undefined {
 
 function isPrivateIpv4(ip: string): boolean {
   const parts = ip.split('.').map((part) => Number(part))
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+  if (parts.length !== 4 || parts.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) {
     return true
   }
-  const [a, b] = parts
-  if (a === 0 || a === 10 || a === 127) return true
-  if (a === 100 && b >= 64 && b <= 127) return true
-  if (a === 169 && b === 254) return true
-  if (a === 172 && b >= 16 && b <= 31) return true
-  if (a === 192 && b === 168) return true
-  if (a === 192 && b === 0 && parts[2] === 0) return true
-  if (a === 198 && (b === 18 || b === 19)) return true
-  if (a >= 224) return true
-  return false
+  const [a, b, c] = parts
+  return (
+    a === 0 ||
+    a === 10 ||
+    a === 127 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 192 && b === 0 && c === 0) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    a >= 224
+  )
 }
 
 /** Error raised when a remote media URL is blocked by SSRF protections. */
@@ -255,7 +257,7 @@ function expandIpv6Groups(rawIp: string): number[] | undefined {
     const ipv4Tail = addr.slice(lastColon + 1)
     if (isIP(ipv4Tail) !== 4) return undefined
     const parts = ipv4Tail.split('.').map((part) => Number(part))
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    if (parts.length !== 4 || parts.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)) {
       return undefined
     }
     const hi = ((parts[0] << 8) | parts[1]).toString(16)
@@ -322,11 +324,12 @@ export function isPrivateOrLoopbackIp(rawIp: string): boolean {
     return isPrivateIpv4(ipv4FromHexPair(g1, g2))
   }
   // Unique Local (fc00::/7), Link-Local (fe80::/10), deprecated Site-Local (fec0::/10), Multicast (ff00::/8)
-  if ((g0 & 0xfe00) === 0xfc00) return true
-  if ((g0 & 0xffc0) === 0xfe80) return true
-  if ((g0 & 0xffc0) === 0xfec0) return true
-  if ((g0 & 0xff00) === 0xff00) return true
-  return false
+  return (
+    (g0 & 0xfe00) === 0xfc00 ||
+    (g0 & 0xffc0) === 0xfe80 ||
+    (g0 & 0xffc0) === 0xfec0 ||
+    (g0 & 0xff00) === 0xff00
+  )
 }
 
 /** Validates that a remote media URL uses HTTP(S) and resolves strictly to public IP addresses. */
@@ -411,32 +414,9 @@ async function readResponseBytesBounded(
     const bytes = new Uint8Array(await response.arrayBuffer())
     return bytes.byteLength > 0 && bytes.byteLength <= maxBytes ? bytes : undefined
   }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    for (;;) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (!value) continue
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {})
-        return undefined
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  if (total === 0) return undefined
-  const merged = new Uint8Array(total)
-  let offset = 0
-  for (const chunk of chunks) {
-    merged.set(chunk, offset)
-    offset += chunk.byteLength
-  }
-  return merged
+  const readResult = await readStreamBytesBounded(response.body, maxBytes)
+  if (readResult.isTooLarge || readResult.bytes.byteLength === 0) return undefined
+  return readResult.bytes
 }
 
 /**
@@ -495,9 +475,7 @@ export class MediaStager {
     await mkdir(turnDir, { recursive: true })
 
     const files: StagedMediaFile[] = []
-
     const stagedSlots: Array<StagedMediaFile | undefined> = new Array(candidates.length)
-    const STAGE_FETCH_CONCURRENCY = 3
     let nextCandidateIndex = 0
 
     const worker = async () => {
@@ -528,9 +506,9 @@ export class MediaStager {
             label: mediaRef.label,
             source: mediaRef.source,
           }
-        } catch (err) {
+        } catch (error) {
           options.onWarn?.(
-            `Failed staging media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): ${err instanceof Error ? err.message : String(err)}`,
+            `Failed staging media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): ${formatErrorMessage(error)}`,
           )
         }
       }
@@ -561,18 +539,12 @@ export class MediaStager {
           await copyFile(trusted.localPath, localPath)
         }
         files.push({
-          kind: trusted.kind,
+          ...trusted,
           localPath,
-          mime: trusted.mime,
-          sizeBytes: trusted.sizeBytes,
-          label: trusted.label,
-          source: trusted.source,
-          inspectionMode: trusted.inspectionMode,
-          metadataSummary: trusted.metadataSummary,
         })
-      } catch (err) {
+      } catch (error) {
         options.onWarn?.(
-          `Failed linking cached media [${trusted.kind}] (${trusted.source ?? trusted.label ?? 'unknown'}): ${err instanceof Error ? err.message : String(err)}`,
+          `Failed linking cached media [${trusted.kind}] (${trusted.source ?? trusted.label ?? 'unknown'}): ${formatErrorMessage(error)}`,
         )
       }
     }
@@ -596,7 +568,7 @@ export class MediaStager {
     maxBytes: number,
     kind: MediaKind,
   ): Promise<FetchedMediaBytes | undefined> {
-    let sawRedirect = false
+    let hasSeenRedirect = false
     try {
       let currentUrl = url
       for (let hop = 0; hop <= MAX_HTTP_REDIRECTS; hop++) {
@@ -608,7 +580,7 @@ export class MediaStager {
         })
 
         if (response.status >= 300 && response.status < 400) {
-          sawRedirect = true
+          hasSeenRedirect = true
           const location = response.headers.get('location')
           await response.body?.cancel().catch(() => {})
           if (!location || hop === MAX_HTTP_REDIRECTS) return undefined
@@ -616,7 +588,10 @@ export class MediaStager {
           continue
         }
 
-        if (!response.ok) return undefined
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {})
+          return undefined
+        }
 
         const contentLengthHeader = response.headers.get('content-length')
         if (contentLengthHeader) {
@@ -636,14 +611,12 @@ export class MediaStager {
       }
     } catch (error) {
       // Never fall through to `this.http.file(url)` (which auto-follows redirects) after an SSRF block or redirect hop.
-      if (error instanceof SsrfBlockedError || sawRedirect) {
+      if (error instanceof SsrfBlockedError || hasSeenRedirect) {
         return undefined
       }
-      // Fall through for direct-fetch transport errors only
     }
 
-    // Only attempt injected `ctx.http` fallback when no redirect occurred and the initial URL passes SSRF validation.
-    if (this.http && !sawRedirect) {
+    if (this.http) {
       try {
         await assertSafeRemoteUrl(url)
         const downloaded = await this.http.file(url, { timeout: HTTP_DOWNLOAD_TIMEOUT_MS })
@@ -668,7 +641,7 @@ export class MediaStager {
     maxBytes: number,
     kind: MediaKind,
     hintMime?: string,
-    options: { allowLocalPath?: boolean } = {},
+    options: { canReadLocalPath?: boolean } = {},
   ): Promise<FetchedMediaBytes | undefined> {
     const cleanLocation = sanitizeMediaUrl(location)
     if (!cleanLocation) return undefined
@@ -685,7 +658,7 @@ export class MediaStager {
       return this.fetchHttpBytes(cleanLocation, maxBytes, kind)
     }
 
-    if (!options.allowLocalPath) {
+    if (!options.canReadLocalPath) {
       return undefined
     }
 
@@ -712,6 +685,41 @@ export class MediaStager {
     return undefined
   }
 
+  private async resolveFromFileId(
+    mediaRef: IncomingMediaRef,
+    maxBytes: number,
+    resolveFileId: (fileId: string) => Promise<ResolvedFileResult | undefined>,
+  ): Promise<FetchedMediaBytes | undefined> {
+    const resolved = await resolveFileId(mediaRef.fileId!).catch(() => undefined)
+    if (!resolved) return undefined
+
+    if (resolved.base64) {
+      const decoded = decodeBase64Payload(resolved.base64, maxBytes, mediaRef.mime)
+      if (decoded) return decoded
+    }
+
+    const localCandidates = [resolved.path, resolved.file].filter(
+      (location): location is string => typeof location === 'string' && location.trim().length > 0,
+    )
+    for (const candidateLocation of localCandidates) {
+      const fetched = await this.tryFetchFromLocation(
+        candidateLocation,
+        maxBytes,
+        mediaRef.kind,
+        mediaRef.mime,
+        { canReadLocalPath: true },
+      )
+      if (fetched) return fetched
+    }
+
+    if (typeof resolved.url === 'string' && resolved.url.trim().length > 0) {
+      return this.tryFetchFromLocation(resolved.url, maxBytes, mediaRef.kind, mediaRef.mime, {
+        canReadLocalPath: false,
+      })
+    }
+    return undefined
+  }
+
   private async fetchBytes(
     mediaRef: IncomingMediaRef,
     maxBytes: number,
@@ -728,7 +736,7 @@ export class MediaStager {
         maxBytes,
         mediaRef.kind,
         mediaRef.mime,
-        { allowLocalPath: false },
+        { canReadLocalPath: false },
       )
       if (directResult) return directResult
     }
@@ -743,7 +751,7 @@ export class MediaStager {
         maxBytes,
         mediaRef.kind,
         mediaRef.mime,
-        { allowLocalPath: false },
+        { canReadLocalPath: false },
       )
       if (directFileResult) return directFileResult
     }
@@ -751,36 +759,7 @@ export class MediaStager {
     // Fallback: resolve via `bot.internal.getImage` / `getFile` even when `mediaRef.url` existed
     // but expired — common for NTQQ merged-forward images whose URL lacks a fresh `rkey`.
     if (mediaRef.fileId && resolveFileId) {
-      const resolved = await resolveFileId(mediaRef.fileId).catch(() => undefined)
-      if (resolved) {
-        if (resolved.base64) {
-          const decoded = decodeBase64Payload(resolved.base64, maxBytes, mediaRef.mime)
-          if (decoded) return decoded
-        }
-        const localCandidates = [resolved.path, resolved.file].filter(
-          (location): location is string => typeof location === 'string' && location.trim().length > 0,
-        )
-        for (const candidateLocation of localCandidates) {
-          const fetched = await this.tryFetchFromLocation(
-            candidateLocation,
-            maxBytes,
-            mediaRef.kind,
-            mediaRef.mime,
-            { allowLocalPath: true },
-          )
-          if (fetched) return fetched
-        }
-        if (typeof resolved.url === 'string' && resolved.url.trim().length > 0) {
-          const fetched = await this.tryFetchFromLocation(
-            resolved.url,
-            maxBytes,
-            mediaRef.kind,
-            mediaRef.mime,
-            { allowLocalPath: false },
-          )
-          if (fetched) return fetched
-        }
-      }
+      return this.resolveFromFileId(mediaRef, maxBytes, resolveFileId)
     }
 
     return undefined
@@ -798,13 +777,12 @@ export class MediaStager {
       for (const entryName of entries) {
         const entryPath = join(cacheRoot, entryName)
         const entryStats = await stat(entryPath).catch(() => undefined)
-        if (entryStats && nowMs - entryStats.mtimeMs > maxAgeMs) {
-          await rm(entryPath, { recursive: true, force: true }).catch(() => {})
-          removedCount++
-        }
+        if (!entryStats || nowMs - entryStats.mtimeMs <= maxAgeMs) continue
+        await rm(entryPath, { recursive: true, force: true }).catch(() => {})
+        removedCount++
       }
     } catch {
-      // Cache directory has not been created yet
+      // Cache directory does not exist yet
     }
     return removedCount
   }

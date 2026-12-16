@@ -1,3 +1,4 @@
+import { setBoundedMapEntry } from '../utils/collections.js'
 import { clamp } from '../utils/math.js'
 import type {
   Lorebook,
@@ -12,23 +13,24 @@ const MAX_RECURSION_STEPS_CAP = 10
 const MIN_CHARS_PER_TOKEN = 0.5
 const PROBABILITY_FULL_PERCENT = 100
 const DEFAULT_GLOBAL_LORE_SCOPE = '__global__'
-const REGEX_LITERAL_RE = /^\/(.+)\/([gimsuy]*)$/
-const ASCII_WORD_KEY_RE = /^[a-zA-Z0-9_]+$/
-const CJK_CHAR_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/g
+const REGEX_LITERAL_REGEX = /^\/(.+)\/([gimsuy]*)$/
+const ASCII_WORD_KEY_REGEX = /^[a-zA-Z0-9_]+$/
+const CJK_CHAR_REGEX = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/g
 const MAX_SAFE_REGEX_PATTERN_LEN = 256
 const MAX_REGEX_HAYSTACK_CHARS = 8_000
-const NESTED_QUANTIFIER_REDOS_RE =
+const NESTED_QUANTIFIER_REDOS_REGEX =
   /\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,?\d*\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,?\d*\})/
-const REPEATED_WILDCARD_REDOS_RE = /(?:\.\*|\.\+){2,}/
+const REPEATED_WILDCARD_REDOS_REGEX = /(?:\.\*|\.\+){2,}/
 const compiledRegexCache = new Map<string, RegExp | null>()
 const MAX_COMPILED_REGEX_CACHE = 1024
 const MAX_TIMED_STATE_SCOPES = 500
 
 function isPotentiallyUnsafeRegex(pattern: string): boolean {
-  if (pattern.length > MAX_SAFE_REGEX_PATTERN_LEN) return true
-  if (NESTED_QUANTIFIER_REDOS_RE.test(pattern)) return true
-  if (REPEATED_WILDCARD_REDOS_RE.test(pattern)) return true
-  return false
+  return (
+    pattern.length > MAX_SAFE_REGEX_PATTERN_LEN ||
+    NESTED_QUANTIFIER_REDOS_REGEX.test(pattern) ||
+    REPEATED_WILDCARD_REDOS_REGEX.test(pattern)
+  )
 }
 
 function getSafeCompiledRegex(pattern: string, flags: string): RegExp | null {
@@ -45,11 +47,7 @@ function getSafeCompiledRegex(pattern: string, flags: string): RegExp | null {
       compiled = null
     }
   }
-  if (compiledRegexCache.size >= MAX_COMPILED_REGEX_CACHE) {
-    const oldest = compiledRegexCache.keys().next().value
-    if (oldest !== undefined) compiledRegexCache.delete(oldest)
-  }
-  compiledRegexCache.set(cacheKey, compiled)
+  setBoundedMapEntry(compiledRegexCache, cacheKey, compiled, MAX_COMPILED_REGEX_CACHE)
   return compiled
 }
 
@@ -96,13 +94,14 @@ function matchAsciiWholeWord(haystack: string, needle: string): boolean {
   if (!needle) return false
   let fromIndex = 0
   while (fromIndex <= haystack.length - needle.length) {
-    const idx = haystack.indexOf(needle, fromIndex)
-    if (idx < 0) return false
-    const leftOk = idx === 0 || !isAsciiWordCharCode(haystack.charCodeAt(idx - 1))
-    const rightIdx = idx + needle.length
-    const rightOk = rightIdx >= haystack.length || !isAsciiWordCharCode(haystack.charCodeAt(rightIdx))
-    if (leftOk && rightOk) return true
-    fromIndex = idx + 1
+    const matchIndex = haystack.indexOf(needle, fromIndex)
+    if (matchIndex < 0) return false
+    const isLeftBoundary = matchIndex === 0 || !isAsciiWordCharCode(haystack.charCodeAt(matchIndex - 1))
+    const rightIndex = matchIndex + needle.length
+    const isRightBoundary =
+      rightIndex >= haystack.length || !isAsciiWordCharCode(haystack.charCodeAt(rightIndex))
+    if (isLeftBoundary && isRightBoundary) return true
+    fromIndex = matchIndex + 1
   }
   return false
 }
@@ -117,7 +116,7 @@ function prepareHaystack(raw: string): PreparedHaystack {
 }
 
 function isAsciiWordKey(key: string): boolean {
-  return ASCII_WORD_KEY_RE.test(key)
+  return ASCII_WORD_KEY_REGEX.test(key)
 }
 
 function createEmptyPositionMap(): Record<LorePosition, LoreMatchResult[]> {
@@ -142,26 +141,26 @@ function matchSingleKey(
   key: string,
   haystack: PreparedHaystack,
   options: {
-    caseSensitive: boolean
-    matchWholeWords: boolean
-    useRegex: boolean
-    useRegexExplicitFalse?: boolean
+    isCaseSensitive: boolean
+    shouldMatchWholeWords: boolean
+    shouldUseRegex: boolean
+    isUseRegexExplicitFalse?: boolean
   },
 ): boolean {
   const trimmed = key.trim()
   if (!trimmed) return false
 
-  const regexLiteral = trimmed.match(REGEX_LITERAL_RE)
-  const allowLiteralRegex =
+  const regexLiteral = trimmed.match(REGEX_LITERAL_REGEX)
+  const canUseLiteralRegex =
     Boolean(regexLiteral) &&
-    !options.useRegexExplicitFalse &&
-    (options.useRegex ||
+    !options.isUseRegexExplicitFalse &&
+    (options.shouldUseRegex ||
       Boolean(regexLiteral![2]) ||
       /[\\^$*+?()[\]{}|]/.test(regexLiteral![1]))
 
-  if (regexLiteral && allowLiteralRegex) {
+  if (regexLiteral && canUseLiteralRegex) {
     const flags =
-      regexLiteral[2].includes('i') || options.caseSensitive
+      regexLiteral[2].includes('i') || options.isCaseSensitive
         ? regexLiteral[2]
         : `${regexLiteral[2]}i`
     const compiled = getSafeCompiledRegex(regexLiteral[1], flags)
@@ -173,8 +172,8 @@ function matchSingleKey(
     return compiled.test(boundedHaystack)
   }
 
-  if (options.useRegex) {
-    const flags = options.caseSensitive ? '' : 'i'
+  if (options.shouldUseRegex) {
+    const flags = options.isCaseSensitive ? '' : 'i'
     const compiled = getSafeCompiledRegex(trimmed, flags)
     if (!compiled) return false
     const boundedHaystack =
@@ -184,13 +183,13 @@ function matchSingleKey(
     return compiled.test(boundedHaystack)
   }
 
-  if (options.matchWholeWords && isAsciiWordKey(trimmed)) {
-    return options.caseSensitive
+  if (options.shouldMatchWholeWords && isAsciiWordKey(trimmed)) {
+    return options.isCaseSensitive
       ? matchAsciiWholeWord(haystack.raw, trimmed)
       : matchAsciiWholeWord(haystack.lower, trimmed.toLowerCase())
   }
 
-  if (options.caseSensitive) {
+  if (options.isCaseSensitive) {
     return haystack.raw.includes(trimmed)
   }
   return haystack.lower.includes(trimmed.toLowerCase())
@@ -200,10 +199,10 @@ function evaluateSecondaryKeys(
   entry: LoreEntry,
   haystack: PreparedHaystack,
   matchOptions: {
-    caseSensitive: boolean
-    matchWholeWords: boolean
-    useRegex: boolean
-    useRegexExplicitFalse?: boolean
+    isCaseSensitive: boolean
+    shouldMatchWholeWords: boolean
+    shouldUseRegex: boolean
+    isUseRegexExplicitFalse?: boolean
   },
 ): boolean {
   if (!entry.selective || entry.secondaryKeys.length === 0) return true
@@ -228,7 +227,7 @@ export function estimateLoreTokens(
   charsPerToken = DEFAULT_LORE_SCAN_CONFIG.charsPerToken,
 ): number {
   if (!text) return 0
-  const cjkMatches = text.match(CJK_CHAR_RE)
+  const cjkMatches = text.match(CJK_CHAR_REGEX)
   const cjkCount = cjkMatches ? cjkMatches.length : 0
   const nonCjkCount = Math.max(0, text.length - cjkCount)
   const safeRatio = Math.max(MIN_CHARS_PER_TOKEN, charsPerToken)
@@ -247,11 +246,11 @@ export class LorebookEngine {
   private readonly groupMounted = new Map<string, Set<string>>()
   private readonly timedStates = new Map<string, ScopeTimedState>()
   private config: LorebookScanConfig
-  private readonly rng: () => number
+  private readonly nextRandom: () => number
 
-  constructor(config: Partial<LorebookScanConfig> = {}, rng: () => number = Math.random) {
+  constructor(config: Partial<LorebookScanConfig> = {}, nextRandom: () => number = Math.random) {
     this.config = { ...DEFAULT_LORE_SCAN_CONFIG, ...config }
-    this.rng = rng
+    this.nextRandom = nextRandom
   }
 
   /** Merges updated scan defaults into the engine configuration. */
@@ -260,9 +259,9 @@ export class LorebookEngine {
   }
 
   /** Registers a lorebook and optionally mounts it globally across all scopes. */
-  registerBook(book: Lorebook, mountGlobally = true): void {
+  registerBook(book: Lorebook, shouldMountGlobally = true): void {
     this.books.set(book.id, book)
-    if (mountGlobally) {
+    if (shouldMountGlobally) {
       this.globalMounted.add(book.id)
     }
   }
@@ -349,10 +348,11 @@ export class LorebookEngine {
   ): LoreMatchResult | undefined {
     if (!haystack.raw) return undefined
     const matchOptions = {
-      caseSensitive: entry.caseSensitive ?? book.caseSensitive ?? this.config.caseSensitive,
-      matchWholeWords: entry.matchWholeWords ?? book.matchWholeWords ?? this.config.matchWholeWords,
-      useRegex: entry.useRegex,
-      useRegexExplicitFalse: entry.useRegexExplicitFalse,
+      isCaseSensitive: entry.caseSensitive ?? book.caseSensitive ?? this.config.caseSensitive,
+      shouldMatchWholeWords:
+        entry.matchWholeWords ?? book.matchWholeWords ?? this.config.matchWholeWords,
+      shouldUseRegex: entry.useRegex,
+      isUseRegexExplicitFalse: entry.useRegexExplicitFalse,
     }
     const matchedKeys = entry.keys.filter((key) => matchSingleKey(key, haystack, matchOptions))
     if (
@@ -360,7 +360,7 @@ export class LorebookEngine {
       !evaluateSecondaryKeys(entry, haystack, matchOptions) ||
       entry.probability <= 0 ||
       (entry.probability < PROBABILITY_FULL_PERCENT &&
-        this.rng() * PROBABILITY_FULL_PERCENT >= entry.probability)
+        this.nextRandom() * PROBABILITY_FULL_PERCENT >= entry.probability)
     ) {
       return undefined
     }
@@ -413,7 +413,6 @@ export class LorebookEngine {
     recursionQueue: string[]
   }): void {
     const { candidates, messages, scopeState, currentTurn, messageCount, matchedMap, recursionQueue } = params
-    // Memoize sliced/joined/lowercased haystacks per distinct scanDepth within this scan() call.
     const haystackByDepth = new Map<number, PreparedHaystack>()
     const getHaystackForDepth = (depth: number): PreparedHaystack => {
       const normalizedDepth = depth > 0 ? depth : 0
@@ -500,7 +499,7 @@ export class LorebookEngine {
 
   private selectWeightedContender(contenders: LoreMatchResult[]): LoreMatchResult {
     const totalWeight = contenders.reduce((sum, contender) => sum + contender.entry.groupWeight, 0)
-    let roll = this.rng() * totalWeight
+    let roll = this.nextRandom() * totalWeight
     for (const contender of contenders) {
       roll -= contender.entry.groupWeight
       if (roll <= 0) return contender
@@ -575,20 +574,9 @@ export class LorebookEngine {
   }
 
   private getOrTouchTimedState(scopeId: string): ScopeTimedState {
-    let scopeState = this.timedStates.get(scopeId)
-    if (scopeState) {
-      this.timedStates.delete(scopeId)
-      this.timedStates.set(scopeId, scopeState)
-      return scopeState
-    }
-    scopeState = { turnCount: 0, entries: new Map() }
-    this.timedStates.set(scopeId, scopeState)
-    if (this.timedStates.size > MAX_TIMED_STATE_SCOPES) {
-      const oldestKey = this.timedStates.keys().next().value
-      if (oldestKey !== undefined) {
-        this.timedStates.delete(oldestKey)
-      }
-    }
+    const existing = this.timedStates.get(scopeId)
+    const scopeState = existing ?? { turnCount: 0, entries: new Map() }
+    setBoundedMapEntry(this.timedStates, scopeId, scopeState, MAX_TIMED_STATE_SCOPES)
     return scopeState
   }
 
@@ -608,7 +596,6 @@ export class LorebookEngine {
     currentTurn: number,
   ): void {
     scopeState.turnCount = currentTurn
-    // Prune expired entry timers so per-scope maps stay compact over long uptime.
     for (const [entryKey, state] of scopeState.entries.entries()) {
       if (currentTurn > state.stickyUntilTurn && currentTurn > state.cooldownUntilTurn) {
         scopeState.entries.delete(entryKey)
@@ -646,7 +633,7 @@ export class LorebookEngine {
     dryRun?: boolean
   }): LoreScanOutput {
     const scopeId = params.scopeId
-    const effectiveDryRun = params.dryRun ?? !scopeId
+    const isDryRun = params.dryRun ?? !scopeId
     const books = this.getActiveBooksForScope(scopeId)
     if (books.length === 0) {
       return {
@@ -659,7 +646,7 @@ export class LorebookEngine {
     }
 
     const stateKey = scopeId ?? DEFAULT_GLOBAL_LORE_SCOPE
-    const scopeState = effectiveDryRun
+    const scopeState = isDryRun
       ? (this.timedStates.get(stateKey) ?? { turnCount: 0, entries: new Map() })
       : this.getOrTouchTimedState(stateKey)
 
@@ -709,7 +696,7 @@ export class LorebookEngine {
     const resolved = this.resolveInclusionGroups(matchedMap.values())
     const { activated, totalTokens, budgetUsedTokens, budgetTruncated } = this.applyTokenBudget(resolved)
 
-    if (!effectiveDryRun) {
+    if (!isDryRun) {
       this.updateTimedStates(scopeState, activated, currentTurn)
     }
 
