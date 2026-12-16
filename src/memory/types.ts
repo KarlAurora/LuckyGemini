@@ -194,6 +194,8 @@ export interface MemorySystemConfig {
   sweepIntervalMinutes: number
   /** Allow high-value / long-term strong group memories & impressions to ascend to global memory */
   globalPromotionEnabled: boolean
+  /** Allow single-turn model `[[remember_global:...]]` tags to write directly to global memory (default: false; stages locally instead) */
+  allowInstantModelGlobalWrite?: boolean
   /** Max active memories stored in the global memory workspace */
   maxGlobalMemories: number
   /** Max global memories injected alongside group memories per turn */

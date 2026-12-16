@@ -65,7 +65,7 @@ export async function handleStickerRoutes(
         return jsonErr('请求体过大，单张表情包不能超过 8MB', 413)
       }
     }
-    const body = await readJsonBody<JsonRecord>(request)
+    const body = await readJsonBody<JsonRecord>(request, MAX_STICKER_REQUEST_BYTES)
     const dataUrl = typeof body.dataUrl === 'string' ? body.dataUrl : ''
     if (dataUrl.length > MAX_STICKER_REQUEST_BYTES) {
       return jsonErr('单张表情包不能超过 8MB', 413)
@@ -99,7 +99,7 @@ export async function handleStickerRoutes(
   }
 
   if (path === '/api/luckygemini/stickers/update' && request.method === 'POST') {
-    const body = await readJsonBody<JsonRecord>(request)
+    const body = await readJsonBody<JsonRecord>(request, MAX_STICKER_REQUEST_BYTES)
     const stickerId = String(body.id ?? '').trim()
     if (!stickerId) {
       return jsonErr('表情包 ID 为必填项', 400)

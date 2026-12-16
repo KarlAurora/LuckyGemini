@@ -175,8 +175,12 @@ export function detectPokeEvent(session: Session): ParsedPokeEvent | undefined {
     actorId,
   )
 
-  const actionVerb = String(rawPayload.action ?? rawPayload.raw_info?.[1]?.txt ?? '戳了戳').trim() || '戳了戳'
-  const actionSuffix = String(rawPayload.suffix ?? rawPayload.raw_info?.[3]?.txt ?? '').trim()
+  const actionVerb =
+    cleanIdentityString(String(rawPayload.action ?? rawPayload.raw_info?.[1]?.txt ?? '')).slice(0, 24) ||
+    '戳了戳'
+  const actionSuffix = cleanIdentityString(
+    String(rawPayload.suffix ?? rawPayload.raw_info?.[3]?.txt ?? ''),
+  ).slice(0, 24)
 
   return {
     actorId,
@@ -203,8 +207,8 @@ export function parseNTGroupNudge(
   if (!guildId || !actorId || !targetId) return undefined
   if (actorId === bot.selfId || targetId !== bot.selfId) return undefined
 
-  const actionVerb = String(data.displayAction ?? '').trim() || '戳了戳'
-  const actionSuffix = String(data.displaySuffix ?? '').trim()
+  const actionVerb = cleanIdentityString(data.displayAction).slice(0, 24) || '戳了戳'
+  const actionSuffix = cleanIdentityString(data.displaySuffix).slice(0, 24)
   return {
     actorId,
     actorName: actorId,
@@ -228,8 +232,8 @@ export function parseNTFriendNudge(
   if (!actorId || actorId === bot.selfId) return undefined
   if (data.isSelfSend || !data.isSelfReceive) return undefined
 
-  const actionVerb = String(data.displayAction ?? '').trim() || '戳了戳'
-  const actionSuffix = String(data.displaySuffix ?? '').trim()
+  const actionVerb = cleanIdentityString(data.displayAction).slice(0, 24) || '戳了戳'
+  const actionSuffix = cleanIdentityString(data.displaySuffix).slice(0, 24)
   return {
     actorId,
     actorName: actorId,
@@ -259,13 +263,14 @@ export function detectReactionEvent(session: Session): ParsedReactionEvent | und
   if (session.type === 'reaction-added') {
     const actorId = String(session.userId ?? sessionEvent.operator?.id ?? '').trim()
     if (!actorId || actorId === session.selfId) return undefined
-    const emojiId = String(
-      sessionEvent.emoji?.id ??
-        sessionEvent.emoji?.name ??
-        (sessionEvent as Record<string, any>).reaction?.emoji ??
-        sessionEvent.message?.content ??
-        '',
-    ).trim()
+    const emojiId = cleanIdentityString(
+      String(
+        sessionEvent.emoji?.id ??
+          sessionEvent.emoji?.name ??
+          (sessionEvent as Record<string, any>).reaction?.emoji ??
+          '',
+      ),
+    ).slice(0, 32)
     if (!emojiId) return undefined
     const actorUserNick = cleanIdentityString(
       sessionEvent.user?.name ??
@@ -378,6 +383,8 @@ export class BotEventHandler {
     string,
     { source: 'nt' | 'bot/event'; timestamp: number }
   >()
+  private readonly disposeAbortController = new AbortController()
+  private isDisposed = false
 
   constructor(
     private readonly ctx: Context,
@@ -409,6 +416,11 @@ export class BotEventHandler {
    * does not forward nudge events onto `bot/event`).
    */
   register(): void {
+    this.ctx.effect(() => () => {
+      this.isDisposed = true
+      this.disposeAbortController.abort()
+    })
+
     this.ctx.on('bot/event', async (session) => {
       if (!isBotAllowedByConfig(session, this.runtime.config.chat)) return
 
@@ -845,11 +857,14 @@ export class BotEventHandler {
         nowMs,
       })
 
+      if (this.isDisposed) return
       const llmResult = await this.driver.run({
         prompt: assembledPrompt.prompt,
         model: this.runtime.config.agy.defaultModel || undefined,
         enableWebSearch: false,
+        signal: this.disposeAbortController.signal,
       })
+      if (this.isDisposed) return
 
       const actions = parseModelActions(llmResult.text, {
         multiBubbleDelimiter: style.multiBubbleDelimiter,

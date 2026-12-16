@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AffectConfig } from '../bot/affect.js'
 import type { PresenceConfig } from '../bot/presence.js'
@@ -7,7 +6,7 @@ import { DEFAULT_BILIBILI_CONFIG, type BilibiliConfig } from '../media/bilibili.
 import type { MemorySystemConfig } from '../memory/types.js'
 import { normalizeStylePartial, resolvePersonaAndStyleLayers } from '../persona/presets.js'
 import type { LanguageStyleConfig, PersonaConfig, PersonaPreset } from '../persona/types.js'
-import { atomicWriteFile } from '../utils/fs.js'
+import { atomicWriteFile, isSafeObjectKey, readJsonFileSafely } from '../utils/fs.js'
 
 const DEFAULT_FLUSH_DEBOUNCE_MS = 1000
 const MAX_SCOPE_ALIAS_HOPS = 6
@@ -248,6 +247,8 @@ export class WorkspaceConfigManager {
   private readonly staticAliases = new Map<string, string>()
   private readonly runtimeAliases = new Map<string, string>()
   private isLoaded = false
+  private loadPromise?: Promise<void>
+  private isReadOnly = false
   private isDirty = false
   private flushTimer?: ReturnType<typeof setTimeout>
   private writeChain: Promise<void> = Promise.resolve()
@@ -309,59 +310,76 @@ export class WorkspaceConfigManager {
   /** Loads persisted runtime overrides and scope aliases from `workspaces/groups.json`. */
   async load(): Promise<void> {
     if (this.isLoaded || !this.dirResolver) return
-    this.isLoaded = true
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadFromDisk().finally(() => {
+        if (!this.isLoaded) this.loadPromise = undefined
+      })
+    }
+    await this.loadPromise
+  }
+
+  private async loadFromDisk(): Promise<void> {
+    if (!this.dirResolver) return
     let hasMigrated = false
+    const root = await this.dirResolver()
+    const filePath = join(root, WORKSPACE_DIR_NAME, WORKSPACE_FILE_NAME)
+    const readResult = await readJsonFileSafely<PersistedWorkspaceFile>(filePath, 'WorkspaceConfig')
 
-    try {
-      const root = await this.dirResolver()
-      const filePath = join(root, WORKSPACE_DIR_NAME, WORKSPACE_FILE_NAME)
-      const rawContent = await readFile(filePath, 'utf8')
-      const parsed = JSON.parse(rawContent) as PersistedWorkspaceFile
+    if (readResult.status === 'missing') {
+      this.isReadOnly = false
+      this.isLoaded = true
+      return
+    }
+    if (readResult.status !== 'ok') {
+      this.isReadOnly = true
+      this.isLoaded = true
+      const message = `Failed to load persisted workspace config (${readResult.status}); switched to read-only protection`
+      if (this.logger?.warn) this.logger.warn(message)
+      return
+    }
 
-      if (parsed && parsed.version === 1 && parsed.groups && typeof parsed.groups === 'object') {
-        for (const [key, rawOverride] of Object.entries(parsed.groups)) {
-          const scopeId = normalizeWorkspaceScopeId(rawOverride?.scopeId || key)
-          if (!scopeId || !rawOverride) continue
-          const styleMigration = normalizeStylePartial(
-            rawOverride.style as Record<string, unknown> | undefined,
-          )
-          if (styleMigration.wasMigrated) hasMigrated = true
-          const migratedOverride: GroupWorkspaceOverride = {
-            ...rawOverride,
-            scopeId,
-            ...(styleMigration.style ? { style: styleMigration.style } : {}),
-          }
-          const normalized = mergeOverrideLayer(undefined, migratedOverride, scopeId)
-          if (normalized) {
-            this.runtimeOverrides.set(scopeId, normalized)
-          }
+    const parsed = readResult.data
+    if (parsed && parsed.version === 1 && parsed.groups && typeof parsed.groups === 'object') {
+      for (const [key, rawOverride] of Object.entries(parsed.groups)) {
+        if (!isSafeObjectKey(key) || !rawOverride || typeof rawOverride !== 'object') continue
+        const scopeId = normalizeWorkspaceScopeId(rawOverride.scopeId || key)
+        if (!scopeId || !isSafeObjectKey(scopeId)) continue
+        const styleMigration = normalizeStylePartial(
+          rawOverride.style as Record<string, unknown> | undefined,
+        )
+        if (styleMigration.wasMigrated) hasMigrated = true
+        const migratedOverride: GroupWorkspaceOverride = {
+          ...rawOverride,
+          scopeId,
+          ...(styleMigration.style ? { style: styleMigration.style } : {}),
+        }
+        const normalized = mergeOverrideLayer(undefined, migratedOverride, scopeId)
+        if (normalized) {
+          this.runtimeOverrides.set(scopeId, normalized)
         }
       }
+    }
 
-      if (parsed && parsed.scopeAliases && typeof parsed.scopeAliases === 'object') {
-        for (const [aliasRaw, targetRaw] of Object.entries(parsed.scopeAliases)) {
-          const fromScope = normalizeWorkspaceScopeId(aliasRaw)
-          const toScope = normalizeWorkspaceScopeId(String(targetRaw ?? ''))
-          if (fromScope && toScope && fromScope !== toScope) {
-            this.runtimeAliases.set(fromScope, toScope)
-          }
+    if (parsed && parsed.scopeAliases && typeof parsed.scopeAliases === 'object') {
+      for (const [aliasRaw, targetRaw] of Object.entries(parsed.scopeAliases)) {
+        if (!isSafeObjectKey(aliasRaw)) continue
+        const fromScope = normalizeWorkspaceScopeId(aliasRaw)
+        const toScope = normalizeWorkspaceScopeId(String(targetRaw ?? ''))
+        if (fromScope && toScope && fromScope !== toScope) {
+          this.runtimeAliases.set(fromScope, toScope)
         }
       }
+    }
 
-      if (hasMigrated) {
-        this.markDirty()
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        const message = `Failed to load persisted workspace config: ${error instanceof Error ? error.message : String(error)}`
-        if (this.logger?.warn) this.logger.warn(message)
-        else console.warn(`[LuckyGemini] ${message}`)
-      }
+    this.isReadOnly = false
+    this.isLoaded = true
+    if (hasMigrated) {
+      this.markDirty()
     }
   }
 
   private markDirty(): void {
-    if (!this.dirResolver) return
+    if (!this.dirResolver || this.isReadOnly) return
     this.isDirty = true
     if (this.debounceMs <= 0) {
       void this.flush().catch(() => {})
@@ -382,7 +400,7 @@ export class WorkspaceConfigManager {
       clearTimeout(this.flushTimer)
       this.flushTimer = undefined
     }
-    if (!this.dirResolver || !this.isDirty) {
+    if (!this.dirResolver || !this.isDirty || this.isReadOnly) {
       await this.writeChain.catch(() => {})
       return
     }
@@ -686,6 +704,7 @@ export class WorkspaceConfigManager {
     await this.flush()
 
     if (mode === 'replace') {
+      this.isReadOnly = false
       this.runtimeOverrides.clear()
       this.runtimeAliases.clear()
     }

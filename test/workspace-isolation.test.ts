@@ -308,6 +308,7 @@ describe('End-to-end Workspace Isolation, Per-Group Activity & WebUI APIs', () =
         extractionMode: 'heuristic',
         consolidateThreshold: 50,
         globalPromotionEnabled: true,
+        allowInstantModelGlobalWrite: true,
       },
     } as any)
 

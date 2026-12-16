@@ -68,8 +68,23 @@ const DIRECT_RECALL_USERS_SLICE = 6
 const DIRECT_RECALL_QUERY_SLICE = 4
 const FORWARD_QUERY_PREVIEW_CHARS = 300
 const GLOBAL_PROMOTION_IMPORTANCE = 9
+const LOCAL_STAGED_PROMOTION_IMPORTANCE = 8
 const ERROR_PREVIEW_MAX_CHARS = 140
 const DIRECT_STICKER_QUEUE_DELAY_MS = 500
+const BILIBILI_OR_VIDEO_CUE_RE =
+  /bilibili\.com|b23\.tv|\bBV[0-9A-Za-z]{10}\b|\bav\d{4,}\b|b站|哔哩|视频|up主|番剧|分p|小程序|链接|刚才那个|上面那个|这个片/i
+
+/** Preserves explicit `@` wakeup metadata when an incoming turn queues behind an in-flight scope lock. */
+export interface PendingUnreadActiveTurn {
+  hasExplicitWakeup: boolean
+  explicitTriggerNote?: string
+  triggerMessageId?: string
+  triggerUserId?: string
+  quoteId?: string
+  extraMedia?: IncomingMediaRef[]
+  extraForwardTranscript?: string
+  notifyErrorOnExplicit?: boolean
+}
 
 /**
  * Structured outcome returned by lurking and active group chat scans.
@@ -102,6 +117,7 @@ export interface ChatScanPipelineDeps {
   isDisposed?: () => boolean
   getAbortSignal?: () => AbortSignal | undefined
   hasUnreadInActive: Set<string>
+  recordPendingUnreadTurn?: (scopeId: string, pending: PendingUnreadActiveTurn) => void
   resolveScopeConfig: (scopeId?: string) => ResolvedWorkspaceConfig
   collectMediaForMessages: (scopeId: string, messages: WorkingMessage[]) => IncomingMediaRef[]
   collectForwardForMessages: (scopeId: string, messages: WorkingMessage[]) => string | undefined
@@ -179,9 +195,55 @@ export function buildMediaResolveFileId(
   }
 }
 
+function hasBilibiliOrVideoCue(params: {
+  texts: Array<string | undefined>
+  quoteId?: string
+}): boolean {
+  if (params.quoteId) return true
+  for (const text of params.texts) {
+    if (text && BILIBILI_OR_VIDEO_CUE_RE.test(text)) return true
+  }
+  return false
+}
+
 /**
- * Resolves any in-flight Bilibili downloads for `scopeId` (up to `parseWaitTimeoutMs`) and
- * selects relevant cached Bilibili videos on demand for `agy-cli` video multimodal inspection.
+ * Conditionally waits for in-flight Bilibili downloads BEFORE snapshotting working messages,
+ * ONLY when `scopeId` has an active download AND the current turn references a video/link/quote.
+ */
+async function maybeWaitForInflightBilibiliBeforeSnapshot(params: {
+  deps: ChatScanPipelineDeps
+  scopeId: string
+  scopeBilibili: BilibiliConfig
+  cueTexts: Array<string | undefined>
+  quoteId?: string
+}): Promise<void> {
+  if (
+    !params.deps.runtime.config.agy.enableMultimodal ||
+    !params.scopeBilibili.enabled ||
+    !params.deps.bilibiliCache ||
+    !params.deps.bilibiliCache.hasScopeInflight(params.scopeId)
+  ) {
+    return
+  }
+
+  let shouldWait = hasBilibiliOrVideoCue({ texts: params.cueTexts, quoteId: params.quoteId })
+  if (!shouldWait) {
+    const recentTail = await params.deps.memory.getRecentWorkingMessages(params.scopeId, 4)
+    shouldWait = hasBilibiliOrVideoCue({
+      texts: recentTail.map((msg) => msg.content),
+    })
+  }
+  if (!shouldWait) return
+
+  await params.deps.bilibiliCache.waitForScopeInflight(
+    params.scopeId,
+    params.scopeBilibili.parseWaitTimeoutMs,
+    params.deps.getAbortSignal?.(),
+  )
+}
+
+/**
+ * Selects relevant cached Bilibili videos on demand for `agy-cli` video multimodal inspection.
  */
 async function resolveBilibiliVideosForTurn(params: {
   deps: ChatScanPipelineDeps
@@ -204,10 +266,6 @@ async function resolveBilibiliVideosForTurn(params: {
   }
 
   try {
-    await params.deps.bilibiliCache.waitForScopeInflight(
-      params.scopeId,
-      params.scopeBilibili.parseWaitTimeoutMs,
-    )
     return await params.deps.bilibiliCache.selectVideosForContext({
       scopeId: params.scopeId,
       messages: params.messages,
@@ -377,7 +435,9 @@ export async function runLlmAndApplyMetaActions(params: {
 }
 
 /**
- * Persists AI-selected `[[remember_global:...]]` summaries into the Global Memory Workspace.
+ * Persists AI-selected `[[remember_global:...]]` summaries.
+ * When `allowInstantGlobalWrite` is `false` (default), stages entries safely in the local group
+ * scope so untrusted single-turn prompt injection cannot immediately poison cross-group global memory.
  */
 export async function promoteGlobalMemories(params: {
   memory: GroupMemoryManager
@@ -385,18 +445,31 @@ export async function promoteGlobalMemories(params: {
   summaries: string[]
   roster: ParticipantRosterEntry[]
   isEnabled: boolean
+  allowInstantGlobalWrite?: boolean
 }): Promise<void> {
   if (!params.isEnabled || params.summaries.length === 0) return
   for (const summary of params.summaries) {
     const linkedParticipants = inferParticipantIdsForSummary(summary, params.roster)
-    await params.memory.addGlobalMemory({
-      summary,
-      participants: linkedParticipants,
-      sourceGroupId: params.scopeId,
-      promotionReason: 'ai_essential',
-      importance: GLOBAL_PROMOTION_IMPORTANCE,
-      nowMs: Date.now(),
-    })
+    if (params.allowInstantGlobalWrite) {
+      await params.memory.addGlobalMemory({
+        summary,
+        participants: linkedParticipants,
+        sourceGroupId: params.scopeId,
+        promotionReason: 'ai_essential',
+        importance: GLOBAL_PROMOTION_IMPORTANCE,
+        nowMs: Date.now(),
+      })
+    } else {
+      await params.memory.addManualMemory({
+        groupId: params.scopeId,
+        summary,
+        type: 'fact',
+        importance: LOCAL_STAGED_PROMOTION_IMPORTANCE,
+        isPinned: false,
+        participants: linkedParticipants,
+        nowMs: Date.now(),
+      })
+    }
   }
 }
 
@@ -423,6 +496,12 @@ export async function executeLurkScanTurn(
 
   try {
     const scopeCfg = deps.resolveScopeConfig(record.scopeId)
+    await maybeWaitForInflightBilibiliBeforeSnapshot({
+      deps,
+      scopeId: record.scopeId,
+      scopeBilibili: scopeCfg.bilibili,
+      cueTexts: [],
+    })
     const workingMessages = await deps.memory.getRecentWorkingMessages(record.scopeId)
     const shortContext = selectLurkShortContext(
       workingMessages,
@@ -569,7 +648,10 @@ export async function executeLurkScanTurn(
           supportsNativeFace,
           allowPoke: scopeCfg.chat.respondToPoke,
           allowAutonomousControls: true,
-          allowGlobalMemoryPromotion: scopeCfg.memory.enabled && scopeCfg.memory.globalPromotionEnabled,
+          allowGlobalMemoryPromotion:
+            scopeCfg.memory.enabled &&
+            scopeCfg.memory.globalPromotionEnabled &&
+            Boolean(scopeCfg.memory.allowInstantModelGlobalWrite),
         }),
         groupName: record.groupName,
         isDirect: false,
@@ -605,6 +687,7 @@ export async function executeLurkScanTurn(
         summaries: actions.globalMemories,
         roster: participants,
         isEnabled: scopeCfg.memory.enabled && scopeCfg.memory.globalPromotionEnabled,
+        allowInstantGlobalWrite: Boolean(scopeCfg.memory.allowInstantModelGlobalWrite),
       })
 
       const delivered = await deliverAutonomousActions({
@@ -693,6 +776,16 @@ export async function executeActiveScanTurn(
   const releaseLock = acquirePipelineScopeLock(deps, record.scopeId)
   if (!releaseLock) {
     deps.hasUnreadInActive.add(record.scopeId)
+    deps.recordPendingUnreadTurn?.(record.scopeId, {
+      hasExplicitWakeup: Boolean(options.explicitTriggerNote || options.notifyErrorOnExplicit),
+      explicitTriggerNote: options.explicitTriggerNote,
+      triggerMessageId: options.triggerMessageId,
+      triggerUserId: options.triggerUserId,
+      quoteId: options.quoteId,
+      extraMedia: options.extraMedia,
+      extraForwardTranscript: options.extraForwardTranscript,
+      notifyErrorOnExplicit: options.notifyErrorOnExplicit,
+    })
     return createSkippedScanOutcome(record.mode, 'busy')
   }
 
@@ -701,6 +794,13 @@ export async function executeActiveScanTurn(
   try {
     const scopeCfg = deps.resolveScopeConfig(record.scopeId)
     const { persona, style } = scopeCfg
+    await maybeWaitForInflightBilibiliBeforeSnapshot({
+      deps,
+      scopeId: record.scopeId,
+      scopeBilibili: scopeCfg.bilibili,
+      cueTexts: [options.explicitTriggerNote, options.extraForwardTranscript],
+      quoteId: options.quoteId,
+    })
     const fullHistory = await deps.memory.getRecentWorkingMessages(record.scopeId)
     const previousScanAt = record.lastScanAt
 
@@ -827,7 +927,10 @@ export async function executeActiveScanTurn(
           supportsNativeFace,
           allowPoke: scopeCfg.chat.respondToPoke,
           allowAutonomousControls: true,
-          allowGlobalMemoryPromotion: scopeCfg.memory.enabled && scopeCfg.memory.globalPromotionEnabled,
+          allowGlobalMemoryPromotion:
+            scopeCfg.memory.enabled &&
+            scopeCfg.memory.globalPromotionEnabled &&
+            Boolean(scopeCfg.memory.allowInstantModelGlobalWrite),
         }),
         groupName: record.groupName,
         isDirect: false,
@@ -863,6 +966,7 @@ export async function executeActiveScanTurn(
         summaries: actions.globalMemories,
         roster: participants,
         isEnabled: scopeCfg.memory.enabled && scopeCfg.memory.globalPromotionEnabled,
+        allowInstantGlobalWrite: Boolean(scopeCfg.memory.allowInstantModelGlobalWrite),
       })
 
       const delivered = await deliverAutonomousActions({
@@ -893,7 +997,9 @@ export async function executeActiveScanTurn(
 
       if (actions.shouldLeaveActive) {
         deps.cancelPendingActiveBatch(record.scopeId)
-        deps.presence.enterLurking(record.scopeId, 'model_leave', Date.now())
+        // Use the watermark of the snapshotted messages (not Date.now()) so messages arriving mid-scan are never hidden.
+        const leaveWatermark = latestMessageTimestamp > 0 ? latestMessageTimestamp : nowMs
+        deps.presence.enterLurking(record.scopeId, 'model_leave', leaveWatermark)
         deps.ctx.logger('lucky-gemini').info(`Group ${record.scopeId} model chose [[leave]] -> lurking`)
         return {
           hasExecuted: true,
@@ -914,7 +1020,8 @@ export async function executeActiveScanTurn(
             nowMs: Date.now(),
           })
         }
-        const hasAutoLurked = deps.presence.recordSilentScan(record.scopeId, Date.now())
+        const silentWatermark = latestMessageTimestamp > 0 ? latestMessageTimestamp : nowMs
+        const hasAutoLurked = deps.presence.recordSilentScan(record.scopeId, silentWatermark)
         if (hasAutoLurked) {
           deps.cancelPendingActiveBatch(record.scopeId)
           return {
@@ -967,6 +1074,14 @@ export async function executeDirectReplyTurn(
   deps: ChatScanPipelineDeps,
   params: DirectReplyTurnParams,
 ): Promise<void> {
+  const scopeCfg = deps.resolveScopeConfig(params.scopeId)
+  await maybeWaitForInflightBilibiliBeforeSnapshot({
+    deps,
+    scopeId: params.scopeId,
+    scopeBilibili: scopeCfg.bilibili,
+    cueTexts: [params.cleanInput, params.quoteText, params.forwardTranscript],
+    quoteId: params.quoteId,
+  })
   const nowMs = Date.now()
   const recentMessages = await deps.memory.getRecentWorkingMessages(params.scopeId)
   const lastWorkingMessage = recentMessages[recentMessages.length - 1]
@@ -1027,7 +1142,6 @@ export async function executeDirectReplyTurn(
     nowMs,
   })
 
-  const scopeCfg = deps.resolveScopeConfig(params.scopeId)
   const bilibiliVideos = await resolveBilibiliVideosForTurn({
     deps,
     scopeId: params.scopeId,

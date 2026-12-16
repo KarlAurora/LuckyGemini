@@ -1,16 +1,26 @@
 import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { atomicWriteFile } from '../utils/fs.js'
+import { atomicWriteFile, isSafeObjectKey } from '../utils/fs.js'
 import { clamp } from '../utils/math.js'
-import { GLOBAL_MEMORY_SCOPE, type GroupMemoryState, type MemoryNode } from './types.js'
+import { GLOBAL_MEMORY_SCOPE, type GroupMemoryState, type MemberProfile, type MemoryNode } from './types.js'
 
 const DEFAULT_STORE_DEBOUNCE_MS = 1500
+const PASSIVE_STORE_DEBOUNCE_MS = 10_000
 const DEFAULT_MAX_CACHED_GROUPS = 128
+const SUMMARY_READ_CONCURRENCY = 16
 const DEFAULT_FALLBACK_STABILITY_HOURS = 48
 const DEFAULT_FALLBACK_IMPORTANCE = 5
 const JSON_FILE_EXT = '.json'
 const CORRUPT_BACKUP_MARKER = '.corrupt-'
 const GLOBAL_WORKSPACE_LABEL = '全局工作区'
+
+/** Lightweight per-group summary returned without thrashing the hot in-memory LRU cache. */
+export interface GroupMemorySummary {
+  groupId: string
+  groupName?: string
+  memories: number
+  profiles: number
+}
 
 function encodeGroupFileName(groupId: string): string {
   const encoded = Buffer.from(groupId, 'utf8').toString('base64url')
@@ -159,6 +169,16 @@ export function sanitizeGroupMemoryState(
   if (!cloned.profiles || typeof cloned.profiles !== 'object' || Array.isArray(cloned.profiles)) {
     cloned.profiles = {}
     wasMigrated = true
+  } else {
+    const cleanProfiles: Record<string, MemberProfile> = {}
+    for (const [key, value] of Object.entries(cloned.profiles)) {
+      if (!isSafeObjectKey(key) || !value || typeof value !== 'object') {
+        wasMigrated = true
+        continue
+      }
+      cleanProfiles[key] = value
+    }
+    cloned.profiles = cleanProfiles
   }
   if (!Array.isArray(cloned.groupCulture)) {
     cloned.groupCulture = []
@@ -194,11 +214,14 @@ export class MemoryStore {
   private resolvedGroupsDir?: string
   private readonly dirResolver: () => Promise<string>
   private readonly cache = new Map<string, GroupMemoryState>()
+  private readonly summaryIndex = new Map<string, GroupMemorySummary>()
+  private readonly scopeEpochs = new Map<string, number>()
   private readonly loadingPromises = new Map<string, Promise<GroupMemoryState>>()
   private readonly dirtyGroups = new Set<string>()
   private readonly readOnlyGroups = new Set<string>()
   private readonly writeChains = new Map<string, Promise<void>>()
   private flushTimer?: ReturnType<typeof setTimeout>
+  private flushTimerIsPassive = false
   private hasEnsuredDir = false
 
   constructor(
@@ -209,9 +232,30 @@ export class MemoryStore {
     this.dirResolver = typeof baseDir === 'function' ? baseDir : async () => baseDir
   }
 
+  /** Returns the current monotonic mutation epoch for `groupId` (incremented on delete/replace/clear). */
+  getScopeEpoch(groupId: string): number {
+    return this.scopeEpochs.get(groupId) ?? 0
+  }
+
+  /** Increments the mutation epoch for `groupId` to invalidate stale in-flight async commits. */
+  bumpScopeEpoch(groupId: string): number {
+    const next = (this.scopeEpochs.get(groupId) ?? 0) + 1
+    this.scopeEpochs.set(groupId, next)
+    return next
+  }
+
   /** Returns true if `groupId` was switched to read-only protection due to a corrupted/unreadable file. */
   isReadOnly(groupId: string): boolean {
     return this.readOnlyGroups.has(groupId)
+  }
+
+  private updateSummaryIndex(state: GroupMemoryState): void {
+    this.summaryIndex.set(state.groupId, {
+      groupId: state.groupId,
+      ...(state.groupName ? { groupName: state.groupName } : {}),
+      memories: state.memories.length,
+      profiles: Object.keys(state.profiles).length,
+    })
   }
 
   private setCacheEntry(groupId: string, state: GroupMemoryState): void {
@@ -219,6 +263,7 @@ export class MemoryStore {
       this.cache.delete(groupId)
     }
     this.cache.set(groupId, state)
+    this.updateSummaryIndex(state)
     this.evictColdCacheEntries()
   }
 
@@ -303,6 +348,7 @@ export class MemoryStore {
   }
 
   private async loadFromDisk(groupId: string, groupName?: string): Promise<GroupMemoryState> {
+    const startEpoch = this.getScopeEpoch(groupId)
     const filePath = await this.resolveFilePath(groupId)
     let rawContent: string
     try {
@@ -311,24 +357,31 @@ export class MemoryStore {
       const code = (err as NodeJS.ErrnoException)?.code
       if (code === 'ENOENT') {
         const freshState = createEmptyGroupState(groupId, groupName)
-        this.setCacheEntry(groupId, freshState)
-        return freshState
+        if (this.getScopeEpoch(groupId) === startEpoch) {
+          this.setCacheEntry(groupId, freshState)
+        }
+        return this.cache.get(groupId) ?? freshState
       }
       // Transient/permission I/O failure (EACCES/EBUSY/EMFILE): never overwrite disk with empty state
       console.warn(
         `[LuckyGemini/MemoryStore] Failed reading memory file for ${groupId} (${code ?? 'IO_ERROR'}); entering read-only fallback:`,
         err,
       )
-      this.readOnlyGroups.add(groupId)
       const safeFallback = createEmptyGroupState(groupId, groupName)
-      this.setCacheEntry(groupId, safeFallback)
-      return safeFallback
+      if (this.getScopeEpoch(groupId) === startEpoch) {
+        this.readOnlyGroups.add(groupId)
+        this.setCacheEntry(groupId, safeFallback)
+      }
+      return this.cache.get(groupId) ?? safeFallback
     }
 
     try {
       const parsed = JSON.parse(rawContent) as unknown
       const sanitizedResult = sanitizeGroupMemoryState(parsed, groupId, groupName)
       if (sanitizedResult) {
+        if (this.getScopeEpoch(groupId) !== startEpoch) {
+          return this.cache.get(groupId) ?? sanitizedResult.state
+        }
         this.readOnlyGroups.delete(groupId)
         this.setCacheEntry(groupId, sanitizedResult.state)
         if (sanitizedResult.wasMigrated) {
@@ -339,30 +392,49 @@ export class MemoryStore {
       throw new Error(`Invalid memory schema version or groupId for "${groupId}"`)
     } catch (err) {
       const backupPath = await this.backupCorruptedFile(filePath)
-      this.readOnlyGroups.add(groupId)
+      const protectedState = createEmptyGroupState(groupId, groupName)
+      if (this.getScopeEpoch(groupId) === startEpoch) {
+        this.readOnlyGroups.add(groupId)
+        this.setCacheEntry(groupId, protectedState)
+      }
       console.warn(
         `[LuckyGemini/MemoryStore] Corrupted memory file for ${groupId}; preserved backup at ${backupPath ?? 'in-place (rename failed)'} and switched group to read-only protection:`,
         err,
       )
-      const protectedState = createEmptyGroupState(groupId, groupName)
-      this.setCacheEntry(groupId, protectedState)
-      return protectedState
+      return this.cache.get(groupId) ?? protectedState
     }
   }
 
   /** Marks a group state as modified and schedules a debounced atomic flush. */
-  markDirty(groupId: string): void {
+  markDirty(groupId: string, urgency: 'immediate' | 'passive' = 'immediate'): void {
     if (this.readOnlyGroups.has(groupId)) return
+    const cached = this.cache.get(groupId)
+    if (cached) {
+      this.updateSummaryIndex(cached)
+    }
     this.dirtyGroups.add(groupId)
     if (this.debounceMs <= 0) {
       void this.flushGroup(groupId).catch(() => {})
       return
     }
+    const targetDelay =
+      urgency === 'passive'
+        ? Math.max(this.debounceMs, PASSIVE_STORE_DEBOUNCE_MS)
+        : this.debounceMs
+
+    if (this.flushTimer && urgency === 'immediate' && this.flushTimerIsPassive) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = undefined
+      this.flushTimerIsPassive = false
+    }
+
     if (!this.flushTimer) {
+      this.flushTimerIsPassive = urgency === 'passive'
       this.flushTimer = setTimeout(() => {
         this.flushTimer = undefined
+        this.flushTimerIsPassive = false
         void this.flushAll().catch(() => {})
-      }, this.debounceMs)
+      }, targetDelay)
       this.flushTimer.unref?.()
     }
   }
@@ -380,9 +452,11 @@ export class MemoryStore {
       .then(async () => {
         const state = this.cache.get(groupId)
         if (!state || this.readOnlyGroups.has(groupId)) return
+        this.updateSummaryIndex(state)
         this.dirtyGroups.delete(groupId)
         const filePath = await this.resolveFilePath(groupId)
-        const payload = JSON.stringify(state, null, 2)
+        // Compact JSON eliminates pretty-print allocation and reduces disk write volume by ~30%.
+        const payload = JSON.stringify(state)
         try {
           await atomicWriteFile(filePath, payload)
         } catch (error) {
@@ -405,6 +479,7 @@ export class MemoryStore {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
       this.flushTimer = undefined
+      this.flushTimerIsPassive = false
     }
     const groupIds = new Set<string>([...this.dirtyGroups, ...this.writeChains.keys()])
     const failures: Array<{ groupId: string; error: unknown }> = []
@@ -423,8 +498,10 @@ export class MemoryStore {
 
     if (failures.length > 0) {
       if (this.dirtyGroups.size > 0 && this.debounceMs > 0 && !this.flushTimer) {
+        this.flushTimerIsPassive = false
         this.flushTimer = setTimeout(() => {
           this.flushTimer = undefined
+          this.flushTimerIsPassive = false
           void this.flushAll().catch(() => {})
         }, this.debounceMs)
         this.flushTimer.unref?.()
@@ -439,13 +516,17 @@ export class MemoryStore {
   /** Removes a group workspace from memory cache and deletes its JSON file (protects global scope). */
   async deleteGroup(groupId: string): Promise<boolean> {
     if (!groupId || groupId === GLOBAL_MEMORY_SCOPE) return false
+    this.bumpScopeEpoch(groupId)
     this.dirtyGroups.delete(groupId)
     this.readOnlyGroups.delete(groupId)
+    this.summaryIndex.delete(groupId)
     const existedInCache = this.cache.delete(groupId)
     const pendingWrite = this.writeChains.get(groupId)
     if (pendingWrite) {
       await pendingWrite.catch(() => {})
-      this.writeChains.delete(groupId)
+      if (this.writeChains.get(groupId) === pendingWrite) {
+        this.writeChains.delete(groupId)
+      }
     }
     const filePath = await this.resolveFilePath(groupId)
     try {
@@ -454,6 +535,64 @@ export class MemoryStore {
     } catch {
       return existedInCache
     }
+  }
+
+  /**
+   * Returns lightweight metadata summaries for all non-global stored groups without evicting
+   * hot active chat groups from the in-memory LRU cache.
+   */
+  async listGroupSummaries(): Promise<GroupMemorySummary[]> {
+    const groupIds = await this.listStoredGroupIds()
+    const results: GroupMemorySummary[] = new Array(groupIds.length)
+    let cursor = 0
+
+    const readOneSummary = async (groupId: string): Promise<GroupMemorySummary> => {
+      const hot = this.cache.get(groupId)
+      if (hot) {
+        const summary: GroupMemorySummary = {
+          groupId,
+          ...(hot.groupName ? { groupName: hot.groupName } : {}),
+          memories: hot.memories.length,
+          profiles: Object.keys(hot.profiles).length,
+        }
+        this.summaryIndex.set(groupId, summary)
+        return summary
+      }
+      const indexed = this.summaryIndex.get(groupId)
+      if (indexed) return indexed
+
+      try {
+        const filePath = await this.resolveFilePath(groupId)
+        const parsed = JSON.parse(await readFile(filePath, 'utf8')) as Partial<GroupMemoryState>
+        const summary: GroupMemorySummary = {
+          groupId,
+          ...(typeof parsed.groupName === 'string' && parsed.groupName
+            ? { groupName: parsed.groupName }
+            : {}),
+          memories: Array.isArray(parsed.memories) ? parsed.memories.length : 0,
+          profiles:
+            parsed.profiles && typeof parsed.profiles === 'object' && !Array.isArray(parsed.profiles)
+              ? Object.keys(parsed.profiles).length
+              : 0,
+        }
+        this.summaryIndex.set(groupId, summary)
+        return summary
+      } catch {
+        return { groupId, memories: 0, profiles: 0 }
+      }
+    }
+
+    const workers = Array.from(
+      { length: Math.min(SUMMARY_READ_CONCURRENCY, Math.max(1, groupIds.length)) },
+      async () => {
+        while (cursor < groupIds.length) {
+          const idx = cursor++
+          results[idx] = await readOneSummary(groupIds[idx])
+        }
+      },
+    )
+    await Promise.all(workers)
+    return results
   }
 
   /** Lists all stored non-global group IDs present in memory cache or on disk. */
@@ -499,6 +638,7 @@ export class MemoryStore {
     if (!sanitizedResult) {
       throw new Error(`Invalid memory state payload for "${groupId}"`)
     }
+    this.bumpScopeEpoch(groupId)
     const pendingWrite = this.writeChains.get(groupId)
     if (pendingWrite) {
       await pendingWrite.catch(() => {})

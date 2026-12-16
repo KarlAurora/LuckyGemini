@@ -171,23 +171,34 @@ export function sniffMimeAndExt(
   return { mime: hintMime || DEFAULT_FALLBACK_MIME, ext: DEFAULT_FALLBACK_EXT }
 }
 
-function decodeBase64Payload(rawBase64: string, hintMime?: string): FetchedMediaBytes | undefined {
+function decodeBase64Payload(
+  rawBase64: string,
+  maxBytes: number,
+  hintMime?: string,
+): FetchedMediaBytes | undefined {
   const cleaned = rawBase64.replace(BASE64_PREFIX_REGEX, '').trim()
   if (!cleaned) return undefined
-  return { bytes: new Uint8Array(Buffer.from(cleaned, 'base64')), mime: hintMime }
+  // Reject oversized base64 strings BEFORE decoding into a huge temporary Buffer.
+  if (cleaned.length > Math.ceil((maxBytes * 4) / 3) + 16) return undefined
+  const bytes = new Uint8Array(Buffer.from(cleaned, 'base64'))
+  return bytes.byteLength > 0 && bytes.byteLength <= maxBytes ? { bytes, mime: hintMime } : undefined
 }
 
-function decodeDataUrl(url: string): FetchedMediaBytes | undefined {
+function decodeDataUrl(url: string, maxBytes: number): FetchedMediaBytes | undefined {
   const match = url.match(DATA_URL_REGEX)
   if (!match) return undefined
   const mime = match[1]?.trim()
   const isBase64 = Boolean(match[2])
   const encodedPayload = match[3] ?? ''
   if (isBase64) {
-    return { bytes: new Uint8Array(Buffer.from(encodedPayload, 'base64')), mime }
+    if (encodedPayload.length > Math.ceil((maxBytes * 4) / 3) + 16) return undefined
+    const bytes = new Uint8Array(Buffer.from(encodedPayload, 'base64'))
+    return bytes.byteLength > 0 && bytes.byteLength <= maxBytes ? { bytes, mime } : undefined
   }
+  if (encodedPayload.length > maxBytes * 3) return undefined
   try {
-    return { bytes: new Uint8Array(Buffer.from(decodeURIComponent(encodedPayload), 'utf8')), mime }
+    const bytes = new Uint8Array(Buffer.from(decodeURIComponent(encodedPayload), 'utf8'))
+    return bytes.byteLength > 0 && bytes.byteLength <= maxBytes ? { bytes, mime } : undefined
   } catch {
     return undefined
   }
@@ -485,37 +496,54 @@ export class MediaStager {
 
     const files: StagedMediaFile[] = []
 
-    for (let index = 0; index < candidates.length; index++) {
-      const mediaRef = candidates[index]
-      try {
-        const fetched = await this.fetchBytes(mediaRef, maxBytes, options.resolveFileId)
-        if (!fetched || fetched.bytes.byteLength === 0 || fetched.bytes.byteLength > maxBytes) {
-          options.onWarn?.(
-            `Skipped media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): unable to download or exceeds size limit`,
+    const stagedSlots: Array<StagedMediaFile | undefined> = new Array(candidates.length)
+    const STAGE_FETCH_CONCURRENCY = 3
+    let nextCandidateIndex = 0
+
+    const worker = async () => {
+      while (nextCandidateIndex < candidates.length) {
+        const index = nextCandidateIndex++
+        const mediaRef = candidates[index]
+        try {
+          const fetched = await this.fetchBytes(mediaRef, maxBytes, options.resolveFileId)
+          if (!fetched || fetched.bytes.byteLength === 0 || fetched.bytes.byteLength > maxBytes) {
+            options.onWarn?.(
+              `Skipped media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): unable to download or exceeds size limit`,
+            )
+            continue
+          }
+          const { mime, ext } = sniffMimeAndExt(
+            fetched.bytes,
+            fetched.mime ?? mediaRef.mime,
+            mediaRef.url ?? mediaRef.label,
           )
-          continue
+          const filename = `${mediaRef.kind}_${index + 1}${ext}`
+          const localPath = join(turnDir, filename)
+          await writeFile(localPath, fetched.bytes)
+          stagedSlots[index] = {
+            kind: mediaRef.kind,
+            localPath,
+            mime,
+            sizeBytes: fetched.bytes.byteLength,
+            label: mediaRef.label,
+            source: mediaRef.source,
+          }
+        } catch (err) {
+          options.onWarn?.(
+            `Failed staging media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): ${err instanceof Error ? err.message : String(err)}`,
+          )
         }
-        const { mime, ext } = sniffMimeAndExt(
-          fetched.bytes,
-          fetched.mime ?? mediaRef.mime,
-          mediaRef.url ?? mediaRef.label,
-        )
-        const filename = `${mediaRef.kind}_${index + 1}${ext}`
-        const localPath = join(turnDir, filename)
-        await writeFile(localPath, fetched.bytes)
-        files.push({
-          kind: mediaRef.kind,
-          localPath,
-          mime,
-          sizeBytes: fetched.bytes.byteLength,
-          label: mediaRef.label,
-          source: mediaRef.source,
-        })
-      } catch (err) {
-        options.onWarn?.(
-          `Failed staging media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): ${err instanceof Error ? err.message : String(err)}`,
-        )
       }
+    }
+
+    if (candidates.length > 0) {
+      await Promise.all(
+        Array.from({ length: Math.min(STAGE_FETCH_CONCURRENCY, candidates.length) }, () => worker()),
+      )
+    }
+
+    for (const stagedFile of stagedSlots) {
+      if (stagedFile) files.push(stagedFile)
     }
 
     // Zero-copy hardlink trusted local cached files (e.g. cached Bilibili videos) into turnDir
@@ -646,11 +674,11 @@ export class MediaStager {
     if (!cleanLocation) return undefined
 
     if (cleanLocation.startsWith('data:')) {
-      return decodeDataUrl(cleanLocation)
+      return decodeDataUrl(cleanLocation, maxBytes)
     }
 
     if (cleanLocation.startsWith(BASE64_URI_PREFIX)) {
-      return decodeBase64Payload(cleanLocation, hintMime)
+      return decodeBase64Payload(cleanLocation, maxBytes, hintMime)
     }
 
     if (HTTP_URL_REGEX.test(cleanLocation)) {
@@ -726,7 +754,7 @@ export class MediaStager {
       const resolved = await resolveFileId(mediaRef.fileId).catch(() => undefined)
       if (resolved) {
         if (resolved.base64) {
-          const decoded = decodeBase64Payload(resolved.base64, mediaRef.mime)
+          const decoded = decodeBase64Payload(resolved.base64, maxBytes, mediaRef.mime)
           if (decoded) return decoded
         }
         const localCandidates = [resolved.path, resolved.file].filter(

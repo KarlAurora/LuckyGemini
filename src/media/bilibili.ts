@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { mkdir, open, readdir, readFile, rename, rm, stat } from 'node:fs/promises'
+import { mkdir, open, readdir, rename, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { WorkingMessage } from '../memory/types.js'
-import { atomicWriteFile } from '../utils/fs.js'
+import { atomicWriteFile, readJsonFileSafely } from '../utils/fs.js'
 import { assertSafeRemoteUrl } from './staging.js'
 
 const BILIBILI_CACHE_SUBDIR = 'bilibili-cache'
@@ -22,6 +22,7 @@ const FFMPEG_TIMEOUT_MS = 90_000
 const FFMPEG_PROBE_TIMEOUT_MS = 5_000
 const MAX_SHORT_LINK_REDIRECTS = 5
 const MAX_LINKS_PER_MESSAGE = 3
+const MAX_CONCURRENT_DOWNLOADS = 2
 const MAX_SIGHTINGS_PER_VIDEO = 80
 const RECENT_CONTEXT_WINDOW_MS = 10 * MS_PER_MINUTE
 const DEFAULT_FLUSH_DEBOUNCE_MS = 1_000
@@ -749,14 +750,37 @@ export class BilibiliVideoCache {
 
   private readonly entries = new Map<string, BilibiliCachedVideo>()
   private readonly inflightByKey = new Map<string, Promise<BilibiliResolveResult>>()
+  private readonly inflightByCacheKey = new Map<string, Promise<BilibiliResolveResult>>()
+  private readonly activeDownloadFilenames = new Set<string>()
   private readonly inflightByScope = new Map<string, Set<Promise<unknown>>>()
+  private activeDownloadSlots = 0
+  private readonly downloadWaitQueue: Array<() => void> = []
   private wbiKeysCache?: { imgKey: string; subKey: string; fetchedAt: number }
   private ffmpegAvailableCache?: { path: string; ok: boolean }
   private isLoaded = false
+  private isReadOnly = false
   private loadPromise?: Promise<void>
   private isDirty = false
   private flushTimer?: ReturnType<typeof setTimeout>
   private writeChain: Promise<void> = Promise.resolve()
+
+  private async acquireDownloadSlot(): Promise<() => void> {
+    if (this.activeDownloadSlots < MAX_CONCURRENT_DOWNLOADS) {
+      this.activeDownloadSlots++
+      return this.releaseDownloadSlot
+    }
+    await new Promise<void>((resolveSlot) => {
+      this.downloadWaitQueue.push(resolveSlot)
+    })
+    this.activeDownloadSlots++
+    return this.releaseDownloadSlot
+  }
+
+  private readonly releaseDownloadSlot = (): void => {
+    this.activeDownloadSlots = Math.max(0, this.activeDownloadSlots - 1)
+    const next = this.downloadWaitQueue.shift()
+    if (next) next()
+  }
 
   constructor(options: BilibiliVideoCacheOptions) {
     this.config = { ...DEFAULT_BILIBILI_CONFIG, ...(options.config ?? {}) }
@@ -818,26 +842,33 @@ export class BilibiliVideoCache {
   }
 
   private async loadFromDisk(): Promise<void> {
-    try {
-      const cacheDir = await this.cacheDirResolver()
-      const indexPath = join(cacheDir, BILIBILI_INDEX_FILENAME)
-      const raw = await readFile(indexPath, 'utf8')
-      const parsed = JSON.parse(raw) as PersistedBilibiliIndex
-      if (parsed?.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
-        for (const [key, item] of Object.entries(parsed.entries)) {
-          if (!item || typeof item !== 'object') continue
-          if (typeof item.fileName !== 'string' || !SAFE_CACHE_FILE_RE.test(item.fileName)) continue
-          this.entries.set(key, item)
-        }
+    const cacheDir = await this.cacheDirResolver()
+    const indexPath = join(cacheDir, BILIBILI_INDEX_FILENAME)
+    const readResult = await readJsonFileSafely<PersistedBilibiliIndex>(indexPath, 'BilibiliVideoCache')
+    if (readResult.status === 'missing') {
+      this.isReadOnly = false
+      return
+    }
+    if (readResult.status !== 'ok') {
+      this.isReadOnly = true
+      this.logger?.warn?.(`Failed to load Bilibili video cache index (${readResult.status}); switched to read-only protection`)
+      return
+    }
+    const parsed = readResult.data
+    if (parsed?.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
+      for (const [key, item] of Object.entries(parsed.entries)) {
+        if (!item || typeof item !== 'object') continue
+        if (typeof item.fileName !== 'string' || !SAFE_CACHE_FILE_RE.test(item.fileName)) continue
+        this.entries.set(key, item)
       }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        this.logger?.warn?.('Failed to load Bilibili video cache index:', error)
-      }
+      this.isReadOnly = false
+    } else {
+      this.isReadOnly = true
     }
   }
 
   private markDirty(): void {
+    if (this.isReadOnly) return
     this.isDirty = true
     if (this.debounceMs <= 0) {
       void this.flush().catch(() => {})
@@ -858,7 +889,7 @@ export class BilibiliVideoCache {
       clearTimeout(this.flushTimer)
       this.flushTimer = undefined
     }
-    if (!this.isDirty) {
+    if (!this.isDirty || this.isReadOnly) {
       await this.writeChain.catch(() => {})
       return
     }
@@ -867,7 +898,7 @@ export class BilibiliVideoCache {
       version: 1,
       entries: Object.fromEntries(this.entries.entries()),
     }
-    const serialized = JSON.stringify(payload, null, 2)
+    const serialized = JSON.stringify(payload)
     this.writeChain = this.writeChain
       .catch(() => {})
       .then(async () => {
@@ -940,13 +971,21 @@ export class BilibiliVideoCache {
     }
   }
 
+  /** Returns true if `scopeId` currently has any in-flight Bilibili resolution/download task. */
+  hasScopeInflight(scopeId: string): boolean {
+    const scopeSet = this.inflightByScope.get(scopeId)
+    return Boolean(scopeSet && scopeSet.size > 0)
+  }
+
   /**
    * Waits up to `timeoutMs` for any in-flight Bilibili downloads triggered by `scopeId` to finish.
    */
   async waitForScopeInflight(
     scopeId: string,
     timeoutMs = this.config.parseWaitTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<void> {
+    if (signal?.aborted) return
     const scopeSet = this.inflightByScope.get(scopeId)
     if (!scopeSet || scopeSet.size === 0) return
     const pending = [...scopeSet]
@@ -954,16 +993,22 @@ export class BilibiliVideoCache {
     if (waitMs === 0) return
 
     let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
     try {
       await Promise.race([
         Promise.allSettled(pending),
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, waitMs)
           timer.unref?.()
+          if (signal) {
+            onAbort = () => resolve()
+            signal.addEventListener('abort', onAbort, { once: true })
+          }
         }),
       ])
     } finally {
       if (timer) clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort)
     }
   }
 
@@ -1039,14 +1084,69 @@ export class BilibiliVideoCache {
         }
       }
 
-      const maxDurationSec =
-        this.config.maxVideoDurationMinutes > 0 ? this.config.maxVideoDurationMinutes * 60 : 0
-      if (maxDurationSec > 0 && metadata.durationSec > maxDurationSec) {
+      // Second-stage dedupe by canonical `${bvid}_p${page}` so concurrent short-link & BV-link shares
+      // never download and mux the same video twice or race on the same output `.mp4` path.
+      const existingCacheTask = this.inflightByCacheKey.get(cacheKey)
+      if (existingCacheTask) {
+        const sharedResult = await existingCacheTask
+        if (sharedResult.status === 'cached') {
+          this.recordSighting(sharedResult.entry, context, candidate.rawUrl, nowMs)
+        }
+        return sharedResult
+      }
+
+      const cacheDownloadTask = this.downloadAndCommitByCacheKey({
+        cacheKey,
+        metadata,
+        candidate,
+        context,
+        nowMs,
+      }).finally(() => {
+        if (this.inflightByCacheKey.get(cacheKey) === cacheDownloadTask) {
+          this.inflightByCacheKey.delete(cacheKey)
+        }
+      })
+      this.inflightByCacheKey.set(cacheKey, cacheDownloadTask)
+      return await cacheDownloadTask
+    } catch (error) {
+      return {
+        status: 'failed',
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  private async downloadAndCommitByCacheKey(params: {
+    cacheKey: string
+    metadata: VideoMetadataInfo
+    candidate: BilibiliLinkCandidate
+    context: { scopeId: string; messageId?: string; sharedBy?: string; nowMs?: number }
+    nowMs: number
+  }): Promise<BilibiliResolveResult> {
+    const { cacheKey, metadata, candidate, context, nowMs } = params
+    const maxDurationSec =
+      this.config.maxVideoDurationMinutes > 0 ? this.config.maxVideoDurationMinutes * 60 : 0
+    if (maxDurationSec > 0 && metadata.durationSec > maxDurationSec) {
+      return {
+        status: 'skipped_too_long',
+        bvid: metadata.bvid,
+        title: metadata.title,
+        durationSec: metadata.durationSec,
+      }
+    }
+
+    const releaseSlot = await this.acquireDownloadSlot()
+    const targetFileName = `${cacheKey}.mp4`
+    this.activeDownloadFilenames.add(targetFileName)
+    try {
+      const hitBeforeDownload = await this.tryGetValidCacheHit(cacheKey, nowMs)
+      if (hitBeforeDownload) {
+        this.recordSighting(hitBeforeDownload.entry, context, candidate.rawUrl, nowMs)
         return {
-          status: 'skipped_too_long',
-          bvid: metadata.bvid,
-          title: metadata.title,
-          durationSec: metadata.durationSec,
+          status: 'cached',
+          entry: hitBeforeDownload.entry,
+          filePath: hitBeforeDownload.filePath,
+          cacheHit: true,
         }
       }
 
@@ -1116,11 +1216,9 @@ export class BilibiliVideoCache {
         filePath: downloaded.filePath,
         cacheHit: false,
       }
-    } catch (error) {
-      return {
-        status: 'failed',
-        reason: error instanceof Error ? error.message : String(error),
-      }
+    } finally {
+      this.activeDownloadFilenames.delete(targetFileName)
+      releaseSlot()
     }
   }
 
@@ -1909,14 +2007,21 @@ export class BilibiliVideoCache {
     // Remove orphaned `.mp4` files in cache dir and stale `.tmp` files (> 1 hour)
     try {
       const cacheDir = await this.cacheDirResolver()
-      const knownFiles = new Set([...this.entries.values()].map((e) => e.fileName))
+      const isFileReferencedLive = (fileName: string): boolean => {
+        if (this.activeDownloadFilenames.has(fileName)) return true
+        for (const entry of this.entries.values()) {
+          if (entry.fileName === fileName) return true
+        }
+        return false
+      }
 
       const dirEntries = await readdir(cacheDir)
       for (const name of dirEntries) {
-        if (!name.endsWith('.mp4') || knownFiles.has(name)) continue
+        if (!name.endsWith('.mp4') || isFileReferencedLive(name)) continue
         const fullPath = join(cacheDir, name)
         const fileStats = await stat(fullPath).catch(() => undefined)
-        if (fileStats?.isFile()) {
+        // Re-check live entries & in-flight downloads after awaiting `stat` to avoid deleting newly-committed files.
+        if (fileStats?.isFile() && !isFileReferencedLive(name)) {
           freedBytes += fileStats.size
           await rm(fullPath, { force: true }).catch(() => {})
           removedCount++

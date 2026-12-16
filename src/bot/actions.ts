@@ -14,6 +14,7 @@ const MAX_REACTIONS = 3
 const MAX_POKES = 2
 const MAX_TOTAL_STICKERS = 2
 const MAX_GLOBAL_MEMORIES = 2
+const MAX_AT_PER_BUBBLE = 3
 const DEFAULT_POKE_TARGET_KEY = '__default__'
 
 const REGEXP_SPECIAL_CHARS_REGEX = /[.*+?^${}()|[\]\\]/g
@@ -39,7 +40,6 @@ const FACE_TAG_PATTERN_SOURCE = '\\[\\[\\s*face\\s*[:：]\\s*([^\\]]+?)\\s*\\]\\
 const AT_TAG_PATTERN_SOURCE = '\\[\\[\\s*at\\s*[:：]\\s*([^\\]]+?)\\s*\\]\\]'
 const LEADING_AT_REGEX = /^@/
 const WHITESPACE_CHAR_REGEX = /\s/
-const NUMERIC_USER_ID_REGEX = /^\d{5,}$/
 
 type AffectNumericField = 'moodDelta' | 'interestDelta' | 'globalMoodDelta' | 'globalInterestDelta'
 
@@ -434,15 +434,18 @@ export function parseModelActions(
  */
 export function renderTextWithFaces(text: string, supportsFace = true): h[] {
   const elements: h[] = []
-  const faceRegex = new RegExp(FACE_TAG_PATTERN_SOURCE, 'gi')
+  const tokenRegex = new RegExp(`(${CODE_SPAN_PATTERN_SOURCE})|${FACE_TAG_PATTERN_SOURCE}`, 'gi')
   let lastIndex = 0
   let match: RegExpExecArray | null
 
-  while ((match = faceRegex.exec(text)) !== null) {
-    const isExplicitTag = match[1] !== undefined
+  while ((match = tokenRegex.exec(text)) !== null) {
+    // Preserve inline & fenced code spans verbatim without turning `[表情]` inside code into faces.
+    if (match[1] !== undefined) continue
+
+    const isExplicitTag = match[2] !== undefined
     const spec = isExplicitTag
-      ? resolveEmojiSpec(match[1])
-      : EXACT_BRACKET_FACE_NAMES.get(match[2])
+      ? resolveEmojiSpec(match[2])
+      : EXACT_BRACKET_FACE_NAMES.get(match[3])
 
     if (!spec) continue
 
@@ -489,27 +492,32 @@ export function renderBubbleElements(
     elements.push(h.quote(options.quoteMessageId))
   }
 
-  const atRegex = new RegExp(AT_TAG_PATTERN_SOURCE, 'gi')
+  const atRegex = new RegExp(`(${CODE_SPAN_PATTERN_SOURCE})|${AT_TAG_PATTERN_SOURCE}`, 'gi')
   let lastIndex = 0
+  let emittedAtCount = 0
   let match: RegExpExecArray | null
 
   while ((match = atRegex.exec(text)) !== null) {
+    // Skip code blocks / inline code spans verbatim.
+    if (match[1] !== undefined) continue
+
     if (match.index > lastIndex) {
       elements.push(...renderTextWithFaces(text.slice(lastIndex, match.index), supportsFace))
     }
 
-    const rawTarget = match[1].trim().replace(LEADING_AT_REGEX, '')
+    const rawTarget = match[2].trim().replace(LEADING_AT_REGEX, '')
     const nextChar = text[match.index + match[0].length]
     const resolved = options.resolveAtTarget?.(rawTarget)
 
-    if (resolved) {
+    // Only emit live `h.at(...)` for participants verified in the current conversation roster,
+    // capped at MAX_AT_PER_BUBBLE to prevent off-roster / spam mention abuse.
+    if (resolved && emittedAtCount < MAX_AT_PER_BUBBLE) {
+      emittedAtCount++
       const mentionElement = h.at(
         resolved.userId,
         resolved.name ? { name: resolved.name } : undefined,
       )
       appendMentionWithSpacing(elements, mentionElement, nextChar)
-    } else if (NUMERIC_USER_ID_REGEX.test(rawTarget)) {
-      appendMentionWithSpacing(elements, h.at(rawTarget), nextChar)
     } else if (rawTarget) {
       elements.push(h.text(`@${rawTarget}`))
     }

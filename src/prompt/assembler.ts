@@ -593,9 +593,16 @@ function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string)
         '',
         '## 附带的多模态媒体文件（必须先调用 `view_file` 查看下列本地文件路径后再自然回应；回复群友时绝不要泄露本地路径或 `file://` 链接）',
         ...requiredMedia.map((mediaFile, index) => {
-          const sourceTag = mediaFile.source ? ` [来自:${mediaFile.source}]` : ''
-          const detailText = mediaFile.metadataSummary ?? mediaFile.label
-          const labelTag = detailText ? ` (${detailText})` : ''
+          const safeSource = sanitizePromptInlineLabel(mediaFile.source ?? '', '').slice(0, 60)
+          const sourceTag = safeSource ? ` [来自:${safeSource}]` : ''
+          const safeDetail = sanitizePromptInlineLabel(
+            mediaFile.metadataSummary ?? mediaFile.label ?? '',
+            '',
+          )
+            .replace(/\[\[/g, '［［')
+            .replace(/\]\]/g, '］］')
+            .slice(0, 140)
+          const labelTag = safeDetail ? ` (${safeDetail})` : ''
           return `${index + 1}. [${mediaFile.kind}]${sourceTag}${labelTag} -> \`${mediaFile.localPath}\``
         }),
       )
@@ -606,9 +613,16 @@ function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string)
         '',
         '## 聊天记录中已缓存的视频文件（按需观看：仅当当前对话确实涉及该视频的画面、音频、台词或具体内容时，再调用 `view_file` 或 `read_file` 观看对应本地视频文件；若当前话题与视频无关则无需读取。回复群友时绝不要泄露本地路径或 `file://` 链接）',
         ...onDemandMedia.map((mediaFile, index) => {
-          const sourceTag = mediaFile.source ? ` [来自:${mediaFile.source}]` : ''
-          const detailText = mediaFile.metadataSummary ?? mediaFile.label
-          const labelTag = detailText ? ` (${detailText})` : ''
+          const safeSource = sanitizePromptInlineLabel(mediaFile.source ?? '', '').slice(0, 60)
+          const sourceTag = safeSource ? ` [来自:${safeSource}]` : ''
+          const safeDetail = sanitizePromptInlineLabel(
+            mediaFile.metadataSummary ?? mediaFile.label ?? '',
+            '',
+          )
+            .replace(/\[\[/g, '［［')
+            .replace(/\]\]/g, '］］')
+            .slice(0, 140)
+          const labelTag = safeDetail ? ` (${safeDetail})` : ''
           return `${index + 1}. [${mediaFile.kind}]${sourceTag}${labelTag} -> \`${mediaFile.localPath}\``
         }),
       )

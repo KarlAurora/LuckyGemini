@@ -236,12 +236,31 @@ export class LorebookEngine {
     }
   }
 
-  /** Clears all registered lorebooks, global mounts, per-group mounts, and per-scope timed states. */
-  clearBooks(): void {
+  /**
+   * Clears registered lorebooks and global mounts.
+   * Preserves per-group `/lg lore mount` bindings across hot reloads by default (`preserveGroupMounts = true`).
+   */
+  clearBooks(options: { preserveGroupMounts?: boolean } = {}): void {
     this.books.clear()
     this.globalMounted.clear()
-    this.groupMounted.clear()
-    this.timedStates.clear()
+    if (options.preserveGroupMounts === false) {
+      this.groupMounted.clear()
+      this.timedStates.clear()
+    }
+  }
+
+  /** Drops any stale per-group mounted book IDs that no longer exist after a reload. */
+  pruneMissingGroupMounts(): void {
+    for (const [groupId, mountedSet] of this.groupMounted.entries()) {
+      for (const bookId of mountedSet) {
+        if (!this.books.has(bookId)) {
+          mountedSet.delete(bookId)
+        }
+      }
+      if (mountedSet.size === 0) {
+        this.groupMounted.delete(groupId)
+      }
+    }
   }
 
   /** Lists metadata for all registered lorebooks. */

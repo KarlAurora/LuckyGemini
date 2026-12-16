@@ -1,4 +1,9 @@
-import { GLOBAL_MEMORY_SCOPE, type MemoryType } from '../../memory/types.js'
+import {
+  GLOBAL_MEMORY_SCOPE,
+  VALID_MEMORY_TYPES,
+  type MemoryType,
+} from '../../memory/types.js'
+import { isSafeObjectKey } from '../../utils/fs.js'
 import { roundTo } from '../../utils/math.js'
 import {
   DEFAULT_MANUAL_MEMORY_IMPORTANCE,
@@ -91,8 +96,7 @@ export async function handleMemoryRoutes(
       return jsonErr('gist 长度不能超过 240 字符', 400)
     }
     const rawType = typeof body.type === 'string' && body.type.trim() ? body.type.trim() : 'fact'
-    const allowedTypes = new Set(['episode', 'fact', 'preference', 'relationship', 'inside_joke', 'event'])
-    if (!allowedTypes.has(rawType)) {
+    if (!VALID_MEMORY_TYPES.has(rawType as MemoryType)) {
       return jsonErr(`不支持的记忆类型: ${rawType}`, 400)
     }
     const parsedImportance = parseFiniteNumber(body.importance)
@@ -111,7 +115,7 @@ export async function handleMemoryRoutes(
       participants: parseStringList(body.participants) ?? [],
       participantNames: parseStringList(body.participantNames) ?? [],
     })
-    await deps.memory.flushAll()
+    await deps.memory.flushGroup(groupId)
     return jsonOk({ memory: node })
   }
 
@@ -147,7 +151,7 @@ export async function handleMemoryRoutes(
     if (!updated) {
       return jsonErr('未找到指定记忆', 404)
     }
-    await deps.memory.flushAll()
+    await deps.memory.flushGroup(groupId)
     return jsonOk({ memory: updated })
   }
 
@@ -159,7 +163,7 @@ export async function handleMemoryRoutes(
       return jsonErr('groupId 和 memoryId 为必填项', 400)
     }
     const ok = await deps.memory.deleteMemory(groupId, memoryId)
-    if (ok) await deps.memory.flushAll()
+    if (ok) await deps.memory.flushGroup(groupId)
     return jsonFoundOr404(ok, '未找到指定记忆')
   }
 
@@ -171,7 +175,7 @@ export async function handleMemoryRoutes(
       return jsonErr('groupId 和 memoryId 为必填项', 400)
     }
     const ok = await deps.memory.pinMemory(groupId, memoryId, Boolean(body.isPinned))
-    if (ok) await deps.memory.flushAll()
+    if (ok) await deps.memory.flushGroup(groupId)
     return jsonFoundOr404(ok, '未找到指定记忆')
   }
 
@@ -183,7 +187,7 @@ export async function handleMemoryRoutes(
       return jsonErr('groupId 和 memoryId 为必填项', 400)
     }
     const ok = await deps.memory.forgetMemory(groupId, memoryId)
-    if (ok) await deps.memory.flushAll()
+    if (ok) await deps.memory.flushGroup(groupId)
     return jsonFoundOr404(ok, '未找到指定记忆')
   }
 
@@ -198,7 +202,7 @@ export async function handleMemoryRoutes(
     if (!restored) {
       return jsonErr('未找到指定归档记忆', 404)
     }
-    await deps.memory.flushAll()
+    await deps.memory.flushGroup(groupId)
     return jsonOk({ memory: restored })
   }
 
@@ -210,7 +214,7 @@ export async function handleMemoryRoutes(
     }
     if (body.clearAll === true) {
       const deleted = await deps.memory.clearArchivedMemories(groupId)
-      await deps.memory.flushAll()
+      await deps.memory.flushGroup(groupId)
       return jsonOk({ ok: true, deleted })
     }
     const memoryId = String(body.memoryId ?? '').trim()
@@ -218,7 +222,7 @@ export async function handleMemoryRoutes(
       return jsonErr('memoryId 必填', 400)
     }
     const ok = await deps.memory.deleteArchivedMemory(groupId, memoryId)
-    if (ok) await deps.memory.flushAll()
+    if (ok) await deps.memory.flushGroup(groupId)
     return jsonFoundOr404(ok, '未找到指定归档记忆')
   }
 
@@ -227,7 +231,7 @@ export async function handleMemoryRoutes(
     const groupId = String(body.groupId ?? '').trim()
     if (!groupId) return jsonErr('groupId 必填', 400)
     await deps.memory.clearWorkingBuffer(groupId)
-    await deps.memory.flushAll()
+    await deps.memory.flushGroup(groupId)
     return jsonOk({ ok: true })
   }
 
@@ -235,8 +239,8 @@ export async function handleMemoryRoutes(
     const body = await readJsonBody<JsonRecord>(request)
     const groupId = String(body.groupId ?? '').trim()
     const userId = String(body.userId ?? '').trim()
-    if (!groupId || !userId) {
-      return jsonErr('groupId 和 userId 为必填项', 400)
+    if (!groupId || !userId || !isSafeObjectKey(userId)) {
+      return jsonErr('groupId 和有效的 userId 为必填项', 400)
     }
 
     const familiarity = parseFiniteNumber(body.familiarity)
@@ -257,7 +261,7 @@ export async function handleMemoryRoutes(
       ...(warmth !== undefined ? { warmth } : {}),
       ...(interactionCount !== undefined ? { interactionCount } : {}),
     })
-    await deps.memory.flushAll()
+    await deps.memory.flushGroup(groupId)
     return jsonOk({ profile })
   }
 
@@ -265,11 +269,11 @@ export async function handleMemoryRoutes(
     const body = await readJsonBody<JsonRecord>(request)
     const groupId = String(body.groupId ?? '').trim()
     const userId = String(body.userId ?? '').trim()
-    if (!groupId || !userId) {
-      return jsonErr('groupId 和 userId 为必填项', 400)
+    if (!groupId || !userId || !isSafeObjectKey(userId)) {
+      return jsonErr('groupId 和有效的 userId 为必填项', 400)
     }
     const ok = await deps.memory.deleteMemberProfile(groupId, userId)
-    if (ok) await deps.memory.flushAll()
+    if (ok) await deps.memory.flushGroup(groupId)
     return jsonFoundOr404(ok, '未找到指定角色画像')
   }
 
@@ -279,7 +283,7 @@ export async function handleMemoryRoutes(
     if (!groupId) return jsonErr('groupId 必填', 400)
     const items = parseStringList(body.items, 'newline') ?? []
     const groupCulture = await deps.memory.setGroupCulture(groupId, items)
-    await deps.memory.flushAll()
+    await deps.memory.flushGroup(groupId)
     return jsonOk({ groupCulture })
   }
 
@@ -297,7 +301,7 @@ export async function handleMemoryRoutes(
     const groupId = String(body.groupId ?? '').trim()
     if (!groupId) return jsonErr('groupId 必填', 400)
     const report = await deps.memory.runForgettingSweep(groupId)
-    await deps.memory.flushAll()
+    await deps.memory.flushGroup(groupId)
     return jsonOk(report)
   }
 

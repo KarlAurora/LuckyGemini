@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { neutralizeActionTags } from '../utils/fs.js'
 import { roundTo } from '../utils/math.js'
 import { computeTokenOverlapSimilarity } from './retriever.js'
 import {
@@ -26,7 +27,7 @@ export function cleanStringList(items: string[], maxLen = 20): string[] {
   const seen = new Set<string>()
   const result: string[] = []
   for (const item of items) {
-    const trimmed = item.trim()
+    const trimmed = neutralizeActionTags(item.trim())
     if (!trimmed) continue
     const key = trimmed.toLowerCase()
     if (seen.has(key)) continue

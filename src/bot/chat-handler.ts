@@ -17,6 +17,7 @@ import type {
   PersonaConfig,
   PersonaPreset,
 } from '../persona/types.js'
+import { neutralizeActionTags } from '../utils/fs.js'
 import type { ResolvedWorkspaceConfig, WorkspaceConfigManager } from '../workspace/config.js'
 import type { AffectManager, MemoryReflectionResult } from './affect.js'
 import { isGroupAllowedByConfig } from './chat-delivery.js'
@@ -27,6 +28,7 @@ import {
   executeDirectReplyTurn,
   executeLurkScanTurn,
   type ChatScanPipelineDeps,
+  type PendingUnreadActiveTurn,
   type ScanOutcome,
 } from './chat-scan-pipeline.js'
 import { extractRichMessageContent, type ExtractedMessageContent } from './forward.js'
@@ -56,6 +58,7 @@ const MIN_PASSIVE_REPLY_CHARS = 4
 const MIN_ACTIVE_DEBOUNCE_MS = 50
 const CROSS_BOT_DEDUPE_TTL_MS = 8_000
 const CROSS_BOT_DEDUPE_PRUNE_THRESHOLD = 120
+const MAX_CROSS_BOT_FINGERPRINTS = 512
 const FINGERPRINT_TEXT_MAX_CHARS = 120
 const FINGERPRINT_FORWARD_MAX_CHARS = 60
 const STICKER_MAX_COLLECT_BYTES = 4 * 1024 * 1024
@@ -295,7 +298,7 @@ function buildObservedMessageContent(
       `[合并转发摘要(${richContent.forwardMessageCount}条)]\n${richContent.forwardTranscript.slice(0, FORWARD_SUMMARY_MAX_CHARS)}`,
     )
   }
-  return observedParts.join(' ').trim() || '[媒体消息]'
+  return neutralizeActionTags(observedParts.join(' ').trim() || '[媒体消息]')
 }
 
 function buildCrossBotFingerprint(
@@ -352,6 +355,7 @@ export class GroupChatHandler {
   private readonly busyScopes = new Set<string>()
   private readonly scopeLockTokens = new Map<string, symbol>()
   private readonly hasUnreadInActive = new Set<string>()
+  private readonly pendingUnreadTurns = new Map<string, PendingUnreadActiveTurn>()
   private readonly pendingActiveBatches = new Map<string, PendingActiveBatch>()
   private readonly recentMediaCache = new Map<string, RecentGroupMedia[]>()
   private readonly recentForwardCache = new Map<string, RecentGroupForward[]>()
@@ -396,6 +400,7 @@ export class GroupChatHandler {
       isDisposed: () => this.isDisposed,
       getAbortSignal: () => this.disposeAbortController.signal,
       hasUnreadInActive: this.hasUnreadInActive,
+      recordPendingUnreadTurn: (scopeId, pending) => this.recordPendingUnreadTurn(scopeId, pending),
       resolveScopeConfig: (scopeId) => this.resolveScopeConfig(scopeId),
       collectMediaForMessages: (scopeId, messages) => this.collectMediaForMessages(scopeId, messages),
       collectForwardForMessages: (scopeId, messages) =>
@@ -468,6 +473,7 @@ export class GroupChatHandler {
     }
     this.pendingActiveBatches.clear()
     this.hasUnreadInActive.clear()
+    this.pendingUnreadTurns.clear()
   }
 
   /**
@@ -491,6 +497,7 @@ export class GroupChatHandler {
     }
     this.pendingActiveBatches.clear()
     this.hasUnreadInActive.clear()
+    this.pendingUnreadTurns.clear()
     this.lastReplyAt.clear()
     this.recentMediaCache.clear()
     this.recentForwardCache.clear()
@@ -568,11 +575,20 @@ export class GroupChatHandler {
       { shouldRespectGroupInterval: options.shouldRespectGroupInterval },
     )
 
+    const settled = await Promise.allSettled(
+      candidates.map(async ({ record }) => {
+        if (this.isDisposed) {
+          return { scopeId: record.scopeId, outcome: createSkippedScanOutcome(record.mode, 'disposed') }
+        }
+        const outcome = await executeLurkScanTurn(this.pipelineDeps, record, nowMs)
+        return { scopeId: record.scopeId, outcome }
+      }),
+    )
     const results: Array<{ scopeId: string; outcome: ScanOutcome }> = []
-    for (const { record } of candidates) {
-      if (this.isDisposed) break
-      const outcome = await executeLurkScanTurn(this.pipelineDeps, record, nowMs)
-      results.push({ scopeId: record.scopeId, outcome })
+    for (const item of settled) {
+      if (item.status === 'fulfilled') {
+        results.push(item.value)
+      }
     }
     return results
   }
@@ -987,9 +1003,11 @@ export class GroupChatHandler {
     const lastRepliedAt = this.lastReplyAt.get(scopeId) ?? 0
     const isCooldownBlocked =
       !session.isDirect && !trigger.isExplicit && nowMs - lastRepliedAt < scopeCfg.chat.cooldownMs
-    if (isCooldownBlocked || this.busyScopes.has(scopeId)) return false
+    if (isCooldownBlocked) return false
 
-    this.busyScopes.add(scopeId)
+    const releaseLock = this.tryAcquireScopeLock(scopeId)
+    if (!releaseLock) return false
+
     try {
       await executeDirectReplyTurn(this.pipelineDeps, {
         session,
@@ -1020,7 +1038,7 @@ export class GroupChatHandler {
         )
       }
     } finally {
-      this.busyScopes.delete(scopeId)
+      releaseLock()
     }
     return true
   }
@@ -1152,15 +1170,63 @@ export class GroupChatHandler {
     }
   }
 
+  private recordPendingUnreadTurn(scopeId: string, incoming: PendingUnreadActiveTurn): void {
+    const existing = this.pendingUnreadTurns.get(scopeId)
+    if (!existing) {
+      this.pendingUnreadTurns.set(scopeId, { ...incoming })
+      return
+    }
+    this.pendingUnreadTurns.set(scopeId, {
+      hasExplicitWakeup: existing.hasExplicitWakeup || incoming.hasExplicitWakeup,
+      explicitTriggerNote: incoming.explicitTriggerNote ?? existing.explicitTriggerNote,
+      triggerMessageId: incoming.triggerMessageId ?? existing.triggerMessageId,
+      triggerUserId: incoming.triggerUserId ?? existing.triggerUserId,
+      quoteId: incoming.quoteId ?? existing.quoteId,
+      extraMedia: this.mergeMediaRefs(existing.extraMedia ?? [], incoming.extraMedia ?? []),
+      extraForwardTranscript: incoming.extraForwardTranscript ?? existing.extraForwardTranscript,
+      notifyErrorOnExplicit: Boolean(existing.notifyErrorOnExplicit || incoming.notifyErrorOnExplicit),
+    })
+  }
+
   /**
-   * Schedules a follow-up active scan whenever unread messages (including explicit `@` wakeups)
-   * arrived while another lurking or active scan was holding `busyScopes`.
+   * Schedules or immediately executes a follow-up active scan whenever unread messages
+   * (especially explicit `@` wakeups) arrived while another scan held the per-scope lock.
    */
   private drainUnreadActiveScan(scopeId: string): void {
-    if (!this.hasUnreadInActive.delete(scopeId)) return
-    const latestRecord = this.presence.get(scopeId)
-    if (latestRecord?.mode === 'active') {
-      this.scheduleActiveBatchScan(latestRecord)
+    const hadFlag = this.hasUnreadInActive.delete(scopeId)
+    const pending = this.pendingUnreadTurns.get(scopeId)
+    this.pendingUnreadTurns.delete(scopeId)
+    if (!hadFlag && !pending) return
+
+    let latestRecord = this.presence.get(scopeId)
+    if (!latestRecord) return
+
+    if (pending?.hasExplicitWakeup) {
+      if (latestRecord.mode !== 'active') {
+        latestRecord =
+          this.presence.enterActive(scopeId, 'queued_explicit_wakeup', Date.now()) ?? latestRecord
+      }
+      this.cancelPendingActiveBatch(scopeId)
+      void executeActiveScanTurn(this.pipelineDeps, latestRecord, {
+        nowMs: Date.now(),
+        explicitTriggerNote: pending.explicitTriggerNote,
+        triggerMessageId: pending.triggerMessageId,
+        triggerUserId: pending.triggerUserId,
+        quoteId: pending.quoteId,
+        extraMedia: pending.extraMedia,
+        extraForwardTranscript: pending.extraForwardTranscript,
+        notifyErrorOnExplicit: pending.notifyErrorOnExplicit,
+      }).catch((err) => {
+        this.ctx.logger('lucky-gemini').error('Failed during drained explicit active scan:', err)
+      })
+      return
+    }
+
+    if (latestRecord.mode === 'active') {
+      this.scheduleActiveBatchScan(latestRecord, {
+        messageId: pending?.triggerMessageId,
+        userId: pending?.triggerUserId,
+      })
     }
   }
 
@@ -1431,6 +1497,12 @@ export class GroupChatHandler {
       return true
     }
     this.recentIngressFingerprints.set(key, { at: nowMs, botSid })
+    if (this.recentIngressFingerprints.size > MAX_CROSS_BOT_FINGERPRINTS) {
+      const oldestKey = this.recentIngressFingerprints.keys().next().value
+      if (oldestKey !== undefined) {
+        this.recentIngressFingerprints.delete(oldestKey)
+      }
+    }
     return false
   }
 }

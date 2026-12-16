@@ -1,16 +1,17 @@
-import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { AgyExecutor } from '../agy/types.js'
 import { classifyClarity, computeRetrievability } from '../memory/forgetting.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import { GLOBAL_MEMORY_SCOPE, type MemoryNode } from '../memory/types.js'
 import type { PersonaConfig } from '../persona/types.js'
-import { atomicWriteFile } from '../utils/fs.js'
+import { atomicWriteFile, isSafeObjectKey, readJsonFileSafely } from '../utils/fs.js'
 import { clamp, roundTo } from '../utils/math.js'
 
 const AFFECT_SUBDIR = 'affect'
 const AFFECT_STATE_FILENAME = 'state.json'
 const DEFAULT_FLUSH_DEBOUNCE_MS = 1500
+const PASSIVE_FLUSH_DEBOUNCE_MS = 10_000
+const MAX_AFFECT_GROUP_SCOPES = 250
 const MS_PER_HOUR = 3_600_000
 const MIN_DRIFT_ELAPSED_HOURS = 0.05
 const MIN_DRIFT_HALF_LIFE_HOURS = 0.25
@@ -642,11 +643,11 @@ function normalizePersistedAffectState(parsed: Record<string, unknown>): Persist
   const groups: Record<string, GroupAffectState> = {}
   if (parsed.groups && typeof parsed.groups === 'object') {
     for (const [scopeId, rawGroup] of Object.entries(parsed.groups as Record<string, unknown>)) {
-      if (!rawGroup || typeof rawGroup !== 'object') continue
+      if (!isSafeObjectKey(scopeId) || !rawGroup || typeof rawGroup !== 'object') continue
       const groupObj = rawGroup as Record<string, unknown>
       if (typeof groupObj.mood !== 'number' || typeof groupObj.interest !== 'number') continue
       groups[scopeId] = {
-        scopeId: typeof groupObj.scopeId === 'string' ? groupObj.scopeId : scopeId,
+        scopeId: typeof groupObj.scopeId === 'string' && isSafeObjectKey(groupObj.scopeId) ? groupObj.scopeId : scopeId,
         ...(typeof groupObj.groupName === 'string' ? { groupName: groupObj.groupName } : {}),
         mood: groupObj.mood,
         interest: groupObj.interest,
@@ -720,8 +721,12 @@ export class AffectManager {
   private config: AffectConfig
   private state?: PersistedAffectState
   private loadPromise?: Promise<PersistedAffectState>
+  private isReadOnly = false
+  private stateEpoch = 0
+  private readonly scopeEpochs = new Map<string, number>()
   private isDirty = false
   private flushTimer?: ReturnType<typeof setTimeout>
+  private flushTimerIsPassive = false
   private writeChain: Promise<void> = Promise.resolve()
   private readonly debounceMs: number
   private readonly executor?: AgyExecutor
@@ -784,23 +789,47 @@ export class AffectManager {
         try {
           const root = await this.dirResolver()
           const filePath = join(root, AFFECT_SUBDIR, AFFECT_STATE_FILENAME)
-          const fileContent = await readFile(filePath, 'utf8')
-          const parsed = JSON.parse(fileContent) as Record<string, unknown>
-          const normalized = parsed && typeof parsed === 'object'
-            ? normalizePersistedAffectState(parsed)
-            : undefined
-          if (normalized) {
-            this.state = normalized
+          const readResult = await readJsonFileSafely<Record<string, unknown>>(filePath, 'AffectManager')
+          if (readResult.status === 'ok') {
+            const normalized =
+              readResult.data && typeof readResult.data === 'object'
+                ? normalizePersistedAffectState(readResult.data)
+                : undefined
+            if (normalized) {
+              this.isReadOnly = false
+              this.state = normalized
+              return this.state
+            }
+            this.isReadOnly = true
+            this.state = this.createFreshState(nowMs)
             return this.state
           }
-        } catch {
-          // Missing or invalid affect state file -> initialize fresh state
+          if (readResult.status === 'missing') {
+            this.isReadOnly = false
+            this.state = this.createFreshState(nowMs)
+            return this.state
+          }
+          // Corrupted JSON or transient I/O failure -> switch to read-only fallback without overwriting disk
+          this.isReadOnly = true
+          this.state = this.createFreshState(nowMs)
+          return this.state
+        } catch (err) {
+          this.loadPromise = undefined
+          throw err
         }
-        this.state = this.createFreshState(nowMs)
-        return this.state
       })()
     }
     return this.loadPromise
+  }
+
+  private evictExcessGroups(state: PersistedAffectState): void {
+    const keys = Object.keys(state.groups)
+    if (keys.length <= MAX_AFFECT_GROUP_SCOPES) return
+    keys.sort((a, b) => (state.groups[a]?.updatedAt ?? 0) - (state.groups[b]?.updatedAt ?? 0))
+    const excess = keys.length - MAX_AFFECT_GROUP_SCOPES
+    for (let i = 0; i < excess; i++) {
+      delete state.groups[keys[i]]
+    }
   }
 
   private getOrCreateGroupSync(
@@ -809,11 +838,12 @@ export class AffectManager {
     groupName: string | undefined,
     nowMs: number,
   ): GroupAffectState {
-    let groupState = state.groups[scopeId]
+    const safeScopeId = isSafeObjectKey(scopeId) ? scopeId : 'group:invalid'
+    let groupState = Object.hasOwn(state.groups, safeScopeId) ? state.groups[safeScopeId] : undefined
     if (!groupState) {
-      const groupConfig = this.getConfig(scopeId)
+      const groupConfig = this.getConfig(safeScopeId)
       groupState = {
-        scopeId,
+        scopeId: safeScopeId,
         ...(groupName ? { groupName } : {}),
         mood: state.global.mood,
         interest: groupConfig.baselineInterest,
@@ -821,24 +851,37 @@ export class AffectManager {
         atmosphereScore: 0,
         updatedAt: nowMs,
       }
-      state.groups[scopeId] = groupState
+      state.groups[safeScopeId] = groupState
+      this.evictExcessGroups(state)
     } else if (groupName) {
       groupState.groupName = groupName
     }
     return groupState
   }
 
-  private markDirty(): void {
+  private markDirty(urgency: 'immediate' | 'passive' = 'immediate'): void {
+    if (this.isReadOnly) return
     this.isDirty = true
     if (this.debounceMs <= 0) {
       void this.flush().catch(() => {})
       return
     }
+    const targetDelay =
+      urgency === 'passive'
+        ? Math.max(this.debounceMs, PASSIVE_FLUSH_DEBOUNCE_MS)
+        : this.debounceMs
+    if (this.flushTimer && urgency === 'immediate' && this.flushTimerIsPassive) {
+      clearTimeout(this.flushTimer)
+      this.flushTimer = undefined
+      this.flushTimerIsPassive = false
+    }
     if (!this.flushTimer) {
+      this.flushTimerIsPassive = urgency === 'passive'
       this.flushTimer = setTimeout(() => {
         this.flushTimer = undefined
+        this.flushTimerIsPassive = false
         void this.flush().catch(() => {})
-      }, this.debounceMs)
+      }, targetDelay)
       this.flushTimer.unref?.()
     }
   }
@@ -850,13 +893,14 @@ export class AffectManager {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
       this.flushTimer = undefined
+      this.flushTimerIsPassive = false
     }
-    if (!this.isDirty || !this.state) {
+    if (!this.isDirty || !this.state || this.isReadOnly) {
       await this.writeChain.catch(() => {})
       return
     }
     this.isDirty = false
-    const serializedState = JSON.stringify(this.state, null, 2)
+    const serializedState = JSON.stringify(this.state)
     this.writeChain = this.writeChain
       .catch(() => {})
       .then(async () => {
@@ -1086,7 +1130,7 @@ export class AffectManager {
       source: 'chat',
       nowMs,
     })
-    this.markDirty()
+    this.markDirty('passive')
     return this.buildViewSync(state, params.scopeId)
   }
 
@@ -1225,9 +1269,10 @@ export class AffectManager {
    * Deletes persisted affect state and reflections for a specific group workspace.
    */
   async deleteGroup(scopeId: string): Promise<boolean> {
-    if (!scopeId || scopeId === GLOBAL_MEMORY_SCOPE) return false
+    if (!scopeId || scopeId === GLOBAL_MEMORY_SCOPE || !isSafeObjectKey(scopeId)) return false
+    this.scopeEpochs.set(scopeId, (this.scopeEpochs.get(scopeId) ?? 0) + 1)
     const state = await this.ensureLoaded()
-    const didExist = scopeId in state.groups
+    const didExist = Object.hasOwn(state.groups, scopeId)
     if (didExist) {
       delete state.groups[scopeId]
       state.recentReflections = state.recentReflections.filter(
@@ -1287,8 +1332,12 @@ export class AffectManager {
     await this.flush()
 
     if (mode === 'replace') {
+      this.isReadOnly = false
+      this.stateEpoch++
       this.state = structuredClone(normalized)
     } else {
+      this.isReadOnly = false
+      this.stateEpoch++
       if (normalized.global.updatedAt >= current.global.updatedAt) {
         current.global = structuredClone(normalized.global)
       }
@@ -1462,6 +1511,8 @@ export class AffectManager {
     const targetGroupName = selectedMemories[0].groupName
     const scopeConfig = this.getConfig(targetScopeId)
     const currentView = this.buildViewSync(state, targetScopeId)
+    const startStateEpoch = this.stateEpoch
+    const startScopeEpoch = this.scopeEpochs.get(targetScopeId) ?? 0
 
     const evaluation = await this.evaluateReflection({
       selectedMemories,
@@ -1470,6 +1521,15 @@ export class AffectManager {
       persona: params.persona,
       groupName: targetGroupName,
     })
+
+    // Abort committing reflection deltas if the affect state was replaced or target scope was deleted mid-LLM call.
+    if (
+      this.stateEpoch !== startStateEpoch ||
+      (this.scopeEpochs.get(targetScopeId) ?? 0) !== startScopeEpoch ||
+      this.state !== state
+    ) {
+      return createEmptyReflectionResult(evaluation.modeUsed)
+    }
 
     const memoryIds = selectedMemories.map((item) => item.memory.id)
     const applied =
@@ -1612,15 +1672,21 @@ export class AffectManager {
 
     const roundedGroupMoodDelta = roundTo(params.groupMoodDelta, 1)
     const roundedGroupInterestDelta = roundTo(params.groupInterestDelta, 1)
+    // Respect globalSpilloverRatio=0 strictly: isolated groups must not spill explicit global deltas.
+    const allowExplicitGlobal = spilloverRatio > 0
     const roundedGlobalMoodDelta = roundTo(
       params.explicitGlobalMoodDelta !== undefined
-        ? params.explicitGlobalMoodDelta
+        ? allowExplicitGlobal
+          ? params.explicitGlobalMoodDelta
+          : 0
         : roundedGroupMoodDelta * spilloverRatio,
       1,
     )
     const roundedGlobalInterestDelta = roundTo(
       params.explicitGlobalInterestDelta !== undefined
-        ? params.explicitGlobalInterestDelta
+        ? allowExplicitGlobal
+          ? params.explicitGlobalInterestDelta
+          : 0
         : roundedGroupInterestDelta * spilloverRatio,
       1,
     )

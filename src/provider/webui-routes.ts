@@ -2,6 +2,7 @@ import type { AgyAiProviderService } from './service.js'
 import { handleAssetRoutes } from './routes/asset-routes.js'
 import {
   AI_PROVIDER_TEST_PREVIEW_LEN,
+  PayloadTooLargeError,
   handleDiscoverModels,
   handleHealthTest,
   jsonErr,
@@ -43,7 +44,10 @@ export function createAiProviderWebUiHandler(provider: AgyAiProviderService) {
         }
 
         return jsonErr('not found', 404)
-      } catch {
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          return jsonErr(error.message, 413)
+        }
         return jsonErr('internal server error', 500)
       }
     },
@@ -70,7 +74,10 @@ export function createLuckyGeminiWebUiHandler(deps: LuckyGeminiWebUiDeps) {
           (await handleMigrationRoutes(path, url, request, deps))
 
         return response ?? jsonErr('not found', 404)
-      } catch {
+      } catch (error) {
+        if (error instanceof PayloadTooLargeError) {
+          return jsonErr(error.message, 413)
+        }
         return jsonErr('internal server error', 500)
       }
     },

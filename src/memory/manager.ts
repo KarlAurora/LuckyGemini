@@ -5,6 +5,7 @@ import {
   extractWorkingMessageIdentity,
   getPreferredDisplayName,
 } from '../bot/identity.js'
+import { isSafeObjectKey, neutralizeActionTags } from '../utils/fs.js'
 import { clamp, roundTo } from '../utils/math.js'
 import {
   extractMemoriesFromConversation,
@@ -30,7 +31,7 @@ import {
   promoteProfileToGlobalState,
 } from './promotion.js'
 import { computeTokenOverlapSimilarity, retrieveGroupMemories } from './retriever.js'
-import { MemoryStore, sanitizeGroupMemoryState } from './store.js'
+import { MemoryStore, sanitizeGroupMemoryState, type GroupMemorySummary } from './store.js'
 import {
   GLOBAL_MEMORY_SCOPE,
   MEMORY_LIMITS,
@@ -79,7 +80,7 @@ const MAX_MEMORY_GIST_CHARS = 240
 const CONSOLIDATE_REINFORCE_COOLDOWN_MS = 6 * 3_600_000
 
 function clampMemoryText(text: string, maxChars: number): string {
-  const trimmed = text.trim()
+  const trimmed = neutralizeActionTags(text.trim())
   if (trimmed.length <= maxChars) return trimmed
   return `${trimmed.slice(0, maxChars - 3)}...`
 }
@@ -120,6 +121,7 @@ export const DEFAULT_MEMORY_CONFIG: MemorySystemConfig = {
   memoryPromptCharBudget: 1200,
   sweepIntervalMinutes: 30,
   globalPromotionEnabled: true,
+  allowInstantModelGlobalWrite: false,
   maxGlobalMemories: 120,
   maxRecalledGlobalMemories: 4,
   promotionMinImportance: 8,
@@ -288,7 +290,7 @@ export class GroupMemoryManager {
       this.touchMemberProfile(state, identity, entry.userName, nowMs)
     }
 
-    this.store.markDirty(groupId)
+    this.store.markDirty(groupId, 'passive')
 
     const shouldConsolidate =
       cfg.enabled &&
@@ -312,8 +314,9 @@ export class GroupMemoryManager {
     nowMs: number,
   ): void {
     const userId = identity.userId
+    if (!isSafeObjectKey(userId)) return
     const displayName = getPreferredDisplayName(identity, fallbackDisplayName || userId)
-    const profile = state.profiles[userId]
+    const profile = Object.hasOwn(state.profiles, userId) ? state.profiles[userId] : undefined
     if (!profile) {
       state.profiles[userId] = createDefaultMemberProfile({
         userId,
@@ -756,6 +759,7 @@ export class GroupMemoryManager {
     const cfg = this.getConfig(groupId)
 
     try {
+      const startEpoch = this.store.getScopeEpoch(groupId)
       const state = await this.store.load(groupId)
       const freshMessages = selectUnconsolidatedMessages(state)
       if (freshMessages.length === 0) {
@@ -770,6 +774,11 @@ export class GroupMemoryManager {
         existingMemories: state.memories.filter((memory) => !memory.supersededBy),
         profiles: state.profiles,
       })
+
+      // Abort commit if this workspace was deleted, reset, or replaced while LLM extraction was in flight.
+      if (this.store.getScopeEpoch(groupId) !== startEpoch) {
+        return { added: 0, merged: 0, superseded: 0, profilesUpdated: 0, promotedToGlobal: 0 }
+      }
 
       const { added, merged, superseded, aiPromoteCandidateIds } = this.applyExtractedMemories(
         state,
@@ -1297,6 +1306,7 @@ export class GroupMemoryManager {
 
   /** Clears the short-term working buffer and unconsolidated counter for `groupId`. */
   async clearWorkingBuffer(groupId: string): Promise<void> {
+    this.store.bumpScopeEpoch(groupId)
     const state = await this.store.load(groupId)
     state.workingBuffer = []
     state.unconsolidatedCount = 0
@@ -1305,8 +1315,9 @@ export class GroupMemoryManager {
 
   /** Retrieves a single member profile by `userId` from `groupId`. */
   async getMemberProfile(groupId: string, userId: string): Promise<MemberProfile | undefined> {
+    if (!isSafeObjectKey(userId)) return undefined
     const state = await this.store.load(groupId)
-    return state.profiles[userId]
+    return Object.hasOwn(state.profiles, userId) ? state.profiles[userId] : undefined
   }
 
   /** Lists all member profiles in `groupId` sorted by familiarity and recency. */
@@ -1336,9 +1347,13 @@ export class GroupMemoryManager {
     nowMs = Date.now(),
   ): Promise<MemberProfile> {
     const trimmedUserId = userId.trim()
-    if (!trimmedUserId) throw new Error('userId is required')
+    if (!trimmedUserId || !isSafeObjectKey(trimmedUserId)) {
+      throw new Error('Invalid userId')
+    }
     const state = await this.store.load(groupId)
-    let profile = state.profiles[trimmedUserId]
+    let profile = Object.hasOwn(state.profiles, trimmedUserId)
+      ? state.profiles[trimmedUserId]
+      : undefined
     if (!profile) {
       const initialUserNick = patch.userNick?.trim() || undefined
       const initialGroupNick = patch.groupNick?.trim() || undefined
@@ -1398,9 +1413,9 @@ export class GroupMemoryManager {
   /** Deletes a member profile from `groupId`. */
   async deleteMemberProfile(groupId: string, userId: string): Promise<boolean> {
     const trimmedUserId = userId.trim()
-    if (!trimmedUserId) return false
+    if (!trimmedUserId || !isSafeObjectKey(trimmedUserId)) return false
     const state = await this.store.load(groupId)
-    if (!Object.prototype.hasOwnProperty.call(state.profiles, trimmedUserId)) return false
+    if (!Object.hasOwn(state.profiles, trimmedUserId)) return false
     delete state.profiles[trimmedUserId]
     this.store.markDirty(groupId)
     return true
@@ -1417,6 +1432,16 @@ export class GroupMemoryManager {
   /** Lists all non-global stored group workspace IDs. */
   async listGroupIds(): Promise<string[]> {
     return this.store.listStoredGroupIds()
+  }
+
+  /** Lists lightweight metadata summaries for all stored groups without thrashing the hot LRU cache. */
+  async listGroupSummaries(): Promise<GroupMemorySummary[]> {
+    return this.store.listGroupSummaries()
+  }
+
+  /** Flushes a single group's persisted state to disk without flushing unrelated groups. */
+  async flushGroup(groupId: string): Promise<void> {
+    await this.store.flushGroup(groupId)
   }
 
   /**

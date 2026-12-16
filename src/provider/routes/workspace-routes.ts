@@ -16,10 +16,11 @@ export async function handleWorkspaceRoutes(
   deps: LuckyGeminiWebUiDeps,
 ): Promise<Response | undefined> {
   if (path === '/api/luckygemini/groups' && request.method === 'GET') {
-    const [groups, globalState] = await Promise.all([
-      deps.memory.listGroupIds(),
+    const [summaries, globalState] = await Promise.all([
+      deps.memory.listGroupSummaries(),
       deps.memory.getGlobalState(),
     ])
+    const groups = summaries.map((item) => item.groupId)
     const groupDetails = [
       {
         groupId: GLOBAL_MEMORY_SCOPE,
@@ -28,18 +29,13 @@ export async function handleWorkspaceRoutes(
         profiles: Object.keys(globalState.profiles).length,
         isGlobal: true,
       },
-      ...(await Promise.all(
-        groups.map(async (groupId) => {
-          const state = await deps.memory.getState(groupId)
-          return {
-            groupId,
-            groupName: state.groupName,
-            memories: state.memories.length,
-            profiles: Object.keys(state.profiles).length,
-            isGlobal: false,
-          }
-        }),
-      )),
+      ...summaries.map((item) => ({
+        groupId: item.groupId,
+        groupName: item.groupName,
+        memories: item.memories,
+        profiles: item.profiles,
+        isGlobal: false,
+      })),
     ]
     return jsonOk({
       groups: [GLOBAL_MEMORY_SCOPE, ...groups],

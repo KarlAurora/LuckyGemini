@@ -167,6 +167,7 @@ export interface Config {
     memoryPromptCharBudget: number
     sweepIntervalMinutes: number
     globalPromotionEnabled: boolean
+    allowInstantModelGlobalWrite: boolean
     maxGlobalMemories: number
     maxRecalledGlobalMemories: number
     promotionMinImportance: number
@@ -439,7 +440,8 @@ export const Config: Schema<Config> = Schema.object({
     maxRecalledMemories: Schema.natural().min(1).max(20).default(DEFAULT_MEMORY_CONFIG.maxRecalledMemories).description('单次对话最多召回的记忆条数'),
     memoryPromptCharBudget: Schema.natural().min(200).max(8000).default(DEFAULT_MEMORY_CONFIG.memoryPromptCharBudget).description('单次对话记忆上下文字符预算'),
     sweepIntervalMinutes: Schema.natural().min(5).max(1440).default(DEFAULT_MEMORY_CONFIG.sweepIntervalMinutes).description('定期遗忘维护扫描间隔（分钟）'),
-    globalPromotionEnabled: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.globalPromotionEnabled).description('启用全局记忆晋升：不同群记忆严格隔离不串行，仅将 AI 认为极有必要或长期非常强烈的印象上升到全局记忆工作区'),
+    globalPromotionEnabled: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.globalPromotionEnabled).description('启用全局记忆晋升：不同群记忆严格隔离不串行，仅将长期非常强烈的印象上升到全局记忆工作区'),
+    allowInstantModelGlobalWrite: Schema.boolean().default(false).description('允许模型在单轮对话中通过 [[remember_global:...]] 直写全局记忆（默认关闭以防公开群提示词注入跨群污染；关闭后将暂存为本群高权重记忆等待自然沉淀晋升）'),
     maxGlobalMemories: Schema.natural().min(10).max(1000).default(DEFAULT_MEMORY_CONFIG.maxGlobalMemories).description('全局记忆工作区最大活跃记忆条数'),
     maxRecalledGlobalMemories: Schema.natural().min(0).max(10).default(DEFAULT_MEMORY_CONFIG.maxRecalledGlobalMemories).description('单次群聊最多附带召回的全局记忆条数'),
     promotionMinImportance: Schema.number().min(1).max(10).step(1).default(DEFAULT_MEMORY_CONFIG.promotionMinImportance).description('自动晋升全局记忆的最低重要性门槛（1~10，默认 8）'),

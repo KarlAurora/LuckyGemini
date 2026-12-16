@@ -233,7 +233,7 @@ describe('One-click migration export & import', () => {
     // ── Export from Device A (default: compressed, secrets sanitized) ──
     const exported = await exportMigrationBundle(deviceA.migrationDeps)
     expect(exported.compressed).toBe(true)
-    expect(exported.filename).toMatch(/^luckygemini-backup-\d{8}-\d{6}\.lgbackup\.json\.gz$/)
+    expect(exported.filename).toMatch(/^luckygemini-backup-\d{8}-\d{6}-\d{3}-[0-9a-f]{4}\.lgbackup\.json\.gz$/)
     expect(exported.bundle.format).toBe(BACKUP_FORMAT)
     expect(exported.bundle.meta.includesSecrets).toBe(false)
     expect(exported.bundle.sections.config?.openaiBridge?.apiKey).toBe('')

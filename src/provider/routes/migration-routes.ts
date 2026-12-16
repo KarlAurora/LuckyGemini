@@ -1,7 +1,7 @@
 import {
   BACKUP_SECTION_KEYS,
   MAX_BACKUP_UPLOAD_BYTES,
-  decodeAndValidateBackupBundle,
+  decodeAndValidateBackupBundleAsync,
   exportMigrationBundle,
   getMigrationSummary,
   importMigrationBundle,
@@ -118,14 +118,11 @@ async function extractUploadPayload(
   }
 
   if (contentType.includes('multipart/form-data')) {
-    const declaredHeader = request.headers.get('content-length')
-    if (declaredHeader) {
-      const declared = Number(declaredHeader)
-      if (Number.isFinite(declared) && declared > MAX_BACKUP_UPLOAD_BYTES + 256 * 1024) {
-        throw new Error(`上传文件超过上限 (${Math.round(MAX_BACKUP_UPLOAD_BYTES / 1024 / 1024)} MB)`)
-      }
-    }
-    const formData = await request.formData()
+    const multipartMaxBytes = MAX_BACKUP_UPLOAD_BYTES + 2 * 1024 * 1024
+    const boundedMultipart = await readBoundedBytes(request, multipartMaxBytes)
+    const formData = await new Response(new Uint8Array(boundedMultipart), {
+      headers: { 'content-type': request.headers.get('content-type') ?? contentType },
+    }).formData()
     const fileEntry = formData.get('file')
     if (!fileEntry || typeof fileEntry === 'string') {
       throw new Error('请选择要上传的迁移包文件')
@@ -247,7 +244,7 @@ export async function handleMigrationRoutes(
   if (path === '/api/luckygemini/migration/inspect' && request.method === 'POST') {
     try {
       const { bytes } = await extractUploadPayload(request, url)
-      const { inspection } = decodeAndValidateBackupBundle(bytes)
+      const { inspection } = await decodeAndValidateBackupBundleAsync(bytes)
       return jsonOk(inspection)
     } catch (error) {
       const message = getErrorMessage(error)

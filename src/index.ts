@@ -328,6 +328,8 @@ function createAssetReloader(params: {
       )
     }
 
+    params.lorebook.pruneMissingGroupMounts()
+
     return {
       presets: params.runtime.filePresets.size,
       lorebooks: params.lorebook.listBooks().length,
@@ -359,26 +361,33 @@ function registerMaintenanceTimers(params: {
 
   params.ctx.inject(['timer'], (timerCtx) => {
     let stopSweepInterval: (() => void) | undefined
+    let isSweepRunning = false
     const startSweepInterval = () => {
       stopSweepInterval?.()
       const sweepIntervalMs =
         Math.max(MIN_SWEEP_INTERVAL_MIN, params.runtime.config.memory.sweepIntervalMinutes) *
         MS_PER_MINUTE
       stopSweepInterval = timerCtx.interval(() => {
-        void params.mediaStager.pruneExpired().catch(() => {})
-        void params.bilibiliCache.pruneExpired().catch(() => {})
-        if (!params.runtime.config.memory.enabled) return
-        void params.memory
-          .runGlobalForgettingSweep()
-          .then((reports) => {
-            const totalForgotten = reports.reduce((sum, report) => sum + report.newlyForgotten, 0)
-            if (totalForgotten > 0) {
-              params.logger.info(
-                `Memory forgetting sweep archived ${totalForgotten} faded memories across ${reports.length} groups`,
-              )
-            }
-          })
+        if (isSweepRunning) return
+        isSweepRunning = true
+        void (async () => {
+          await Promise.allSettled([
+            params.mediaStager.pruneExpired(),
+            params.bilibiliCache.pruneExpired(),
+          ])
+          if (!params.runtime.config.memory.enabled) return
+          const reports = await params.memory.runGlobalForgettingSweep()
+          const totalForgotten = reports.reduce((sum, report) => sum + report.newlyForgotten, 0)
+          if (totalForgotten > 0) {
+            params.logger.info(
+              `Memory forgetting sweep archived ${totalForgotten} faded memories across ${reports.length} groups`,
+            )
+          }
+        })()
           .catch((err) => params.logger.warn('Forgetting sweep failed:', err))
+          .finally(() => {
+            isSweepRunning = false
+          })
       }, sweepIntervalMs)
     }
     startSweepInterval()
@@ -391,6 +400,7 @@ function registerMaintenanceTimers(params: {
 
     // Fixed-interval lurking probability scan tick (evaluates each group at its own `lurkTickIntervalSec`)
     let stopLurkInterval: (() => void) | undefined
+    let isLurkRunning = false
     const startLurkInterval = () => {
       stopLurkInterval?.()
       let minIntervalSec = Math.max(
@@ -405,10 +415,16 @@ function registerMaintenanceTimers(params: {
       }
       const tickMs = Math.min(minIntervalSec, MAX_LURK_POLL_INTERVAL_SEC) * MS_PER_SECOND
       stopLurkInterval = timerCtx.interval(() => {
-        void params
-          .getChatHandler()
-          ?.runLurkTick(Date.now(), { shouldRespectGroupInterval: true })
+        if (isLurkRunning) return
+        const handler = params.getChatHandler()
+        if (!handler) return
+        isLurkRunning = true
+        void handler
+          .runLurkTick(Date.now(), { shouldRespectGroupInterval: true })
           .catch((err) => params.logger.warn('Lurk tick failed:', err))
+          .finally(() => {
+            isLurkRunning = false
+          })
       }, tickMs)
     }
     startLurkInterval()
@@ -416,6 +432,7 @@ function registerMaintenanceTimers(params: {
 
     // Periodic out-of-chat memory reminiscence timer (evolves mood & interest over time)
     let stopReflectionInterval: (() => void) | undefined
+    let isReflectionRunning = false
     const startReflectionInterval = () => {
       stopReflectionInterval?.()
       const intervalMs =
@@ -424,12 +441,14 @@ function registerMaintenanceTimers(params: {
           params.runtime.config.affect.reflectionIntervalMinutes,
         ) * MS_PER_MINUTE
       stopReflectionInterval = timerCtx.interval(() => {
+        if (isReflectionRunning) return
         if (
           !params.runtime.config.affect.enabled ||
           !params.runtime.config.affect.memoryReflectionEnabled
         ) {
           return
         }
+        isReflectionRunning = true
         const { persona } = resolveEffectivePersonaAndStyle(params.runtime)
         void params.affect
           .runMemoryReflectionCycle({ memory: params.memory, persona, rng: params.rng })
@@ -441,6 +460,9 @@ function registerMaintenanceTimers(params: {
             }
           })
           .catch((err) => params.logger.warn('Memory reflection cycle failed:', err))
+          .finally(() => {
+            isReflectionRunning = false
+          })
       }, intervalMs)
     }
     startReflectionInterval()

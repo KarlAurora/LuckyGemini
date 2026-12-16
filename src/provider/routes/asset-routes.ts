@@ -1,6 +1,7 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parseLorebookJson } from '../../lorebook/loader.js'
+import { atomicWriteFile } from '../../utils/fs.js'
 import {
   BUILTIN_PERSONA_PRESETS,
   BUILTIN_STYLE_PRESETS,
@@ -55,7 +56,7 @@ async function importJsonAsset<T>(params: {
     const dataDir = await params.deps.getDataDir()
     const targetDir = params.configuredDir.trim() || join(dataDir, params.defaultSubdir)
     await mkdir(targetDir, { recursive: true })
-    await writeFile(join(targetDir, `${stem}.json`), JSON.stringify(parsed, null, 2), 'utf8')
+    await atomicWriteFile(join(targetDir, `${stem}.json`), JSON.stringify(parsed, null, 2))
     await params.deps.reloadAssets()
     return jsonOk(params.buildResponse(validated))
   } catch (error) {

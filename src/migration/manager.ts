@@ -1,7 +1,8 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
-import { gunzipSync, gzipSync } from 'node:zlib'
+import { promisify } from 'node:util'
+import { createGunzip, gunzipSync, gzip as gzipCallback, gzipSync } from 'node:zlib'
 import type { AffectManager, PersistedAffectState } from '../bot/affect.js'
 import type { ChatRuntimeState, GroupChatHandler } from '../bot/chat-handler.js'
 import type { GroupPresenceManager } from '../bot/presence.js'
@@ -41,6 +42,39 @@ const PERSONAS_SUBDIR = 'personas'
 const LOREBOOKS_SUBDIR = 'lorebooks'
 const SAFE_BACKUP_FILENAME_RE = /^[a-zA-Z0-9._-]+\.(?:lgbackup\.json(?:\.gz)?|json(?:\.gz)?)$/
 const MAX_ASSET_STEM_LEN = 64
+const gzipAsync = promisify(gzipCallback)
+
+async function gunzipBoundedAsync(input: Uint8Array, maxBytes: number): Promise<Buffer> {
+  return new Promise<Buffer>((resolveBuf, reject) => {
+    const gunzip = createGunzip()
+    const chunks: Buffer[] = []
+    let total = 0
+    let settled = false
+
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      gunzip.destroy()
+      reject(err)
+    }
+
+    gunzip.on('data', (chunk: Buffer) => {
+      total += chunk.byteLength
+      if (total > maxBytes) {
+        fail(new Error(`解压后体积超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    gunzip.once('error', (err) => fail(err instanceof Error ? err : new Error(String(err))))
+    gunzip.once('end', () => {
+      if (settled) return
+      settled = true
+      resolveBuf(Buffer.concat(chunks, total))
+    })
+    gunzip.end(input)
+  })
+}
 
 export interface BackupAssetFile {
   filename: string
@@ -194,8 +228,8 @@ function sanitizeAssetFilename(rawFilename: string, fallbackPrefix: string, inde
 
 function formatBackupTimestamp(nowMs: number): string {
   const d = new Date(nowMs)
-  const pad = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+  const pad = (n: number, len = 2) => String(n).padStart(len, '0')
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-${pad(d.getMilliseconds(), 3)}`
 }
 
 export function buildBackupFilename(
@@ -203,8 +237,9 @@ export function buildBackupFilename(
 ): string {
   const prefix = (options.prefix ?? 'luckygemini-backup').replace(/[^a-zA-Z0-9_-]+/g, '-')
   const stamp = formatBackupTimestamp(options.nowMs ?? Date.now())
+  const suffix = randomBytes(2).toString('hex')
   const ext = options.compressed !== false ? '.lgbackup.json.gz' : '.lgbackup.json'
-  return `${prefix}-${stamp}${ext}`
+  return `${prefix}-${stamp}-${suffix}${ext}`
 }
 
 export function computeSectionsChecksum(sections: LuckyGeminiBackupSections): string {
@@ -328,8 +363,27 @@ function isGzipBuffer(buf: Uint8Array): boolean {
   return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b
 }
 
+function buildBundleJsonTextSinglePass(
+  bundle: LuckyGeminiBackupBundle,
+  compress: boolean,
+  precomputedSectionsJson?: string,
+): string {
+  if (!compress || !precomputedSectionsJson) {
+    return JSON.stringify(bundle, null, compress ? 0 : 2)
+  }
+  const envelopeWithoutSections = JSON.stringify({
+    format: bundle.format,
+    version: bundle.version,
+    exportedAt: bundle.exportedAt,
+    pluginVersion: bundle.pluginVersion,
+    checksum: bundle.checksum,
+    meta: bundle.meta,
+  })
+  return `${envelopeWithoutSections.slice(0, -1)},"sections":${precomputedSectionsJson}}`
+}
+
 /**
- * Serializes a migration bundle to a UTF-8 JSON buffer or gzip-compressed binary buffer.
+ * Serializes a migration bundle to a UTF-8 JSON buffer or gzip-compressed binary buffer (synchronous).
  */
 export function encodeBackupBundle(
   bundle: LuckyGeminiBackupBundle,
@@ -352,42 +406,38 @@ export function encodeBackupBundle(
 }
 
 /**
- * Decodes and validates an uploaded migration bundle (supports both `.lgbackup.json.gz` and plain `.json`).
- * Enforces size limits, decompression output limits (gzip-bomb guard), schema version, and SHA-256 checksum.
+ * Non-blocking async bundle encoder using libuv threadpool `gzip` and single-pass `sections` serialization
+ * so exporting large sticker/memory bundles never stalls the main Node.js event loop.
  */
-export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | string): {
+export async function encodeBackupBundleAsync(
+  bundle: LuckyGeminiBackupBundle,
+  compress = true,
+  precomputedSectionsJson?: string,
+): Promise<{ bytes: Buffer; contentType: string; compressed: boolean }> {
+  const jsonText = buildBundleJsonTextSinglePass(bundle, compress, precomputedSectionsJson)
+  const rawBytes = Buffer.from(jsonText, 'utf8')
+  if (compress) {
+    const compressedBytes = (await gzipAsync(rawBytes, { level: 6 })) as Buffer
+    return {
+      bytes: compressedBytes,
+      contentType: 'application/gzip',
+      compressed: true,
+    }
+  }
+  return {
+    bytes: rawBytes,
+    contentType: 'application/json; charset=utf-8',
+    compressed: false,
+  }
+}
+
+function parseAndValidateBundleJsonText(
+  jsonText: string,
+  meta: { compressed: boolean; sizeBytes: number },
+): {
   bundle: LuckyGeminiBackupBundle
   inspection: BackupInspectionReport
 } {
-  const inputBytes =
-    typeof rawInput === 'string' ? Buffer.from(rawInput, 'utf8') : Buffer.from(rawInput)
-
-  if (inputBytes.length === 0) {
-    throw new Error('迁移包内容为空')
-  }
-  if (inputBytes.length > MAX_BACKUP_UPLOAD_BYTES) {
-    throw new Error(`迁移包体积超过上限 (${Math.round(MAX_BACKUP_UPLOAD_BYTES / 1024 / 1024)} MB)`)
-  }
-
-  const compressed = isGzipBuffer(inputBytes)
-  let jsonText: string
-  if (compressed) {
-    try {
-      const decompressed = gunzipSync(inputBytes, {
-        maxOutputLength: MAX_BACKUP_UNCOMPRESSED_BYTES,
-      })
-      jsonText = decompressed.toString('utf8')
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      throw new Error(`迁移包解压失败（可能文件已损坏或超出体积上限）：${msg}`)
-    }
-  } else {
-    if (inputBytes.length > MAX_BACKUP_UNCOMPRESSED_BYTES) {
-      throw new Error('迁移包体积超过上限')
-    }
-    jsonText = inputBytes.toString('utf8')
-  }
-
   let parsed: unknown
   try {
     parsed = JSON.parse(jsonText)
@@ -466,7 +516,11 @@ export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | st
     if (Array.isArray(importedAgy?.extraArgs) && importedAgy.extraArgs.length > 0) {
       riskyFields.push('agy.extraArgs')
     }
-    if (typeof importedAgy?.binaryPath === 'string' && importedAgy.binaryPath.trim() && importedAgy.binaryPath.trim() !== 'agy') {
+    if (
+      typeof importedAgy?.binaryPath === 'string' &&
+      importedAgy.binaryPath.trim() &&
+      importedAgy.binaryPath.trim() !== 'agy'
+    ) {
       riskyFields.push('agy.binaryPath')
     }
     if (typeof importedBili?.ffmpegPath === 'string' && importedBili.ffmpegPath.trim()) {
@@ -499,8 +553,8 @@ export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | st
     version: BACKUP_SCHEMA_VERSION,
     exportedAt,
     pluginVersion,
-    compressed,
-    sizeBytes: inputBytes.length,
+    compressed: meta.compressed,
+    sizeBytes: meta.sizeBytes,
     checksumValid,
     includesSecrets,
     includesStickers,
@@ -510,6 +564,90 @@ export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | st
   }
 
   return { bundle, inspection }
+}
+
+/**
+ * Decodes and validates an uploaded migration bundle synchronously (supports `.lgbackup.json.gz` and `.json`).
+ */
+export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | string): {
+  bundle: LuckyGeminiBackupBundle
+  inspection: BackupInspectionReport
+} {
+  const inputBytes =
+    typeof rawInput === 'string' ? Buffer.from(rawInput, 'utf8') : Buffer.from(rawInput)
+
+  if (inputBytes.length === 0) {
+    throw new Error('迁移包内容为空')
+  }
+  if (inputBytes.length > MAX_BACKUP_UPLOAD_BYTES) {
+    throw new Error(`迁移包体积超过上限 (${Math.round(MAX_BACKUP_UPLOAD_BYTES / 1024 / 1024)} MB)`)
+  }
+
+  const compressed = isGzipBuffer(inputBytes)
+  let jsonText: string
+  if (compressed) {
+    try {
+      const decompressed = gunzipSync(inputBytes, {
+        maxOutputLength: MAX_BACKUP_UNCOMPRESSED_BYTES,
+      })
+      jsonText = decompressed.toString('utf8')
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      throw new Error(`迁移包解压失败（可能文件已损坏或超出体积上限）：${msg}`)
+    }
+  } else {
+    if (inputBytes.length > MAX_BACKUP_UNCOMPRESSED_BYTES) {
+      throw new Error('迁移包体积超过上限')
+    }
+    jsonText = inputBytes.toString('utf8')
+  }
+
+  return parseAndValidateBundleJsonText(jsonText, {
+    compressed,
+    sizeBytes: inputBytes.length,
+  })
+}
+
+/**
+ * Async non-blocking variant of `decodeAndValidateBackupBundle` using streaming bounded `gunzip`.
+ */
+export async function decodeAndValidateBackupBundleAsync(
+  rawInput: Uint8Array | Buffer | string,
+): Promise<{
+  bundle: LuckyGeminiBackupBundle
+  inspection: BackupInspectionReport
+}> {
+  const inputBytes =
+    typeof rawInput === 'string' ? Buffer.from(rawInput, 'utf8') : Buffer.from(rawInput)
+
+  if (inputBytes.length === 0) {
+    throw new Error('迁移包内容为空')
+  }
+  if (inputBytes.length > MAX_BACKUP_UPLOAD_BYTES) {
+    throw new Error(`迁移包体积超过上限 (${Math.round(MAX_BACKUP_UPLOAD_BYTES / 1024 / 1024)} MB)`)
+  }
+
+  const compressed = isGzipBuffer(inputBytes)
+  let jsonText: string
+  if (compressed) {
+    try {
+      const decompressed = await gunzipBoundedAsync(inputBytes, MAX_BACKUP_UNCOMPRESSED_BYTES)
+      jsonText = decompressed.toString('utf8')
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error)
+      throw new Error(`迁移包解压失败（可能文件已损坏或超出体积上限）：${msg}`)
+    }
+  } else {
+    if (inputBytes.length > MAX_BACKUP_UNCOMPRESSED_BYTES) {
+      throw new Error('迁移包体积超过上限')
+    }
+    jsonText = inputBytes.toString('utf8')
+  }
+
+  return parseAndValidateBundleJsonText(jsonText, {
+    compressed,
+    sizeBytes: inputBytes.length,
+  })
 }
 
 async function readJsonAssetsFromDir(dir: string): Promise<BackupAssetFile[]> {
@@ -698,9 +836,9 @@ export async function readLocalBackupFile(
  * Computes a live summary of exportable config/memory/asset counts plus available local backup snapshots.
  */
 export async function getMigrationSummary(deps: MigrationDeps): Promise<MigrationSummary> {
-  const [globalState, groupIds, stickersList, dirs, localBackups, wsSnapshot] = await Promise.all([
+  const [globalState, groupSummaries, stickersList, dirs, localBackups, wsSnapshot] = await Promise.all([
     deps.memory.getGlobalState(),
-    deps.memory.listGroupIds(),
+    deps.memory.listGroupSummaries(),
     deps.stickers.list(),
     resolveAssetDirs(deps),
     listLocalBackups(deps),
@@ -709,22 +847,21 @@ export async function getMigrationSummary(deps: MigrationDeps): Promise<Migratio
       : Promise.resolve({ version: 1 as const, groups: {}, scopeAliases: {} }),
   ])
 
-  const [personaFiles, lorebookFiles, groupStates] = await Promise.all([
+  const [personaFiles, lorebookFiles] = await Promise.all([
     readJsonAssetsFromDir(dirs.personasDir),
     readJsonAssetsFromDir(dirs.lorebooksDir),
-    Promise.all(groupIds.map((groupId) => deps.memory.getState(groupId))),
   ])
 
   let totalActiveMemories = globalState.memories.length
   let totalProfiles = Object.keys(globalState.profiles).length
-  for (const state of groupStates) {
-    totalActiveMemories += state.memories.length
-    totalProfiles += Object.keys(state.profiles).length
+  for (const summary of groupSummaries) {
+    totalActiveMemories += summary.memories
+    totalProfiles += summary.profiles
   }
 
   return {
     counts: {
-      groupMemories: groupIds.length,
+      groupMemories: groupSummaries.length,
       globalMemories: globalState.memories.length,
       totalActiveMemories,
       totalProfiles,
@@ -810,12 +947,14 @@ export async function exportMigrationBundle(
   const nowMs = Date.now()
   const counts = computeCountsFromSections(sections)
   const availableSections = detectAvailableSections(sections)
+  const sectionsJson = JSON.stringify(sections)
+  const checksum = createHash('sha256').update(sectionsJson, 'utf8').digest('hex')
   const bundle: LuckyGeminiBackupBundle = {
     format: BACKUP_FORMAT,
     version: BACKUP_SCHEMA_VERSION,
     exportedAt: nowMs,
     pluginVersion: PLUGIN_BACKUP_VERSION,
-    checksum: computeSectionsChecksum(sections),
+    checksum,
     meta: {
       includesSecrets: includeSecrets,
       includesStickers: Boolean(sections.stickers && sections.stickers.length > 0),
@@ -825,7 +964,7 @@ export async function exportMigrationBundle(
     sections,
   }
 
-  const encoded = encodeBackupBundle(bundle, compress)
+  const encoded = await encodeBackupBundleAsync(bundle, compress, sectionsJson)
   const filename = buildBackupFilename({ compressed: encoded.compressed, nowMs })
   return {
     bundle,
@@ -882,10 +1021,10 @@ export async function importMigrationBundle(
 ): Promise<BackupImportResult> {
   const { bundle, inspection } =
     typeof rawInput === 'string' || rawInput instanceof Uint8Array
-      ? decodeAndValidateBackupBundle(rawInput)
+      ? await decodeAndValidateBackupBundleAsync(rawInput)
       : {
           bundle: rawInput,
-          inspection: decodeAndValidateBackupBundle(JSON.stringify(rawInput)).inspection,
+          inspection: (await decodeAndValidateBackupBundleAsync(JSON.stringify(rawInput))).inspection,
         }
 
   const mode: BackupImportMode = options.mode === 'merge' ? 'merge' : 'replace'

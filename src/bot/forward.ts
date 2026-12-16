@@ -3,6 +3,7 @@ import type { ExtractedCardLink } from '../media/bilibili.js'
 import type { IncomingMediaRef } from '../media/staging.js'
 import type { UserIdentity } from '../memory/types.js'
 import { unwrapOneBotPayload } from '../utils/collections.js'
+import { neutralizeActionTags } from '../utils/fs.js'
 import { describeEmojiId } from './emoji-catalog.js'
 import {
   cleanIdentityString,
@@ -1032,7 +1033,7 @@ function formatForwardTranscript(lines: UnpackedForwardMessage[]): string | unde
       const indent = '  '.repeat(line.depth - 1)
       const timePrefix = line.time ? `[${line.time}] ` : ''
       const identityTag = formatTripleIdentityTag(line.identity)
-      return `${indent}${timePrefix}${identityTag} ${line.sender}：${line.content}`
+      return `${indent}${timePrefix}${identityTag} ${line.sender}：${neutralizeActionTags(line.content)}`
     })
     .join('\n')
 }

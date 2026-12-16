@@ -16,7 +16,60 @@ export const MAX_LORE_PREVIEW_LEN = 260
 export const DEFAULT_MANUAL_MEMORY_IMPORTANCE = 8
 export const STICKER_CACHE_CONTROL = 'public, max-age=3600'
 export const MAX_STICKER_BYTES = 8 * 1024 * 1024
+export const MAX_JSON_BODY_BYTES = 2 * 1024 * 1024
 export const DEFAULT_STICKER_EMOTION = '通用'
+
+/** Error raised when an incoming HTTP request body exceeds its configured streaming byte limit. */
+export class PayloadTooLargeError extends Error {
+  readonly name = 'PayloadTooLargeError'
+  readonly status = 413
+}
+
+/** Reads a Request body stream up to `maxBytes`, aborting early if exceeded (protects chunked requests). */
+export async function readBoundedRequestBytes(
+  request: Request,
+  maxBytes: number,
+  label = '请求体',
+): Promise<Uint8Array> {
+  const declaredLen = Number(request.headers.get('content-length') ?? 0)
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    throw new PayloadTooLargeError(`${label}过大，超过 ${Math.round(maxBytes / (1024 * 1024))} MB 上限`)
+  }
+  if (!request.body) {
+    const bytes = new Uint8Array(await request.arrayBuffer())
+    if (bytes.byteLength > maxBytes) {
+      throw new PayloadTooLargeError(`${label}过大，超过 ${Math.round(maxBytes / (1024 * 1024))} MB 上限`)
+    }
+    return bytes
+  }
+
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new PayloadTooLargeError(`${label}过大，超过 ${Math.round(maxBytes / (1024 * 1024))} MB 上限`)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged
+}
 export const AI_PROVIDER_TEST_PREVIEW_LEN = 200
 export const LUCKY_GEMINI_TEST_PREVIEW_LEN = 120
 
@@ -72,9 +125,14 @@ export function jsonFoundOr404(ok: boolean, notFoundMessage: string): Response {
   )
 }
 
-export async function readJsonBody<T = JsonRecord>(request: Request): Promise<T> {
+export async function readJsonBody<T = JsonRecord>(
+  request: Request,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<T> {
+  const bytes = await readBoundedRequestBytes(request, maxBytes)
+  if (bytes.byteLength === 0) return {} as T
   try {
-    const parsed = await request.json()
+    const parsed = JSON.parse(Buffer.from(bytes).toString('utf8'))
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as T
     }
@@ -84,9 +142,14 @@ export async function readJsonBody<T = JsonRecord>(request: Request): Promise<T>
   }
 }
 
-export async function tryReadJsonBody<T = JsonRecord>(request: Request): Promise<T | undefined> {
+export async function tryReadJsonBody<T = JsonRecord>(
+  request: Request,
+  maxBytes = MAX_JSON_BODY_BYTES,
+): Promise<T | undefined> {
+  const bytes = await readBoundedRequestBytes(request, maxBytes)
+  if (bytes.byteLength === 0) return undefined
   try {
-    const parsed = await request.json()
+    const parsed = JSON.parse(Buffer.from(bytes).toString('utf8'))
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as T) : undefined
   } catch {
     return undefined
