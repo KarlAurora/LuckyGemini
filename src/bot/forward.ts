@@ -1,4 +1,4 @@
-import type { Bot, h, NeutralResource } from '@luckylillia/plugin-sdk'
+import { h, type Bot, type NeutralResource } from '@luckylillia/plugin-sdk'
 import type { ExtractedCardLink } from '../media/bilibili.js'
 import type { IncomingMediaRef } from '../media/staging.js'
 import type { UserIdentity } from '../memory/types.js'
@@ -33,6 +33,8 @@ const DEFAULT_FORWARD_SENDER = '群友'
 
 const STICKER_SUMMARY_REGEX = /表情|动画|贴纸|sticker|meme/
 const PLACEHOLDER_MEDIA_REGEX = /\[(?:图片|动画表情|表情|聊天记录|合并转发|视频|语音)\]/
+const PLACEHOLDER_CARD_REGEX = /\[(?:卡片|QQ小程序|分享|分享卡片)/
+const SATORI_TAG_REGEX = /<[a-z][a-z0-9:_-]*(?:\s|>|\/)/i
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g
 
 interface ForwardUnpackBudget {
@@ -160,9 +162,11 @@ function dedupeIdentities(identities: UserIdentity[]): UserIdentity[] {
 
 function dedupeCardLinks(links: ExtractedCardLink[]): ExtractedCardLink[] {
   const normalized = links
-    .map((link) => ({ ...link, url: link.url.trim() }))
-    .filter((link) => link.url.length > 0)
-  return dedupeByKey(normalized, (link) => link.url)
+    .map((link) => ({ ...link, url: link.url.trim(), title: link.title?.trim() || undefined }))
+    .filter((link) => link.url.length > 0 || (link.isBilibiliTitleFallback && Boolean(link.title)))
+  return dedupeByKey(normalized, (link) =>
+    link.url ? `url:${link.url}` : `bili-title:${link.title ?? ''}`,
+  )
 }
 
 function handleImageOrStickerNode(node: h, state: InlineVisitState): void {
@@ -200,8 +204,25 @@ function handleSimpleMediaNode(
   }
 }
 
+function serializeJsonCardAttr(value: unknown): string {
+  if (typeof value === 'string') return value.trim()
+  if (value && typeof value === 'object') {
+    try {
+      return JSON.stringify(value)
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
 function handleJsonCardNode(node: h, state: InlineVisitState): void {
-  const rawJson = String(node.attrs?.data ?? node.attrs?.content ?? extractNodeRawText(node)).trim()
+  const attrs = node.attrs as Record<string, unknown> | undefined
+  const rawJson =
+    serializeJsonCardAttr(attrs?.data) ||
+    serializeJsonCardAttr(attrs?.content) ||
+    (attrs && ('meta' in attrs || 'fields' in attrs) ? serializeJsonCardAttr(attrs) : '') ||
+    extractNodeRawText(node).trim()
   const parsedCard = extractJsonCardInfo(rawJson, state.options.source)
   if (parsedCard.summary) state.textParts.push(parsedCard.summary)
   if (parsedCard.links.length > 0) state.cardLinks.push(...parsedCard.links)
@@ -250,6 +271,9 @@ const INLINE_NODE_HANDLERS: Record<string, InlineNodeHandler> = {
   json: handleJsonCardNode,
   ark: handleJsonCardNode,
   lightapp: handleJsonCardNode,
+  'ntqq:ark': handleJsonCardNode,
+  'qq:ark': handleJsonCardNode,
+  'luckylillia:ark': handleJsonCardNode,
   xml: (node, state) => {
     const rawXml = String(node.attrs?.data ?? node.attrs?.content ?? extractNodeRawText(node)).trim()
     const parsedCard = extractXmlCardInfo(rawXml, state.options.source)
@@ -535,6 +559,28 @@ async function fetchAndUnpackForwardViaInternal(
   return true
 }
 
+/**
+ * Parses trusted Satori XML returned by `bot.getMessage()` / `session.event.message.quote.content`
+ * (where adapter serialization already XML-escaped user text) while keeping OneBot `[CQ:...]` support.
+ */
+function parseAdapterMessageContent(rawContent: unknown): h[] {
+  if (typeof rawContent === 'string') {
+    if (!rawContent.trim()) return []
+    if (rawContent.includes('[CQ:')) {
+      return parseOneBotSegmentsToElements(rawContent)
+    }
+    if (SATORI_TAG_REGEX.test(rawContent)) {
+      try {
+        return h.parse(rawContent)
+      } catch {
+        return [h.text(rawContent)]
+      }
+    }
+    return [h.text(rawContent)]
+  }
+  return parseOneBotSegmentsToElements(rawContent)
+}
+
 async function fetchRemoteQuote(params: {
   bot: Bot
   channelId?: string
@@ -547,7 +593,7 @@ async function fetchRemoteQuote(params: {
     try {
       const fetched = await params.bot.getMessage(params.channelId, params.quoteId)
       if (fetched?.content) {
-        fetchedElements = parseOneBotSegmentsToElements(fetched.content)
+        fetchedElements = parseAdapterMessageContent(fetched.content)
       }
       fillMissingIdentity(params.quoteIdentity, {
         userId: fetched?.user?.id ?? fetched?.member?.user?.id,
@@ -622,7 +668,7 @@ async function resolveQuotedMessage(params: {
   }
 
   if (quoteElements.length === 0 && params.quote?.content) {
-    quoteElements = parseOneBotSegmentsToElements(params.quote.content)
+    quoteElements = parseAdapterMessageContent(params.quote.content)
   }
 
   let quoteAuthor = getPreferredDisplayName(quoteIdentity, '') || undefined
@@ -641,7 +687,8 @@ async function resolveQuotedMessage(params: {
     (extractedQuote !== undefined &&
       extractedQuote.media.length === 0 &&
       extractedQuote.forwardNodes.length === 0 &&
-      PLACEHOLDER_MEDIA_REGEX.test(extractedQuote.text))
+      (PLACEHOLDER_MEDIA_REGEX.test(extractedQuote.text) ||
+        (extractedQuote.cardLinks.length === 0 && PLACEHOLDER_CARD_REGEX.test(extractedQuote.text))))
 
   if (quoteId && shouldFetchFullQuote) {
     const fetchedElements = await fetchRemoteQuote({
@@ -695,6 +742,7 @@ export async function extractRichMessageContent(params: {
   channelId?: string
   messageId?: string
   quote?: NeutralResource
+  rawEventData?: unknown
   readForwardMessages?: boolean
   maxForwardDepth?: number
   maxForwardMessages?: number
@@ -702,6 +750,22 @@ export async function extractRichMessageContent(params: {
   const baseExtraction = extractInlineElementTextAndMedia(params.elements, { selfId: params.selfId })
   const media: IncomingMediaRef[] = [...baseExtraction.media]
   const cardLinks: ExtractedCardLink[] = [...baseExtraction.cardLinks]
+  let baseText = baseExtraction.text
+
+  // QQ Official adapters may attach `ark_data` on `session.event._data` rather than as an inline element.
+  if (cardLinks.length === 0 && params.rawEventData && typeof params.rawEventData === 'object') {
+    const rawRecord = params.rawEventData as Record<string, unknown>
+    const inner =
+      rawRecord.d && typeof rawRecord.d === 'object'
+        ? (rawRecord.d as Record<string, unknown>)
+        : rawRecord
+    const arkData = serializeJsonCardAttr(inner.ark_data)
+    if (arkData) {
+      const parsedArk = extractJsonCardInfo(arkData)
+      if (parsedArk.links.length > 0) cardLinks.push(...parsedArk.links)
+      if (!baseText && parsedArk.summary) baseText = parsedArk.summary
+    }
+  }
   const pendingForwardTargets: PendingForwardTarget[] = baseExtraction.forwardNodes.map((node) => ({
     node,
     fallbackMessageId: params.messageId,
@@ -757,7 +821,7 @@ export async function extractRichMessageContent(params: {
   const forwardIdentities = dedupeIdentities(forwardLines.map((line) => line.identity))
 
   return {
-    text: baseExtraction.text,
+    text: baseText,
     media: dedupedMedia,
     cardLinks: dedupedCardLinks,
     quoteText,

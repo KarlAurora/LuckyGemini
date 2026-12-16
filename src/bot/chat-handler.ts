@@ -538,6 +538,7 @@ export class GroupChatHandler {
       channelId: session.channelId ?? session.guildId,
       messageId: session.messageId,
       quote: session.event.message?.quote,
+      rawEventData: session.event._data,
       readForwardMessages: this.runtime.config.chat.readForwardMessages,
       maxForwardDepth: this.runtime.config.chat.maxForwardDepth,
       maxForwardMessages: this.runtime.config.chat.maxForwardMessages,
@@ -610,12 +611,34 @@ export class GroupChatHandler {
         cardLinks: richContent.cardLinks,
       })
       if (bilibiliLinks.length > 0) {
-        this.bilibiliCache.enqueueBackgroundResolve(bilibiliLinks, {
-          scopeId,
-          messageId: session.messageId,
-          sharedBy: speakerName,
-          nowMs: messageTimestamp,
-        })
+        this.ctx
+          .logger('lucky-gemini')
+          .info(
+            `Detected ${bilibiliLinks.length} Bilibili candidate(s) in ${scopeId}: ${bilibiliLinks.map((item) => item.dedupeKey).join(', ')}`,
+          )
+        const quoteLinks = quoteId
+          ? bilibiliLinks.filter((item) => item.source?.startsWith('引用消息'))
+          : []
+        const otherLinks = quoteId
+          ? bilibiliLinks.filter((item) => !item.source?.startsWith('引用消息'))
+          : bilibiliLinks
+        if (otherLinks.length > 0) {
+          this.bilibiliCache.enqueueBackgroundResolve(otherLinks, {
+            scopeId,
+            messageId: session.messageId,
+            sharedBy: speakerName,
+            nowMs: messageTimestamp,
+          })
+        }
+        if (quoteLinks.length > 0) {
+          this.bilibiliCache.enqueueBackgroundResolve(quoteLinks, {
+            scopeId,
+            messageId: session.messageId,
+            extraMessageIds: quoteId ? [quoteId] : undefined,
+            sharedBy: richContent.quoteAuthor || speakerName,
+            nowMs: messageTimestamp,
+          })
+        }
       }
     }
 

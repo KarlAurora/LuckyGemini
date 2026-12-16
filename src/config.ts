@@ -494,7 +494,7 @@ export const Config: Schema<Config> = Schema.object({
       .min(5)
       .max(1024)
       .default(DEFAULT_BILIBILI_CONFIG.maxVideoSizeMb)
-      .description('单个缓存视频最大体积上限（MB，超出时自动降清晰度或跳过）'),
+      .description('单个缓存视频最大体积上限（MB，默认 18 MB 以兼容 agy-cli read_file 约 20 MB 视频上限；超出时自动降清晰度至 480P/360P 或跳过）'),
     maxVideoDurationMinutes: Schema.natural()
       .min(0)
       .max(180)

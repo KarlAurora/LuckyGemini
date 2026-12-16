@@ -16,6 +16,7 @@ export {
 export {
   extractBilibiliLinks,
   formatBilibiliVideoSummary,
+  normalizeBilibiliTitle,
   parseBilibiliUrl,
 } from './bilibili/url-parser.js'
 export {

@@ -20,11 +20,11 @@ export const DEFAULT_BILIBILI_CONFIG: BilibiliConfig = {
   enabled: true,
   cacheTtlDays: 3,
   maxQuality: 1080,
-  maxVideoSizeMb: 150,
+  maxVideoSizeMb: 18,
   maxVideoDurationMinutes: 15,
   maxCacheSizeMb: 1024,
   maxVideosPerTurn: 2,
-  parseWaitTimeoutMs: 15_000,
+  parseWaitTimeoutMs: 20_000,
   sessdata: '',
   ffmpegPath: 'ffmpeg',
 }
@@ -34,17 +34,20 @@ export interface ExtractedCardLink {
   url: string
   title?: string
   source?: string
+  /** True when a verified Bilibili mini-program/Ark card carried a title but no URL/BV ID. */
+  isBilibiliTitleFallback?: boolean
 }
 
 /** Candidate Bilibili video link parsed from chat text or QQ mini-program cards. */
 export interface BilibiliLinkCandidate {
-  kind: 'bvid' | 'aid' | 'short'
+  kind: 'bvid' | 'aid' | 'short' | 'title_search'
   bvid?: string
   aid?: number
   page: number
   rawUrl: string
   dedupeKey: string
   titleHint?: string
+  titleQuery?: string
   source?: string
 }
 

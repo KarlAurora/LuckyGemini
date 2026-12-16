@@ -8,11 +8,15 @@ const MAX_JSON_CARD_LABEL_CHARS = 140
 const MAX_XML_CARD_TITLE_CHARS = 120
 
 const ESCAPED_SLASH_REGEX = /\\\//g
+const UNICODE_AMP_REGEX = /\\u0026/gi
 const ACTIONABLE_URL_PREFIX_REGEX = /^(?:https?:\/\/|pages\/video\/video\?)/i
 const HTTP_PREFIX_REGEX = /^https?:\/\//i
 const RAW_CARD_URL_REGEX = /(?:https?:\/\/[^\s"'<>\\]+|pages\/video\/video\?[^\s"'<>\\]+)/gi
 const BILIBILI_URL_HINT_REGEX =
   /(?:bilibili\.com|b23\.tv|bili2233\.cn|b22\.top|pages\/video\/video\?)/i
+const BILIBILI_SOURCE_HINT_REGEX = /哔哩|bilibili|b站/i
+const BILIBILI_MINIAPP_APPID = '1109937557'
+const PROMPT_CARD_PREFIX_REGEX = /^\[(?:QQ小程序|分享)\]\s*/
 const XML_TITLE_REGEX = /<title[^>]*>([^<]+)<\/title>/i
 const XML_BRIEF_ATTR_REGEX = /\bbrief="([^"]+)"/i
 const XML_URL_ATTR_REGEX = /\burl="([^"]+)"/i
@@ -67,6 +71,16 @@ function prioritizeBilibiliUrls(urls: string[]): string[] {
   )
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function cleanRawCardUrls(input: string): string {
+  return input.replace(ESCAPED_SLASH_REGEX, '/').replace(UNICODE_AMP_REGEX, '&')
+}
+
 /** Extracts human-readable summary and actionable URLs from a QQ JSON/Ark/LightApp card. */
 export function extractJsonCardInfo(
   rawPayload: string,
@@ -82,47 +96,64 @@ export function extractJsonCardInfo(
   const candidateUrls: string[] = []
   const pushUrl = (raw?: unknown) => {
     if (typeof raw !== 'string') return
-    const cleaned = raw.trim().replace(ESCAPED_SLASH_REGEX, '/')
+    const cleaned = cleanRawCardUrls(raw.trim())
     if (!cleaned) return
     if (ACTIONABLE_URL_PREFIX_REGEX.test(cleaned)) {
       candidateUrls.push(cleaned)
       return
     }
     for (const match of cleaned.matchAll(RAW_CARD_URL_REGEX)) {
-      candidateUrls.push(match[0].replace(ESCAPED_SLASH_REGEX, '/'))
+      candidateUrls.push(cleanRawCardUrls(match[0]))
     }
   }
 
   let appLabel = ''
   let cardTitle = ''
   let cardDesc = ''
+  let isBilibiliCard = false
 
   try {
     const parsed = JSON.parse(decoded) as Record<string, unknown>
-    const meta = (parsed.meta && typeof parsed.meta === 'object' ? parsed.meta : {}) as Record<
-      string,
-      unknown
-    >
-    const detail = (
-      meta.detail_1 && typeof meta.detail_1 === 'object' ? meta.detail_1 : undefined
-    ) as Record<string, unknown> | undefined
-    const news = (meta.news && typeof meta.news === 'object' ? meta.news : undefined) as
-      | Record<string, unknown>
-      | undefined
+    const fields = asRecord(parsed.fields)
+    const meta = asRecord(parsed.meta) ?? {}
+    const detail = asRecord(meta.detail_1) ?? asRecord(meta.detail)
+    const news = asRecord(meta.news)
+    const appInfo = asRecord(parsed.appInfo)
 
-    appLabel = String(detail?.title ?? news?.tag ?? parsed.desc ?? parsed.prompt ?? '').trim()
-    cardTitle = String(news?.title ?? detail?.desc ?? '').trim()
+    appLabel = String(
+      fields?.source ?? detail?.title ?? news?.tag ?? appInfo?.appName ?? parsed.desc ?? parsed.prompt ?? '',
+    ).trim()
+    cardTitle = String(fields?.title ?? news?.title ?? detail?.desc ?? '').trim()
     cardDesc = String(news?.desc ?? '').trim()
     if (!cardTitle && typeof parsed.prompt === 'string') {
-      cardTitle = parsed.prompt.trim()
+      cardTitle = parsed.prompt.trim().replace(PROMPT_CARD_PREFIX_REGEX, '').trim()
     }
 
+    const sourceHints = [
+      fields?.source,
+      detail?.title,
+      news?.tag,
+      appInfo?.appName,
+      parsed.desc,
+    ]
+      .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      .join(' ')
+    isBilibiliCard =
+      BILIBILI_SOURCE_HINT_REGEX.test(sourceHints) ||
+      String(detail?.appid ?? '').trim() === BILIBILI_MINIAPP_APPID
+
+    pushUrl(fields?.qqdocurl)
+    pushUrl(fields?.jump_url)
+    pushUrl(fields?.jumpUrl)
+    pushUrl(fields?.url)
     pushUrl(detail?.qqdocurl)
+    pushUrl(detail?.jumpUrl)
     pushUrl(detail?.url)
     pushUrl(detail?.path)
     pushUrl(news?.jumpUrl)
     pushUrl(news?.pcJumpUrl)
     pushUrl(news?.url)
+    pushUrl(parsed.url)
 
     const allStrings: string[] = []
     collectStringsFromJson(parsed, allStrings)
@@ -132,8 +163,9 @@ export function extractJsonCardInfo(
       }
     }
   } catch {
-    for (const match of decoded.matchAll(RAW_CARD_URL_REGEX)) {
-      candidateUrls.push(match[0].replace(ESCAPED_SLASH_REGEX, '/'))
+    const unescaped = cleanRawCardUrls(decoded)
+    for (const match of unescaped.matchAll(RAW_CARD_URL_REGEX)) {
+      candidateUrls.push(match[0])
     }
   }
 
@@ -144,6 +176,18 @@ export function extractJsonCardInfo(
     title: cardTitle || appLabel || undefined,
     source: source ?? '小程序卡片',
   }))
+
+  // Some QQ Bilibili mini-program cards strip qqdocurl/b23.tv and only retain source + title;
+  // emit a verified Bilibili title-search fallback so BilibiliVideoCache can still resolve it.
+  const hasBilibiliUrl = uniqueUrls.some((url) => BILIBILI_URL_HINT_REGEX.test(url))
+  if (isBilibiliCard && !hasBilibiliUrl && cardTitle) {
+    links.push({
+      url: '',
+      title: cardTitle,
+      source: source ?? '小程序卡片',
+      isBilibiliTitleFallback: true,
+    })
+  }
 
   const labelParts: string[] = []
   if (appLabel && appLabel !== cardTitle) labelParts.push(appLabel)

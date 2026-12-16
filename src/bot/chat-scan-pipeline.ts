@@ -75,7 +75,7 @@ const LOCAL_STAGED_PROMOTION_IMPORTANCE = 8
 const ERROR_PREVIEW_MAX_CHARS = 140
 const DIRECT_STICKER_QUEUE_DELAY_MS = 500
 const BILIBILI_OR_VIDEO_CUE_REGEX =
-  /bilibili\.com|b23\.tv|\bBV[0-9A-Za-z]{10}\b|\bav\d{4,}\b|b站|哔哩|视频|up主|番剧|分p|小程序|链接|刚才那个|上面那个|这个片/i
+  /bilibili\.com|b23\.tv|bili2233\.cn|b22\.top|\bBV[0-9A-Za-z]{10}\b|\bav\d{4,}\b|b站|哔哩|视频|up主|番剧|分p|小程序|QQ小程序|分享卡片|\[卡片:|链接|刚才那个|上面那个|这个片/i
 
 /** Preserves unread/explicit-wakeup metadata when an incoming turn queues behind an in-flight scope lock. */
 export interface PendingUnreadActiveTurn {
