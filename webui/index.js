@@ -4005,10 +4005,14 @@ function LuckyGeminiWorkbench() {
   const config = usePluginConfig()
   const [tab, setTab] = useState('overview')
   const [draft, setDraft] = useState(null)
+  const [isDirty, setIsDirty] = useState(false)
   const [status, setStatus] = useState(null)
 
   useEffect(() => {
-    if (config.value) setDraft(config.value)
+    if (config.value) {
+      setDraft(config.value)
+      setIsDirty(false)
+    }
   }, [config.value])
 
   const reloadStatus = useCallback(() => {
@@ -4020,17 +4024,18 @@ function LuckyGeminiWorkbench() {
   }, [reloadStatus])
 
   const patchDraft = useCallback((updater) => {
-    setDraft((prev) => (prev ? updater(prev) : prev))
+    setDraft((prev) => {
+      if (!prev) return prev
+      setIsDirty(true)
+      return updater(prev)
+    })
   }, [])
-
-  const isDirty = Boolean(
-    draft && config.value && JSON.stringify(draft) !== JSON.stringify(config.value),
-  )
 
   const handleSave = async () => {
     if (!draft) return
     const ok = await config.save(draft, { message: 'LuckyGemini 配置已保存并热生效' })
     if (ok) {
+      setIsDirty(false)
       cachedAis = { at: 0, promise: undefined }
       reloadStatus()
     }
@@ -4042,6 +4047,7 @@ function LuckyGeminiWorkbench() {
       setDraft(nextConfig)
       const ok = await config.save(nextConfig, { message: '迁移配置已同步保存并热生效' })
       if (ok) {
+        setIsDirty(false)
         cachedAis = { at: 0, promise: undefined }
         reloadStatus()
       }
@@ -4091,7 +4097,14 @@ function LuckyGeminiWorkbench() {
         isDirty &&
           h(
             'button',
-            { type: 'button', className: 'btn-glass text-sm', onClick: () => setDraft(config.value) },
+            {
+              type: 'button',
+              className: 'btn-glass text-sm',
+              onClick: () => {
+                setDraft(config.value)
+                setIsDirty(false)
+              },
+            },
             '撤销修改',
           ),
         h(

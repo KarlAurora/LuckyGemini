@@ -30,7 +30,12 @@ import {
   promoteNodeToGlobalState,
   promoteProfileToGlobalState,
 } from './promotion.js'
-import { computeTokenOverlapSimilarity, retrieveGroupMemories } from './retriever.js'
+import {
+  computeTokenSetOverlap,
+  getMemorySummaryTokenSet,
+  retrieveGroupMemories,
+  tokenizeTextToSet,
+} from './retriever.js'
 import { MemoryStore, sanitizeGroupMemoryState, type GroupMemorySummary } from './store.js'
 import {
   GLOBAL_MEMORY_SCOPE,
@@ -432,9 +437,9 @@ export class GroupMemoryManager {
       ...localResult.hazy.map((item) => item.memory.id),
       ...localResult.reactivated.map((item) => item.memory.id),
     ])
-    const localSummaries = [
-      ...localResult.vivid.map((item) => item.memory.summary),
-      ...localResult.hazy.map((item) => item.memory.summary),
+    const localSummaryTokenSets = [
+      ...localResult.vivid.map((item) => getMemorySummaryTokenSet(item.memory)),
+      ...localResult.hazy.map((item) => getMemorySummaryTokenSet(item.memory)),
     ]
 
     const isDuplicateOfLocal = (item: RecalledMemoryItem): boolean => {
@@ -445,10 +450,10 @@ export class GroupMemoryManager {
       ) {
         return true
       }
-      return localSummaries.some(
-        (summary) =>
-          computeTokenOverlapSimilarity(summary, item.memory.summary) >=
-          MEMORY_LIMITS.globalDuplicateSimilarity,
+      const itemTokens = getMemorySummaryTokenSet(item.memory)
+      return localSummaryTokenSets.some(
+        (tokens) =>
+          computeTokenSetOverlap(tokens, itemTokens) >= MEMORY_LIMITS.globalDuplicateSimilarity,
       )
     }
 
@@ -574,12 +579,14 @@ export class GroupMemoryManager {
         ? state.memories.find((memory) => memory.id === draft.supersedesMemoryId && !memory.supersededBy)
         : undefined
 
+      const draftTokens = supersededTarget ? undefined : tokenizeTextToSet(boundedSummary)
       const existingMatch = supersededTarget
         ? undefined
         : state.memories.find(
             (memory) =>
               !memory.supersededBy &&
-              computeTokenOverlapSimilarity(memory.summary, boundedSummary) >= CONSOLIDATE_DUPLICATE_SIMILARITY,
+              computeTokenSetOverlap(getMemorySummaryTokenSet(memory), draftTokens!) >=
+                CONSOLIDATE_DUPLICATE_SIMILARITY,
           )
 
       if (existingMatch) {

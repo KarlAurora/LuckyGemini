@@ -18,7 +18,15 @@ const EPOCH_MS_THRESHOLD = 1e12
 const DEFAULT_MAX_FORWARD_DEPTH = 3
 const DEFAULT_MAX_FORWARD_MESSAGES = 30
 const MIN_MAX_FORWARD_MESSAGES = 5
+const MAX_FORWARD_RPC_CALLS = 8
+const MAX_FORWARDS_PER_LEVEL = 6
+const MAX_CARD_PAYLOAD_CHARS = 65_536
 const DEFAULT_FORWARD_SENDER = '群友'
+
+interface ForwardUnpackBudget {
+  visitedIds: Set<string>
+  remainingRpcCalls: number
+}
 const STICKER_SUMMARY_REGEX = /表情|动画|贴纸|sticker|meme/
 const PLACEHOLDER_MEDIA_REGEX = /\[(?:图片|动画表情|表情|聊天记录|合并转发|视频|语音)\]/
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g
@@ -200,7 +208,11 @@ function extractJsonCardInfo(
   rawPayload: string,
   source?: string,
 ): { summary: string; links: ExtractedCardLink[] } {
-  const decoded = decodeHtmlEntities(rawPayload).trim()
+  const boundedPayload =
+    rawPayload.length > MAX_CARD_PAYLOAD_CHARS
+      ? rawPayload.slice(0, MAX_CARD_PAYLOAD_CHARS)
+      : rawPayload
+  const decoded = decodeHtmlEntities(boundedPayload).trim()
   if (!decoded) return { summary: '', links: [] }
 
   const candidateUrls: string[] = []
@@ -287,7 +299,11 @@ function extractXmlCardInfo(
   rawPayload: string,
   source?: string,
 ): { summary: string; links: ExtractedCardLink[] } {
-  const decoded = decodeHtmlEntities(rawPayload).trim()
+  const boundedPayload =
+    rawPayload.length > MAX_CARD_PAYLOAD_CHARS
+      ? rawPayload.slice(0, MAX_CARD_PAYLOAD_CHARS)
+      : rawPayload
+  const decoded = decodeHtmlEntities(boundedPayload).trim()
   if (!decoded) return { summary: '', links: [] }
 
   const titleMatch = decoded.match(/<title[^>]*>([^<]+)<\/title>/i)
@@ -619,6 +635,7 @@ async function unpackRawOneBotForwardItems(params: {
   depth: number
   maxDepth: number
   maxMessages: number
+  budget: ForwardUnpackBudget
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
   cardLinks: ExtractedCardLink[]
@@ -669,13 +686,15 @@ async function unpackRawOneBotForwardItems(params: {
       })
     }
 
-    for (const nestedNode of extracted.forwardNodes) {
+    for (const nestedNode of extracted.forwardNodes.slice(0, MAX_FORWARDS_PER_LEVEL)) {
+      if (params.lines.length >= params.maxMessages) break
       await unpackForwardNode({
         node: nestedNode,
         bot: params.bot,
         depth: params.depth + 1,
         maxDepth: params.maxDepth,
         maxMessages: params.maxMessages,
+        budget: params.budget,
         lines: params.lines,
         media: params.media,
         cardLinks: params.cardLinks,
@@ -691,6 +710,7 @@ async function unpackPreExpandedSatoriForward(params: {
   depth: number
   maxDepth: number
   maxMessages: number
+  budget: ForwardUnpackBudget
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
   cardLinks: ExtractedCardLink[]
@@ -750,6 +770,7 @@ async function unpackPreExpandedSatoriForward(params: {
       depth: params.depth,
       maxDepth: params.maxDepth,
       maxMessages: params.maxMessages,
+      budget: params.budget,
       lines: params.lines,
       media: params.media,
       cardLinks: params.cardLinks,
@@ -760,13 +781,15 @@ async function unpackPreExpandedSatoriForward(params: {
   params.lines.push(...previewLines)
   params.media.push(...previewMedia)
   params.cardLinks.push(...previewCardLinks)
-  for (const nestedNode of nestedNodes) {
+  for (const nestedNode of nestedNodes.slice(0, MAX_FORWARDS_PER_LEVEL)) {
+    if (params.lines.length >= params.maxMessages) break
     await unpackForwardNode({
       node: nestedNode,
       bot: params.bot,
       depth: params.depth + 1,
       maxDepth: params.maxDepth,
       maxMessages: params.maxMessages,
+      budget: params.budget,
       lines: params.lines,
       media: params.media,
       cardLinks: params.cardLinks,
@@ -781,6 +804,7 @@ async function unpackForwardNode(params: {
   depth: number
   maxDepth: number
   maxMessages: number
+  budget: ForwardUnpackBudget
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
   cardLinks: ExtractedCardLink[]
@@ -796,6 +820,7 @@ async function unpackForwardNode(params: {
       depth: params.depth,
       maxDepth: params.maxDepth,
       maxMessages: params.maxMessages,
+      budget: params.budget,
       lines: params.lines,
       media: params.media,
       cardLinks: params.cardLinks,
@@ -821,6 +846,7 @@ async function unpackForwardNode(params: {
       depth: params.depth,
       maxDepth: params.maxDepth,
       maxMessages: params.maxMessages,
+      budget: params.budget,
       lines: params.lines,
       media: params.media,
       cardLinks: params.cardLinks,
@@ -836,6 +862,7 @@ async function unpackForwardNode(params: {
     depth: params.depth,
     maxDepth: params.maxDepth,
     maxMessages: params.maxMessages,
+    budget: params.budget,
     lines: params.lines,
     media: params.media,
     cardLinks: params.cardLinks,
@@ -848,12 +875,20 @@ async function fetchAndUnpackForwardViaInternal(params: {
   depth: number
   maxDepth: number
   maxMessages: number
+  budget: ForwardUnpackBudget
   lines: UnpackedForwardMessage[]
   media: IncomingMediaRef[]
   cardLinks: ExtractedCardLink[]
 }): Promise<boolean> {
+  // Cycle detection & hard RPC budget guard against cyclic or wide nested forward amplification.
+  if (params.budget.visitedIds.has(params.forwardId) || params.budget.remainingRpcCalls <= 0) {
+    return false
+  }
   const internal = getQQInternal(params.bot)
   if (!internal?.getForwardMsg) return false
+
+  params.budget.visitedIds.add(params.forwardId)
+  params.budget.remainingRpcCalls--
 
   let response: unknown
   try {
@@ -879,6 +914,7 @@ async function fetchAndUnpackForwardViaInternal(params: {
     depth: params.depth,
     maxDepth: params.maxDepth,
     maxMessages: params.maxMessages,
+    budget: params.budget,
     lines: params.lines,
     media: params.media,
     cardLinks: params.cardLinks,
@@ -1093,7 +1129,11 @@ export async function extractRichMessageContent(params: {
       MIN_MAX_FORWARD_MESSAGES,
       params.maxForwardMessages ?? DEFAULT_MAX_FORWARD_MESSAGES,
     )
-    for (const target of pendingForwardTargets) {
+    const budget: ForwardUnpackBudget = {
+      visitedIds: new Set<string>(),
+      remainingRpcCalls: MAX_FORWARD_RPC_CALLS,
+    }
+    for (const target of pendingForwardTargets.slice(0, MAX_FORWARDS_PER_LEVEL)) {
       await unpackForwardNode({
         node: target.node,
         bot: params.bot,
@@ -1101,6 +1141,7 @@ export async function extractRichMessageContent(params: {
         depth: 1,
         maxDepth,
         maxMessages,
+        budget,
         lines: forwardLines,
         media,
         cardLinks,

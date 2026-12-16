@@ -13,6 +13,8 @@ const USER_ID_PREFIX_REGEX = /^(?:qq|uid|user_id|userid|user|uin)\s*[:：]\s*/i
 interface CachedIdentityEntry {
   identity: UserIdentity
   updatedAt: number
+  /** Records that a remote guild member lookup already ran for this scope (negative cache for empty group card). */
+  groupLookupAttempted?: boolean
 }
 
 const identityCache = new Map<string, CachedIdentityEntry>()
@@ -173,11 +175,13 @@ function rememberCachedIdentity(
   guildId: string | undefined,
   identity: UserIdentity,
   nowMs = Date.now(),
+  groupLookupAttempted = false,
 ): void {
   if (!identity.userId) return
   const key = makeCacheKey(guildId, identity.userId)
+  const existing = identityCache.get(key)
   // Only evict the oldest entry when inserting a new key at capacity.
-  if (!identityCache.has(key) && identityCache.size >= MAX_IDENTITY_CACHE_SIZE) {
+  if (!existing && identityCache.size >= MAX_IDENTITY_CACHE_SIZE) {
     const oldestKey = identityCache.keys().next().value
     if (oldestKey) identityCache.delete(oldestKey)
   }
@@ -188,7 +192,24 @@ function rememberCachedIdentity(
       groupNick: guildId ? identity.groupNick : '',
     },
     updatedAt: nowMs,
+    groupLookupAttempted: groupLookupAttempted || existing?.groupLookupAttempted || false,
   })
+}
+
+function getCachedIdentityEntry(
+  guildId: string | undefined,
+  userId: string,
+  nowMs = Date.now(),
+): CachedIdentityEntry | undefined {
+  if (!userId) return undefined
+  const key = makeCacheKey(guildId, userId)
+  const entry = identityCache.get(key)
+  if (!entry) return undefined
+  if (nowMs - entry.updatedAt > IDENTITY_CACHE_TTL_MS) {
+    identityCache.delete(key)
+    return undefined
+  }
+  return entry
 }
 
 /**
@@ -199,15 +220,7 @@ export function getCachedIdentity(
   userId: string,
   nowMs = Date.now(),
 ): UserIdentity | undefined {
-  if (!userId) return undefined
-  const key = makeCacheKey(guildId, userId)
-  const entry = identityCache.get(key)
-  if (!entry) return undefined
-  if (nowMs - entry.updatedAt > IDENTITY_CACHE_TTL_MS) {
-    identityCache.delete(key)
-    return undefined
-  }
-  return entry.identity
+  return getCachedIdentityEntry(guildId, userId, nowMs)?.identity
 }
 
 async function lookupRemoteUserIdentity(params: {
@@ -293,12 +306,17 @@ export async function resolveBotUserIdentity(params: {
   if (!userId) return { userId: '', userNick: '', groupNick: '' }
 
   const guildId = params.guildId ? cleanIdentityString(params.guildId) || undefined : undefined
-  const cached = getCachedIdentity(guildId, userId, nowMs)
+  const cachedEntry = getCachedIdentityEntry(guildId, userId, nowMs)
+  const cached = cachedEntry?.identity
   let userNick = cleanIdentityString(params.userNick) || cached?.userNick || ''
   let groupNick = guildId ? cleanIdentityString(params.groupNick) || cached?.groupNick || '' : ''
 
+  // Respect negative cache: if a remote lookup already ran for this guild member within TTL
+  // (e.g. a member who simply has no group card), do not hammer remote RPCs on every poke.
+  const hasAttemptedGroupLookup = Boolean(cachedEntry?.groupLookupAttempted)
+  const needsGroupLookup = Boolean(guildId) && !groupNick && !hasAttemptedGroupLookup
   const shouldLookupRemote =
-    params.allowRemoteLookup !== false && (!userNick || (Boolean(guildId) && !groupNick))
+    params.allowRemoteLookup !== false && (!userNick || needsGroupLookup)
   if (shouldLookupRemote) {
     const lookedUp = await lookupRemoteUserIdentity({
       bot: params.bot,
@@ -313,7 +331,12 @@ export async function resolveBotUserIdentity(params: {
   }
 
   const resolved: UserIdentity = { userId, userNick, groupNick }
-  rememberCachedIdentity(guildId, resolved, nowMs)
+  rememberCachedIdentity(
+    guildId,
+    resolved,
+    nowMs,
+    Boolean(guildId) && (shouldLookupRemote || hasAttemptedGroupLookup),
+  )
   return resolved
 }
 

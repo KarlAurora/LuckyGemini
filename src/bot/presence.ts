@@ -313,6 +313,9 @@ export function selectLurkShortContext(
   return recentMessages.slice(-maxMessages)
 }
 
+const MAX_PRESENCE_GROUPS = 500
+const STALE_LURKING_EVICT_MS = 7 * 24 * 3_600_000
+
 /**
  * Manages per-group Lurking / Active presence state machines across all observed groups.
  */
@@ -320,6 +323,31 @@ export class GroupPresenceManager {
   private readonly groups = new Map<string, GroupPresenceRecord>()
   private config: PresenceConfig
   private readonly groupConfigResolver?: (scopeId: string) => PresenceConfig
+
+  /** Evicts inactive lurking groups beyond 7 days or capacity limit to prevent unbounded Bot reference leaks. */
+  pruneStaleGroups(nowMs = Date.now()): number {
+    let evicted = 0
+    for (const [scopeId, record] of this.groups.entries()) {
+      if (
+        record.mode === 'lurking' &&
+        nowMs - Math.max(record.lastGroupMessageAt, record.lastActiveAt) > STALE_LURKING_EVICT_MS
+      ) {
+        this.groups.delete(scopeId)
+        evicted++
+      }
+    }
+    if (this.groups.size > MAX_PRESENCE_GROUPS) {
+      const evictCandidates = [...this.groups.values()]
+        .filter((r) => r.mode === 'lurking')
+        .sort((a, b) => a.lastGroupMessageAt - b.lastGroupMessageAt)
+      for (const candidate of evictCandidates) {
+        if (this.groups.size <= MAX_PRESENCE_GROUPS) break
+        this.groups.delete(candidate.scopeId)
+        evicted++
+      }
+    }
+    return evicted
+  }
 
   constructor(
     config?: Partial<PresenceConfig>,
@@ -410,6 +438,9 @@ export class GroupPresenceManager {
         lastTransitionAt: params.timestamp,
       }
       this.groups.set(params.scopeId, record)
+      if (this.groups.size > MAX_PRESENCE_GROUPS) {
+        this.pruneStaleGroups(params.timestamp)
+      }
       return record
     }
 
@@ -559,6 +590,7 @@ export class GroupPresenceManager {
         transitionedScopes.push(record.scopeId)
       }
     }
+    this.pruneStaleGroups(nowMs)
     return transitionedScopes
   }
 

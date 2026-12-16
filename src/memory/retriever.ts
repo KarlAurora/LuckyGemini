@@ -72,19 +72,51 @@ function tokenizeText(text: string): string[] {
   return tokens
 }
 
+const summaryTokenCache = new WeakMap<MemoryNode, { summary: string; tokens: Set<string> }>()
+
+/**
+ * Tokenizes a bilingual string into a deduplicated token set.
+ */
+export function tokenizeTextToSet(text: string): Set<string> {
+  return new Set(tokenizeText(text))
+}
+
+/**
+ * Computes Jaccard similarity in `[0, 1]` between two precomputed token sets.
+ */
+export function computeTokenSetOverlap(
+  firstTokens: ReadonlySet<string>,
+  secondTokens: ReadonlySet<string>,
+): number {
+  if (firstTokens.size === 0 || secondTokens.size === 0) return 0
+  const [smaller, larger] =
+    firstTokens.size <= secondTokens.size ? [firstTokens, secondTokens] : [secondTokens, firstTokens]
+  let intersectionCount = 0
+  for (const token of smaller) {
+    if (larger.has(token)) intersectionCount++
+  }
+  const unionCount = firstTokens.size + secondTokens.size - intersectionCount
+  return intersectionCount / unionCount
+}
+
+/**
+ * Returns a WeakMap-cached token set for `memory.summary`, automatically invalidating if `summary` mutates.
+ */
+export function getMemorySummaryTokenSet(memory: MemoryNode): Set<string> {
+  const cached = summaryTokenCache.get(memory)
+  if (cached && cached.summary === memory.summary) {
+    return cached.tokens
+  }
+  const tokens = tokenizeTextToSet(memory.summary)
+  summaryTokenCache.set(memory, { summary: memory.summary, tokens })
+  return tokens
+}
+
 /**
  * Computes Jaccard token-overlap similarity in `[0, 1]` between two bilingual strings.
  */
 export function computeTokenOverlapSimilarity(firstText: string, secondText: string): number {
-  const firstTokens = new Set(tokenizeText(firstText))
-  const secondTokens = new Set(tokenizeText(secondText))
-  if (firstTokens.size === 0 || secondTokens.size === 0) return 0
-  let intersectionCount = 0
-  for (const token of firstTokens) {
-    if (secondTokens.has(token)) intersectionCount++
-  }
-  const unionCount = firstTokens.size + secondTokens.size - intersectionCount
-  return intersectionCount / unionCount
+  return computeTokenSetOverlap(tokenizeTextToSet(firstText), tokenizeTextToSet(secondText))
 }
 
 function buildMemorySearchableText(
@@ -110,12 +142,10 @@ function scoreLexicalMatch(
   queryTokens: Set<string>,
   normalizedQueryText: string,
   memory: MemoryNode,
-  profiles: Record<string, MemberProfile>,
+  memoryTokens: ReadonlySet<string>,
   idfMap: Map<string, number>,
 ): number {
-  if (queryTokens.size === 0) return 0
-  const memoryTokens = new Set(tokenizeText(buildMemorySearchableText(memory, profiles)))
-  if (memoryTokens.size === 0) return 0
+  if (queryTokens.size === 0 || memoryTokens.size === 0) return 0
 
   let matchedWeight = 0
   let totalQueryWeight = 0
@@ -147,14 +177,16 @@ function scoreLexicalMatch(
   return Math.min(1, baseScore + Math.min(MAX_ENTITY_BONUS, entityBonus))
 }
 
-function buildIdfMap(
+function buildDocTokensAndIdfMap(
   memories: MemoryNode[],
   profiles: Record<string, MemberProfile>,
-): Map<string, number> {
+): { docTokensById: Map<string, Set<string>>; idfMap: Map<string, number> } {
+  const docTokensById = new Map<string, Set<string>>()
   const docFreq = new Map<string, number>()
   const totalDocs = Math.max(1, memories.length)
   for (const memory of memories) {
-    const uniqueTokens = new Set(tokenizeText(buildMemorySearchableText(memory, profiles)))
+    const uniqueTokens = tokenizeTextToSet(buildMemorySearchableText(memory, profiles))
+    docTokensById.set(memory.id, uniqueTokens)
     for (const token of uniqueTokens) {
       docFreq.set(token, (docFreq.get(token) ?? 0) + 1)
     }
@@ -163,12 +195,12 @@ function buildIdfMap(
   for (const [token, count] of docFreq) {
     idfMap.set(token, Math.log((totalDocs + 1) / (count + 1)) + 1)
   }
-  return idfMap
+  return { docTokensById, idfMap }
 }
 
 function scoreCandidateMemories(params: {
   candidates: MemoryNode[]
-  profiles: Record<string, MemberProfile>
+  docTokensById: Map<string, Set<string>>
   queryTokens: Set<string>
   normalizedQueryText: string
   activeUserSet: Set<string>
@@ -178,6 +210,7 @@ function scoreCandidateMemories(params: {
 }): { scored: RecalledMemoryItem[]; byId: Map<string, RecalledMemoryItem> } {
   const scored: RecalledMemoryItem[] = []
   const byId = new Map<string, RecalledMemoryItem>()
+  const emptyTokens: ReadonlySet<string> = new Set()
 
   for (const memory of params.candidates) {
     const retrievability = computeRetrievability(
@@ -192,7 +225,7 @@ function scoreCandidateMemories(params: {
       params.queryTokens,
       params.normalizedQueryText,
       memory,
-      params.profiles,
+      params.docTokensById.get(memory.id) ?? emptyTokens,
       params.idfMap,
     )
     const isCueReactivated = clarity === 'dormant'
@@ -374,12 +407,13 @@ export function retrieveGroupMemories(params: {
   const candidates = state.memories.filter((memory) => !memory.supersededBy)
   const candidateById = new Map<string, MemoryNode>(candidates.map((memory) => [memory.id, memory]))
   const normalizedQueryText = queryText.toLowerCase().trim()
-  const queryTokens = new Set(tokenizeText(queryText))
-  const idfMap = buildIdfMap(candidates, state.profiles)
+  const queryTokens = tokenizeTextToSet(queryText)
+  // Tokenize each candidate memory ONCE and share across IDF construction + lexical scoring.
+  const { docTokensById, idfMap } = buildDocTokensAndIdfMap(candidates, state.profiles)
 
   const { scored, byId } = scoreCandidateMemories({
     candidates,
-    profiles: state.profiles,
+    docTokensById,
     queryTokens,
     normalizedQueryText,
     activeUserSet,

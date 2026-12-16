@@ -1,5 +1,5 @@
 import { mergeMemoryMetadata, mergeUniqueCaseInsensitive } from './promotion.js'
-import { computeTokenOverlapSimilarity } from './retriever.js'
+import { computeTokenSetOverlap, getMemorySummaryTokenSet } from './retriever.js'
 import { MEMORY_LIMITS, type GroupMemoryState } from './types.js'
 
 const WORKING_KEY_CONTENT_PREVIEW_LEN = 40
@@ -44,10 +44,11 @@ function mergeActiveMemories(
 ): number {
   let mergedCount = 0
   for (const sourceMemory of sourceState.memories) {
+    const sourceTokens = getMemorySummaryTokenSet(sourceMemory)
     const duplicate = targetState.memories.find(
       (existing) =>
         !existing.supersededBy &&
-        computeTokenOverlapSimilarity(existing.summary, sourceMemory.summary) >=
+        computeTokenSetOverlap(getMemorySummaryTokenSet(existing), sourceTokens) >=
           MEMORY_LIMITS.globalDuplicateSimilarity,
     )
 
