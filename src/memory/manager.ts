@@ -5,8 +5,8 @@ import {
   extractWorkingMessageIdentity,
   getPreferredDisplayName,
 } from '../bot/identity.js'
-import { isSafeObjectKey, neutralizeActionTags } from '../utils/fs.js'
-import { clamp, roundTo } from '../utils/math.js'
+import { isSafeObjectKey } from '../utils/fs.js'
+import { clamp, MS_PER_HOUR, MS_PER_MINUTE, roundTo } from '../utils/math.js'
 import {
   extractMemoriesFromConversation,
   type ExtractedMemoryDraft,
@@ -25,6 +25,7 @@ import {
   evaluateGroupPromotionsOnState,
   isEligibleForLongTermPromotion,
   isProfileEligibleForGlobalPromotion,
+  mergeMemberProfileCollections,
   mergeMemoryMetadata,
   mergeUniqueCaseInsensitive,
   promoteNodeToGlobalState,
@@ -36,7 +37,15 @@ import {
   retrieveGroupMemories,
   tokenizeTextToSet,
 } from './retriever.js'
-import { MemoryStore, sanitizeGroupMemoryState, type GroupMemorySummary } from './store.js'
+import { MemoryStore, type GroupMemorySummary } from './store.js'
+import {
+  archiveMemoryNodes,
+  clampMemoryText,
+  createDefaultMemberProfile,
+  enforceGroupMemoryCapacity,
+  exportMemorySnapshot,
+  importMemorySnapshot,
+} from './snapshot.js'
 import {
   GLOBAL_MEMORY_SCOPE,
   MEMORY_LIMITS,
@@ -64,15 +73,10 @@ const AI_PROMOTE_MIN_IMPORTANCE = 7
 const MAX_ENTITY_RELATED_LINKS = 4
 const GLOBAL_RECALL_BUDGET_RATIO = 0.45
 const MIN_GLOBAL_RECALL_BUDGET = 200
-const CAPACITY_RETRIEVABILITY_WEIGHT = 0.65
-const CAPACITY_IMPORTANCE_WEIGHT = 0.35
-const IMPORTANCE_SCALE = 10
-const MIN_CAPACITY_FLOOR = 10
 const MAX_STABILITY_HOURS = 24 * 365
 const MIN_STABILITY_HOURS = 6
 const DEFAULT_TOUCH_FAMILIARITY = 5
 const DEFAULT_PROFILE_FAMILIARITY = 10
-const DEFAULT_PROFILE_WARMTH = 0.1
 const MIN_FAMILIARITY_GAIN = 0.25
 const FAMILIARITY_GROWTH_RATE = 0.03
 const DEFAULT_MANUAL_IMPORTANCE = 8
@@ -80,15 +84,7 @@ const DEFAULT_GLOBAL_IMPORTANCE = 9
 const DEFAULT_RESTORED_IMPORTANCE = 7
 const DEFAULT_MANUAL_VALENCE = 0.1
 const DEFAULT_MANUAL_AROUSAL = 0.4
-const MAX_MEMORY_SUMMARY_CHARS = 600
-const MAX_MEMORY_GIST_CHARS = 240
-const CONSOLIDATE_REINFORCE_COOLDOWN_MS = 6 * 3_600_000
-
-function clampMemoryText(text: string, maxChars: number): string {
-  const trimmed = neutralizeActionTags(text.trim())
-  if (trimmed.length <= maxChars) return trimmed
-  return `${trimmed.slice(0, maxChars - 3)}...`
-}
+const CONSOLIDATE_REINFORCE_COOLDOWN_MS = 6 * MS_PER_HOUR
 
 function selectUnconsolidatedMessages(state: GroupMemoryState): WorkingMessage[] {
   const buffer = state.workingBuffer
@@ -115,7 +111,7 @@ export const DEFAULT_MEMORY_CONFIG: MemorySystemConfig = {
   enabled: true,
   workingBufferSize: 24,
   consolidateThreshold: 12,
-  consolidateCooldownMs: 3 * 60_000,
+  consolidateCooldownMs: 3 * MS_PER_MINUTE,
   extractionMode: 'llm',
   vividThreshold: 0.6,
   hazyThreshold: 0.25,
@@ -136,47 +132,6 @@ export const DEFAULT_MEMORY_CONFIG: MemorySystemConfig = {
   promotionMinStabilityHours: 240,
   promotionMinFamiliarity: 75,
   promotionMinInteractions: 25,
-}
-
-function createDefaultMemberProfile(params: {
-  userId: string
-  displayName: string
-  userNick?: string
-  groupNick?: string
-  familiarity: number
-  interactionCount: number
-  nowMs: number
-}): MemberProfile {
-  return {
-    userId: params.userId,
-    displayName: params.displayName,
-    ...(params.userNick ? { userNick: params.userNick } : {}),
-    ...(params.groupNick ? { groupNick: params.groupNick } : {}),
-    aliases: [],
-    traits: [],
-    interests: [],
-    notableFacts: [],
-    familiarity: params.familiarity,
-    warmth: DEFAULT_PROFILE_WARMTH,
-    lastSeenAt: params.nowMs,
-    interactionCount: params.interactionCount,
-    updatedAt: params.nowMs,
-  }
-}
-
-function archiveMemoryNodes(state: GroupMemoryState, nodes: MemoryNode[], nowMs: number): void {
-  if (nodes.length === 0) return
-  for (const node of nodes) {
-    state.archivedMemories.push({
-      id: node.id,
-      type: node.type,
-      summary: node.summary,
-      createdAt: node.createdAt,
-      forgottenAt: nowMs,
-      recallCount: node.recallCount,
-    })
-  }
-  state.archivedMemories = state.archivedMemories.slice(-MEMORY_LIMITS.maxArchivedMemories)
 }
 
 function findRelatedMemoryIds(
@@ -570,8 +525,8 @@ export class GroupMemoryManager {
     const aiPromoteCandidateIds: string[] = []
 
     for (const draft of drafts) {
-      const boundedSummary = clampMemoryText(draft.summary, MAX_MEMORY_SUMMARY_CHARS)
-      const boundedGist = draft.gist ? clampMemoryText(draft.gist, MAX_MEMORY_GIST_CHARS) : undefined
+      const boundedSummary = clampMemoryText(draft.summary, MEMORY_LIMITS.maxSummaryChars)
+      const boundedGist = draft.gist ? clampMemoryText(draft.gist, MEMORY_LIMITS.maxGistChars) : undefined
 
       // Check explicit contradiction superseding BEFORE fuzzy deduplication so high-similarity
       // updates (e.g. "switched from coffee to oolong tea") properly supersede the old memory.
@@ -699,27 +654,11 @@ export class GroupMemoryManager {
         if (update.groupNick && !profile.groupNick) profile.groupNick = update.groupNick
       }
 
-      if (update.addTraits?.length) {
-        profile.traits = mergeUniqueCaseInsensitive(
-          profile.traits,
-          update.addTraits,
-          MEMORY_LIMITS.maxProfileTraits,
-        )
-      }
-      if (update.addInterests?.length) {
-        profile.interests = mergeUniqueCaseInsensitive(
-          profile.interests,
-          update.addInterests,
-          MEMORY_LIMITS.maxProfileInterests,
-        )
-      }
-      if (update.addFacts?.length) {
-        profile.notableFacts = mergeUniqueCaseInsensitive(
-          profile.notableFacts,
-          update.addFacts,
-          MEMORY_LIMITS.maxProfileFacts,
-        )
-      }
+      mergeMemberProfileCollections(profile, {
+        traits: update.addTraits,
+        interests: update.addInterests,
+        notableFacts: update.addFacts,
+      })
       if (typeof update.warmthDelta === 'number' && update.warmthDelta !== 0) {
         profile.warmth = clamp(roundTo(profile.warmth + update.warmthDelta, 2), -1, 1)
       }
@@ -834,29 +773,13 @@ export class GroupMemoryManager {
     nowMs: number,
     protectedIds?: ReadonlySet<string>,
   ): void {
-    const cfg = this.getConfig(state.groupId)
-    const cap =
-      state.groupId === GLOBAL_MEMORY_SCOPE
-        ? Math.max(MIN_CAPACITY_FLOOR, this.config.maxGlobalMemories)
-        : Math.max(MIN_CAPACITY_FLOOR, cfg.maxActiveMemoriesPerGroup)
-    if (state.memories.length <= cap) return
-
-    const scored = state.memories.map((memory) => ({
-      memory,
-      keepScore:
-        memory.isPinned || protectedIds?.has(memory.id)
-          ? Infinity
-          : computeRetrievability(memory, nowMs, cfg.forgettingRateMultiplier) *
-              CAPACITY_RETRIEVABILITY_WEIGHT +
-            (memory.importance / IMPORTANCE_SCALE) * CAPACITY_IMPORTANCE_WEIGHT,
-    }))
-    scored.sort((a, b) => b.keepScore - a.keepScore)
-
-    const kept = scored.slice(0, cap).map((entry) => entry.memory)
-    const dropped = scored.slice(cap).map((entry) => entry.memory)
-
-    archiveMemoryNodes(state, dropped, nowMs)
-    state.memories = kept
+    enforceGroupMemoryCapacity({
+      state,
+      globalConfig: this.config,
+      groupConfig: this.getConfig(state.groupId),
+      nowMs,
+      protectedIds,
+    })
   }
 
   /**
@@ -1072,7 +995,7 @@ export class GroupMemoryManager {
     entities?: string[]
     nowMs?: number
   }): Promise<MemoryNode> {
-    const summary = clampMemoryText(params.summary, MAX_MEMORY_SUMMARY_CHARS)
+    const summary = clampMemoryText(params.summary, MEMORY_LIMITS.maxSummaryChars)
     if (!summary) {
       throw new Error('summary is required')
     }
@@ -1086,7 +1009,9 @@ export class GroupMemoryManager {
       params.participantNames ?? [],
       MEMORY_LIMITS.maxMemoryParticipants,
     )
-    const customGist = params.gist?.trim() ? clampMemoryText(params.gist, MAX_MEMORY_GIST_CHARS) : ''
+    const customGist = params.gist?.trim()
+      ? clampMemoryText(params.gist, MEMORY_LIMITS.maxGistChars)
+      : ''
     const node: MemoryNode = {
       id: `mem_${randomUUID().slice(0, 8)}`,
       groupId: params.groupId,
@@ -1144,7 +1069,7 @@ export class GroupMemoryManager {
       memory.type = patch.type
     }
     if (patch.summary !== undefined) {
-      const trimmed = clampMemoryText(patch.summary, MAX_MEMORY_SUMMARY_CHARS)
+      const trimmed = clampMemoryText(patch.summary, MEMORY_LIMITS.maxSummaryChars)
       if (trimmed) memory.summary = trimmed
     }
     if (patch.entities !== undefined) {
@@ -1161,7 +1086,7 @@ export class GroupMemoryManager {
     }
     if (patch.gist !== undefined) {
       const trimmedGist = patch.gist.trim()
-        ? clampMemoryText(patch.gist, MAX_MEMORY_GIST_CHARS)
+        ? clampMemoryText(patch.gist, MEMORY_LIMITS.maxGistChars)
         : ''
       memory.gist = trimmedGist || createHazyGist(memory.summary, memory.entities, memory.participantNames)
     }
@@ -1551,27 +1476,12 @@ export class GroupMemoryManager {
     await this.store.flushAll()
   }
 
-  /**
-   * Exports a consistent deep-cloned snapshot of the global memory workspace and all stored group workspaces.
-   */
+  /** Exports a consistent deep-cloned snapshot of the global memory workspace and all stored group workspaces. */
   async exportSnapshot(): Promise<{
     global: GroupMemoryState
     groups: Record<string, GroupMemoryState>
   }> {
-    await this.store.flushAll()
-    const [globalState, groupIds] = await Promise.all([
-      this.store.loadGlobal(),
-      this.store.listStoredGroupIds(),
-    ])
-    const groups: Record<string, GroupMemoryState> = {}
-    for (const groupId of [...groupIds].sort()) {
-      const state = await this.store.load(groupId)
-      groups[groupId] = structuredClone(state)
-    }
-    return {
-      global: structuredClone(globalState),
-      groups,
-    }
+    return exportMemorySnapshot(this.store)
   }
 
   /**
@@ -1593,118 +1503,13 @@ export class GroupMemoryManager {
     totalMemories: number
     totalProfiles: number
   }> {
-    await this.store.flushAll()
-
-    let globalMemories = 0
-    let globalProfiles = 0
-    if (snapshot.global !== undefined) {
-      const sanitizedGlobal = sanitizeGroupMemoryState(
-        snapshot.global,
-        GLOBAL_MEMORY_SCOPE,
-        '全局工作区',
-        nowMs,
-      )
-      if (sanitizedGlobal) {
-        if (mode === 'replace') {
-          const saved = await this.store.replaceState(GLOBAL_MEMORY_SCOPE, sanitizedGlobal.state, nowMs, {
-            isAlreadySanitized: true,
-          })
-          globalMemories = saved.memories.length
-          globalProfiles = Object.keys(saved.profiles).length
-        } else {
-          const currentGlobal = await this.store.loadGlobal()
-          mergeGroupWorkspaceStates(sanitizedGlobal.state, currentGlobal, {
-            targetGroupId: GLOBAL_MEMORY_SCOPE,
-            maxWorkingSize: this.config.workingBufferSize,
-            nowMs,
-          })
-          this.enforceCapacity(currentGlobal, nowMs)
-          this.store.markDirty(GLOBAL_MEMORY_SCOPE)
-          await this.store.flushGroup(GLOBAL_MEMORY_SCOPE)
-          globalMemories = currentGlobal.memories.length
-          globalProfiles = Object.keys(currentGlobal.profiles).length
-        }
-      }
-    }
-
-    const incomingGroups =
-      snapshot.groups && typeof snapshot.groups === 'object' && !Array.isArray(snapshot.groups)
-        ? snapshot.groups
-        : {}
-
-    const incomingGroupIds = new Set<string>()
-    for (const rawGroupId of Object.keys(incomingGroups)) {
-      const groupId = rawGroupId.trim()
-      if (!groupId || groupId === GLOBAL_MEMORY_SCOPE) continue
-      incomingGroupIds.add(groupId)
-    }
-
-    let groupsRemoved = 0
-    if (mode === 'replace') {
-      const existingGroupIds = await this.store.listStoredGroupIds()
-      for (const existingId of existingGroupIds) {
-        if (!incomingGroupIds.has(existingId)) {
-          const deleted = await this.store.deleteGroup(existingId)
-          if (deleted) groupsRemoved++
-        }
-      }
-    }
-
-    let groupsImported = 0
-    let totalMemories = globalMemories
-    let totalProfiles = globalProfiles
-
-    for (const groupId of [...incomingGroupIds].sort()) {
-      const sanitized = sanitizeGroupMemoryState(incomingGroups[groupId], groupId, undefined, nowMs)
-      if (!sanitized) continue
-
-      if (mode === 'replace') {
-        const saved = await this.store.replaceState(groupId, sanitized.state, nowMs, {
-          isAlreadySanitized: true,
-        })
-        groupsImported++
-        totalMemories += saved.memories.length
-        totalProfiles += Object.keys(saved.profiles).length
-      } else {
-        const existing = await this.store.load(groupId, sanitized.state.groupName)
-        const hasExistingData =
-          existing.workingBuffer.length > 0 ||
-          existing.memories.length > 0 ||
-          existing.archivedMemories.length > 0 ||
-          Object.keys(existing.profiles).length > 0 ||
-          existing.groupCulture.length > 0
-
-        if (!hasExistingData) {
-          const saved = await this.store.replaceState(groupId, sanitized.state, nowMs, {
-            isAlreadySanitized: true,
-          })
-          groupsImported++
-          totalMemories += saved.memories.length
-          totalProfiles += Object.keys(saved.profiles).length
-        } else {
-          mergeGroupWorkspaceStates(sanitized.state, existing, {
-            targetGroupId: groupId,
-            maxWorkingSize: this.getConfig(groupId).workingBufferSize,
-            nowMs,
-          })
-          this.enforceCapacity(existing, nowMs)
-          this.store.markDirty(groupId)
-          await this.store.flushGroup(groupId)
-          groupsImported++
-          totalMemories += existing.memories.length
-          totalProfiles += Object.keys(existing.profiles).length
-        }
-      }
-    }
-
-    await this.store.flushAll()
-    return {
-      globalMemories,
-      globalProfiles,
-      groupsImported,
-      groupsRemoved,
-      totalMemories,
-      totalProfiles,
-    }
+    return importMemorySnapshot({
+      store: this.store,
+      globalConfig: this.config,
+      getGroupConfig: (scopeId) => this.getConfig(scopeId),
+      snapshot,
+      mode,
+      nowMs,
+    })
   }
 }

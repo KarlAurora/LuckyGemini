@@ -16,8 +16,33 @@ import { parseLorebookJson } from '../lorebook/loader.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import { GLOBAL_MEMORY_SCOPE, type GroupMemoryState } from '../memory/types.js'
 import { normalizePersonaPreset } from '../persona/presets.js'
-import { atomicWriteFile } from '../utils/fs.js'
+import { atomicWriteFile, loadJsonFilesFromDir } from '../utils/fs.js'
+import { BYTES_PER_MB } from '../utils/math.js'
+import { formatErrorMessage } from '../utils/text.js'
 import type { GroupWorkspaceOverride, WorkspaceConfigManager } from '../workspace/config.js'
+
+const DEFAULT_PLUGIN_VERSION = '0.2.0'
+const DEFAULT_BACKUP_PREFIX = 'luckygemini-backup'
+const PRE_IMPORT_BACKUP_PREFIX = 'pre-import'
+const GZIP_MAGIC_BYTE_0 = 0x1f
+const GZIP_MAGIC_BYTE_1 = 0x8b
+const GZIP_COMPRESSION_LEVEL = 6
+const CONTENT_TYPE_GZIP = 'application/gzip'
+const CONTENT_TYPE_JSON = 'application/json; charset=utf-8'
+const MAX_ASSET_FILE_BYTES = 5 * BYTES_PER_MB
+const MAX_LOCAL_BACKUPS = 8
+const MAX_ASSET_STEM_LENGTH = 64
+const BACKUP_SUFFIX_RANDOM_BYTES = 2
+const BACKUPS_SUBDIR = 'backups'
+const PERSONAS_SUBDIR = 'personas'
+const LOREBOOKS_SUBDIR = 'lorebooks'
+const SAFE_BACKUP_FILENAME_REGEX = /^[a-zA-Z0-9._-]+\.(?:lgbackup\.json(?:\.gz)?|json(?:\.gz)?)$/
+const ASSET_JSON_EXT_REGEX = /\.json$/i
+const ASSET_STEM_INVALID_CHARS_REGEX = /[^\w\u4e00-\u9fff.-]+/g
+const ASSET_STEM_EDGE_TRIM_REGEX = /^[._]+|[._]+$/g
+const BACKUP_PREFIX_SANITIZE_REGEX = /[^a-zA-Z0-9_-]+/g
+
+const gzipAsync = promisify(gzipCallback)
 
 function readPluginPackageVersion(): string {
   try {
@@ -27,15 +52,19 @@ function readPluginPackageVersion(): string {
       return parsed.version.trim()
     }
   } catch {
-    // Fallback if package.json is unavailable in an exotic test bundle
+    // Fallback if package.json is unavailable in a standalone/test bundle.
   }
-  return '0.2.0'
+  return DEFAULT_PLUGIN_VERSION
 }
 
+/** Format identifier stamped into every LuckyGemini migration bundle. */
 export const BACKUP_FORMAT = 'luckygemini-migration-bundle' as const
+/** Current migration bundle schema version. */
 export const BACKUP_SCHEMA_VERSION = 1 as const
+/** Plugin version embedded into newly exported bundles. */
 export const PLUGIN_BACKUP_VERSION = readPluginPackageVersion()
 
+/** Ordered list of all exportable/importable migration sections. */
 export const BACKUP_SECTION_KEYS = [
   'config',
   'workspaces',
@@ -46,52 +75,15 @@ export const BACKUP_SECTION_KEYS = [
   'stickers',
 ] as const
 
+const VALID_BACKUP_SECTION_SET = new Set<string>(BACKUP_SECTION_KEYS)
+
 export type BackupSectionKey = (typeof BACKUP_SECTION_KEYS)[number]
 export type BackupImportMode = 'replace' | 'merge'
 
-export const MAX_BACKUP_UPLOAD_BYTES = 64 * 1024 * 1024
-export const MAX_BACKUP_UNCOMPRESSED_BYTES = 96 * 1024 * 1024
-
-const MAX_ASSET_FILE_BYTES = 5 * 1024 * 1024
-const MAX_LOCAL_BACKUPS = 8
-const BACKUPS_SUBDIR = 'backups'
-const PERSONAS_SUBDIR = 'personas'
-const LOREBOOKS_SUBDIR = 'lorebooks'
-const SAFE_BACKUP_FILENAME_RE = /^[a-zA-Z0-9._-]+\.(?:lgbackup\.json(?:\.gz)?|json(?:\.gz)?)$/
-const MAX_ASSET_STEM_LEN = 64
-const gzipAsync = promisify(gzipCallback)
-
-async function gunzipBoundedAsync(input: Uint8Array, maxBytes: number): Promise<Buffer> {
-  return new Promise<Buffer>((resolveBuf, reject) => {
-    const gunzip = createGunzip()
-    const chunks: Buffer[] = []
-    let total = 0
-    let settled = false
-
-    const fail = (err: Error) => {
-      if (settled) return
-      settled = true
-      gunzip.destroy()
-      reject(err)
-    }
-
-    gunzip.on('data', (chunk: Buffer) => {
-      total += chunk.byteLength
-      if (total > maxBytes) {
-        fail(new Error(`解压后体积超过上限 (${Math.round(maxBytes / 1024 / 1024)} MB)`))
-        return
-      }
-      chunks.push(chunk)
-    })
-    gunzip.once('error', (err) => fail(err instanceof Error ? err : new Error(String(err))))
-    gunzip.once('end', () => {
-      if (settled) return
-      settled = true
-      resolveBuf(Buffer.concat(chunks, total))
-    })
-    gunzip.end(input)
-  })
-}
+/** Maximum accepted raw upload size for a migration bundle (64 MiB). */
+export const MAX_BACKUP_UPLOAD_BYTES = 64 * BYTES_PER_MB
+/** Maximum allowed decompressed JSON size to defend against gzip bombs (96 MiB). */
+export const MAX_BACKUP_UNCOMPRESSED_BYTES = 96 * BYTES_PER_MB
 
 export interface BackupAssetFile {
   filename: string
@@ -234,35 +226,59 @@ export interface MigrationDeps {
   applyConfigInRuntime?: (next: Config) => void
 }
 
+interface EncodedBundlePayload {
+  bytes: Buffer
+  contentType: string
+  compressed: boolean
+}
+
+interface DecodedBundlePayload {
+  bundle: LuckyGeminiBackupBundle
+  inspection: BackupInspectionReport
+}
+
+interface ResolvedAssetDirs {
+  personasDir: string
+  lorebooksDir: string
+  isDefaultPersonasDir: boolean
+  isDefaultLorebooksDir: boolean
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
+function isGzipBuffer(bytes: Uint8Array): boolean {
+  return bytes.length >= 2 && bytes[0] === GZIP_MAGIC_BYTE_0 && bytes[1] === GZIP_MAGIC_BYTE_1
+}
+
 function sanitizeAssetFilename(rawFilename: string, fallbackPrefix: string, index: number): string {
-  const base = basename(rawFilename).replace(/\.json$/i, '')
-  const cleaned = base
-    .replace(/[^\w\u4e00-\u9fff.-]+/g, '_')
-    .replace(/^[._]+|[._]+$/g, '')
-    .slice(0, MAX_ASSET_STEM_LEN)
-  return `${cleaned || `${fallbackPrefix}_${index + 1}`}.json`
+  const baseName = basename(rawFilename).replace(ASSET_JSON_EXT_REGEX, '')
+  const cleanedStem = baseName
+    .replace(ASSET_STEM_INVALID_CHARS_REGEX, '_')
+    .replace(ASSET_STEM_EDGE_TRIM_REGEX, '')
+    .slice(0, MAX_ASSET_STEM_LENGTH)
+  return `${cleanedStem || `${fallbackPrefix}_${index + 1}`}.json`
 }
 
 function formatBackupTimestamp(nowMs: number): string {
-  const d = new Date(nowMs)
-  const pad = (n: number, len = 2) => String(n).padStart(len, '0')
-  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-${pad(d.getMilliseconds(), 3)}`
+  const date = new Date(nowMs)
+  const pad = (value: number, length = 2) => String(value).padStart(length, '0')
+  return `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}-${pad(date.getMilliseconds(), 3)}`
 }
 
+/** Builds a timestamped, collision-resistant filename for a migration bundle. */
 export function buildBackupFilename(
   options: { prefix?: string; compressed?: boolean; nowMs?: number } = {},
 ): string {
-  const prefix = (options.prefix ?? 'luckygemini-backup').replace(/[^a-zA-Z0-9_-]+/g, '-')
+  const prefix = (options.prefix ?? DEFAULT_BACKUP_PREFIX).replace(BACKUP_PREFIX_SANITIZE_REGEX, '-')
   const stamp = formatBackupTimestamp(options.nowMs ?? Date.now())
-  const suffix = randomBytes(2).toString('hex')
-  const ext = options.compressed !== false ? '.lgbackup.json.gz' : '.lgbackup.json'
-  return `${prefix}-${stamp}-${suffix}${ext}`
+  const randomSuffix = randomBytes(BACKUP_SUFFIX_RANDOM_BYTES).toString('hex')
+  const extension = options.compressed !== false ? '.lgbackup.json.gz' : '.lgbackup.json'
+  return `${prefix}-${stamp}-${randomSuffix}${extension}`
 }
 
+/** Computes the SHA-256 hex checksum of serialized migration bundle sections. */
 export function computeSectionsChecksum(sections: LuckyGeminiBackupSections): string {
   return createHash('sha256').update(JSON.stringify(sections), 'utf8').digest('hex')
 }
@@ -271,12 +287,14 @@ function computeCountsFromSections(sections: LuckyGeminiBackupSections): BackupC
   const globalMemories = sections.memories?.global?.memories?.length ?? 0
   const globalProfiles = Object.keys(sections.memories?.global?.profiles ?? {}).length
   const groupEntries = Object.values(sections.memories?.groups ?? {})
+
   let groupActiveMemories = 0
   let groupProfiles = 0
   for (const state of groupEntries) {
     groupActiveMemories += Array.isArray(state?.memories) ? state.memories.length : 0
     groupProfiles += isPlainObject(state?.profiles) ? Object.keys(state.profiles).length : 0
   }
+
   return {
     groupMemories: groupEntries.length,
     globalMemories,
@@ -298,30 +316,24 @@ function detectAvailableSections(sections: LuckyGeminiBackupSections): BackupSec
   return BACKUP_SECTION_KEYS.filter((key) => sections[key] !== undefined)
 }
 
-function sanitizeExportConfig(config: Config, includeSecrets: boolean): Config {
+function sanitizeExportConfig(config: Config, shouldIncludeSecrets: boolean): Config {
   const cloned = structuredClone(config)
-  if (!includeSecrets) {
-    if (cloned.openaiBridge) {
-      cloned.openaiBridge.apiKey = ''
-    }
-    if (cloned.bilibili) {
-      cloned.bilibili.sessdata = ''
-    }
+  if (!shouldIncludeSecrets) {
+    cloned.openaiBridge.apiKey = ''
+    cloned.bilibili.sessdata = ''
   }
   return cloned
 }
 
-function mergeConfigSection<T extends object>(
-  currentSection: T,
-  incomingSection: unknown,
-): T {
+function mergeConfigSection<T extends object>(currentSection: T, incomingSection: unknown): T {
   if (!isPlainObject(incomingSection)) return structuredClone(currentSection)
   return { ...structuredClone(currentSection), ...structuredClone(incomingSection) } as T
 }
 
 /**
  * Merges an imported config onto the current device's config, preserving local machine paths
- * (binaryPath, custom dirs) and existing secrets when omitted, then normalizes via Schemastery `Config`.
+ * (`binaryPath`, custom dirs, `ffmpegPath`) and existing secrets when omitted, then normalizes
+ * via Schemastery `Config`.
  */
 export function resolveImportedConfig(
   currentConfig: Config,
@@ -329,7 +341,7 @@ export function resolveImportedConfig(
   options: { preserveLocalPaths?: boolean } = {},
 ): Config {
   const incoming = isPlainObject(incomingConfig) ? incomingConfig : {}
-  const preserveLocalPaths = options.preserveLocalPaths !== false
+  const shouldPreserveLocalPaths = options.preserveLocalPaths !== false
 
   const mergedRaw: Record<string, unknown> = {
     agy: mergeConfigSection(currentConfig.agy, incoming.agy),
@@ -351,13 +363,14 @@ export function resolveImportedConfig(
   if (!incomingApiKey && currentConfig.openaiBridge.apiKey) {
     ;(mergedRaw.openaiBridge as Record<string, unknown>).apiKey = currentConfig.openaiBridge.apiKey
   }
-  const incomingBili = isPlainObject(incoming.bilibili) ? incoming.bilibili : undefined
-  const incomingSessdata = typeof incomingBili?.sessdata === 'string' ? incomingBili.sessdata : ''
+
+  const incomingBilibili = isPlainObject(incoming.bilibili) ? incoming.bilibili : undefined
+  const incomingSessdata = typeof incomingBilibili?.sessdata === 'string' ? incomingBilibili.sessdata : ''
   if (!incomingSessdata && currentConfig.bilibili?.sessdata) {
     ;(mergedRaw.bilibili as Record<string, unknown>).sessdata = currentConfig.bilibili.sessdata
   }
 
-  if (preserveLocalPaths) {
+  if (shouldPreserveLocalPaths) {
     const mergedAgy = mergedRaw.agy as Record<string, unknown>
     mergedAgy.binaryPath = currentConfig.agy.binaryPath
     mergedAgy.sandbox = currentConfig.agy.sandbox
@@ -380,17 +393,45 @@ export function resolveImportedConfig(
   return Config(mergedRaw as unknown as Config)
 }
 
-function isGzipBuffer(buf: Uint8Array): boolean {
-  return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b
+async function gunzipBoundedAsync(input: Uint8Array, maxBytes: number): Promise<Buffer> {
+  return new Promise<Buffer>((resolveBuf, reject) => {
+    const gunzip = createGunzip()
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    let isSettled = false
+
+    const fail = (error: Error) => {
+      if (isSettled) return
+      isSettled = true
+      gunzip.destroy()
+      reject(error)
+    }
+
+    gunzip.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.byteLength
+      if (totalBytes > maxBytes) {
+        fail(new Error(`解压后体积超过上限 (${Math.round(maxBytes / BYTES_PER_MB)} MB)`))
+        return
+      }
+      chunks.push(chunk)
+    })
+    gunzip.once('error', (error) => fail(error instanceof Error ? error : new Error(String(error))))
+    gunzip.once('end', () => {
+      if (isSettled) return
+      isSettled = true
+      resolveBuf(Buffer.concat(chunks, totalBytes))
+    })
+    gunzip.end(input)
+  })
 }
 
 function buildBundleJsonTextSinglePass(
   bundle: LuckyGeminiBackupBundle,
-  compress: boolean,
+  shouldCompress: boolean,
   precomputedSectionsJson?: string,
 ): string {
-  if (!compress || !precomputedSectionsJson) {
-    return JSON.stringify(bundle, null, compress ? 0 : 2)
+  if (!shouldCompress || !precomputedSectionsJson) {
+    return JSON.stringify(bundle, null, shouldCompress ? 0 : 2)
   }
   const envelopeWithoutSections = JSON.stringify({
     format: bundle.format,
@@ -408,20 +449,20 @@ function buildBundleJsonTextSinglePass(
  */
 export function encodeBackupBundle(
   bundle: LuckyGeminiBackupBundle,
-  compress = true,
-): { bytes: Buffer; contentType: string; compressed: boolean } {
-  const jsonText = JSON.stringify(bundle, null, compress ? 0 : 2)
+  shouldCompress = true,
+): EncodedBundlePayload {
+  const jsonText = JSON.stringify(bundle, null, shouldCompress ? 0 : 2)
   const rawBytes = Buffer.from(jsonText, 'utf8')
-  if (compress) {
+  if (shouldCompress) {
     return {
-      bytes: gzipSync(rawBytes, { level: 6 }),
-      contentType: 'application/gzip',
+      bytes: gzipSync(rawBytes, { level: GZIP_COMPRESSION_LEVEL }),
+      contentType: CONTENT_TYPE_GZIP,
       compressed: true,
     }
   }
   return {
     bytes: rawBytes,
-    contentType: 'application/json; charset=utf-8',
+    contentType: CONTENT_TYPE_JSON,
     compressed: false,
   }
 }
@@ -432,46 +473,103 @@ export function encodeBackupBundle(
  */
 export async function encodeBackupBundleAsync(
   bundle: LuckyGeminiBackupBundle,
-  compress = true,
+  shouldCompress = true,
   precomputedSectionsJson?: string,
-): Promise<{ bytes: Buffer; contentType: string; compressed: boolean }> {
-  const jsonText = buildBundleJsonTextSinglePass(bundle, compress, precomputedSectionsJson)
+): Promise<EncodedBundlePayload> {
+  const jsonText = buildBundleJsonTextSinglePass(bundle, shouldCompress, precomputedSectionsJson)
   const rawBytes = Buffer.from(jsonText, 'utf8')
-  if (compress) {
-    const compressedBytes = (await gzipAsync(rawBytes, { level: 6 })) as Buffer
+  if (shouldCompress) {
+    const compressedBytes = (await gzipAsync(rawBytes, {
+      level: GZIP_COMPRESSION_LEVEL,
+    })) as Buffer
     return {
       bytes: compressedBytes,
-      contentType: 'application/gzip',
+      contentType: CONTENT_TYPE_GZIP,
       compressed: true,
     }
   }
   return {
     bytes: rawBytes,
-    contentType: 'application/json; charset=utf-8',
+    contentType: CONTENT_TYPE_JSON,
     compressed: false,
   }
 }
 
-function parseAndValidateBundleJsonText(
-  jsonText: string,
-  meta: { compressed: boolean; sizeBytes: number },
-): {
-  bundle: LuckyGeminiBackupBundle
-  inspection: BackupInspectionReport
-} {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(jsonText)
-  } catch {
-    throw new Error('无法解析迁移包 JSON：文件格式不正确或已截断')
+function hasEmbeddedConfigSecrets(sections: LuckyGeminiBackupSections): boolean {
+  if (!isPlainObject(sections.config)) return false
+  const bridgeApiKey = isPlainObject(sections.config.openaiBridge)
+    ? sections.config.openaiBridge.apiKey
+    : undefined
+  const bilibiliSessdata = isPlainObject(sections.config.bilibili)
+    ? sections.config.bilibili.sessdata
+    : undefined
+  return (
+    (typeof bridgeApiKey === 'string' && bridgeApiKey.trim().length > 0) ||
+    (typeof bilibiliSessdata === 'string' && bilibiliSessdata.trim().length > 0)
+  )
+}
+
+function collectRiskyHostConfigFields(sections: LuckyGeminiBackupSections): string[] {
+  if (!isPlainObject(sections.config)) return []
+
+  const importedAgy = isPlainObject(sections.config.agy) ? sections.config.agy : undefined
+  const importedBilibili = isPlainObject(sections.config.bilibili)
+    ? sections.config.bilibili
+    : undefined
+  const riskyFields: string[] = []
+
+  if (importedAgy?.sandbox === false) riskyFields.push('agy.sandbox=false')
+  if (importedAgy?.denyDangerousTools === false) riskyFields.push('agy.denyDangerousTools=false')
+  if (Array.isArray(importedAgy?.extraArgs) && importedAgy.extraArgs.length > 0) {
+    riskyFields.push('agy.extraArgs')
   }
-  return validateParsedBundleObject(parsed, meta)
+  if (
+    typeof importedAgy?.binaryPath === 'string' &&
+    importedAgy.binaryPath.trim() &&
+    importedAgy.binaryPath.trim() !== 'agy'
+  ) {
+    riskyFields.push('agy.binaryPath')
+  }
+  if (typeof importedBilibili?.ffmpegPath === 'string' && importedBilibili.ffmpegPath.trim()) {
+    riskyFields.push('bilibili.ffmpegPath')
+  }
+
+  return riskyFields
+}
+
+function collectBundleWarnings(params: {
+  sections: LuckyGeminiBackupSections
+  pluginVersion: string
+  providedChecksum: string
+  hasSecrets: boolean
+}): string[] {
+  const warnings: string[] = []
+  if (!params.providedChecksum) {
+    warnings.push('迁移包未附带校验和字段，已跳过哈希校验。')
+  }
+  if (params.pluginVersion !== PLUGIN_BACKUP_VERSION && params.pluginVersion !== 'unknown') {
+    warnings.push(
+      `该迁移包由 LuckyGemini v${params.pluginVersion} 导出，导入时将自动兼容当前版本配置项。`,
+    )
+  }
+  if (params.hasSecrets) {
+    warnings.push('该迁移包包含敏感凭据（OpenAI 桥接 API Key / B 站 SESSDATA），请妥善保管备份文件。')
+  }
+
+  const riskyFields = collectRiskyHostConfigFields(params.sections)
+  if (riskyFields.length > 0) {
+    warnings.push(
+      `安全提示：该迁移包包含本机执行/沙箱相关配置项（${riskyFields.join('、')}）；建议保持勾选「保留本机环境路径与安全边界」以防止覆盖本机安全设置。`,
+    )
+  }
+
+  return warnings
 }
 
 function validateParsedBundleObject(
   parsed: unknown,
-  meta: { compressed: boolean; sizeBytes: number },
-): { bundle: LuckyGeminiBackupBundle; inspection: BackupInspectionReport } {
+  meta: { isCompressed: boolean; sizeBytes: number },
+): DecodedBundlePayload {
   if (!isPlainObject(parsed)) {
     throw new Error('迁移包根节点必须为 JSON 对象')
   }
@@ -479,7 +577,9 @@ function validateParsedBundleObject(
     throw new Error('无法识别的迁移包格式：请上传由 LuckyGemini 导出的迁移包文件')
   }
   if (parsed.version !== BACKUP_SCHEMA_VERSION) {
-    throw new Error(`不支持的迁移包版本: ${String(parsed.version)}（当前仅支持 v${BACKUP_SCHEMA_VERSION}）`)
+    throw new Error(
+      `不支持的迁移包版本: ${String(parsed.version)}（当前仅支持 v${BACKUP_SCHEMA_VERSION}）`,
+    )
   }
   if (!isPlainObject(parsed.sections)) {
     throw new Error('迁移包缺少有效的 sections 数据段')
@@ -488,8 +588,8 @@ function validateParsedBundleObject(
   const sections = parsed.sections as LuckyGeminiBackupSections
   const expectedChecksum = computeSectionsChecksum(sections)
   const providedChecksum = typeof parsed.checksum === 'string' ? parsed.checksum.trim() : ''
-  const checksumValid = !providedChecksum || providedChecksum === expectedChecksum
-  if (!checksumValid) {
+  const isChecksumValid = !providedChecksum || providedChecksum === expectedChecksum
+  if (!isChecksumValid) {
     throw new Error('迁移包完整性校验失败（SHA-256 校验和不匹配，文件可能已损坏或被篡改）')
   }
 
@@ -509,56 +609,14 @@ function validateParsedBundleObject(
       ? parsed.pluginVersion.trim()
       : 'unknown'
 
-  const includesSecrets = Boolean(
-    rawMeta.includesSecrets ||
-      (isPlainObject(sections.config) &&
-        isPlainObject(sections.config.openaiBridge) &&
-        typeof sections.config.openaiBridge.apiKey === 'string' &&
-        sections.config.openaiBridge.apiKey.trim().length > 0) ||
-      (isPlainObject(sections.config) &&
-        isPlainObject(sections.config.bilibili) &&
-        typeof sections.config.bilibili.sessdata === 'string' &&
-        sections.config.bilibili.sessdata.trim().length > 0),
-  )
-  const includesStickers = Boolean(
-    Array.isArray(sections.stickers) && sections.stickers.length > 0,
-  )
-
-  const warnings: string[] = []
-  if (!providedChecksum) {
-    warnings.push('迁移包未附带校验和字段，已跳过哈希校验。')
-  }
-  if (pluginVersion !== PLUGIN_BACKUP_VERSION && pluginVersion !== 'unknown') {
-    warnings.push(`该迁移包由 LuckyGemini v${pluginVersion} 导出，导入时将自动兼容当前版本配置项。`)
-  }
-  if (includesSecrets) {
-    warnings.push('该迁移包包含敏感凭据（OpenAI 桥接 API Key / B 站 SESSDATA），请妥善保管备份文件。')
-  }
-  if (isPlainObject(sections.config)) {
-    const importedAgy = isPlainObject(sections.config.agy) ? sections.config.agy : undefined
-    const importedBili = isPlainObject(sections.config.bilibili) ? sections.config.bilibili : undefined
-    const riskyFields: string[] = []
-    if (importedAgy?.sandbox === false) riskyFields.push('agy.sandbox=false')
-    if (importedAgy?.denyDangerousTools === false) riskyFields.push('agy.denyDangerousTools=false')
-    if (Array.isArray(importedAgy?.extraArgs) && importedAgy.extraArgs.length > 0) {
-      riskyFields.push('agy.extraArgs')
-    }
-    if (
-      typeof importedAgy?.binaryPath === 'string' &&
-      importedAgy.binaryPath.trim() &&
-      importedAgy.binaryPath.trim() !== 'agy'
-    ) {
-      riskyFields.push('agy.binaryPath')
-    }
-    if (typeof importedBili?.ffmpegPath === 'string' && importedBili.ffmpegPath.trim()) {
-      riskyFields.push('bilibili.ffmpegPath')
-    }
-    if (riskyFields.length > 0) {
-      warnings.push(
-        `安全提示：该迁移包包含本机执行/沙箱相关配置项（${riskyFields.join('、')}）；建议保持勾选「保留本机环境路径与安全边界」以防止覆盖本机安全设置。`,
-      )
-    }
-  }
+  const hasSecrets = Boolean(rawMeta.includesSecrets || hasEmbeddedConfigSecrets(sections))
+  const hasStickers = Boolean(Array.isArray(sections.stickers) && sections.stickers.length > 0)
+  const warnings = collectBundleWarnings({
+    sections,
+    pluginVersion,
+    providedChecksum,
+    hasSecrets,
+  })
 
   const bundle: LuckyGeminiBackupBundle = {
     format: BACKUP_FORMAT,
@@ -567,8 +625,8 @@ function validateParsedBundleObject(
     pluginVersion,
     checksum: providedChecksum || expectedChecksum,
     meta: {
-      includesSecrets,
-      includesStickers,
+      includesSecrets: hasSecrets,
+      includesStickers: hasStickers,
       sections: availableSections,
       counts,
     },
@@ -580,11 +638,11 @@ function validateParsedBundleObject(
     version: BACKUP_SCHEMA_VERSION,
     exportedAt,
     pluginVersion,
-    compressed: meta.compressed,
+    compressed: meta.isCompressed,
     sizeBytes: meta.sizeBytes,
-    checksumValid,
-    includesSecrets,
-    includesStickers,
+    checksumValid: isChecksumValid,
+    includesSecrets: hasSecrets,
+    includesStickers: hasStickers,
     availableSections,
     counts,
     warnings,
@@ -593,44 +651,58 @@ function validateParsedBundleObject(
   return { bundle, inspection }
 }
 
-/**
- * Decodes and validates an uploaded migration bundle synchronously (supports `.lgbackup.json.gz` and `.json`).
- */
-export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | string): {
-  bundle: LuckyGeminiBackupBundle
-  inspection: BackupInspectionReport
+function parseAndValidateBundleJsonText(
+  jsonText: string,
+  meta: { isCompressed: boolean; sizeBytes: number },
+): DecodedBundlePayload {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(jsonText)
+  } catch {
+    throw new Error('无法解析迁移包 JSON：文件格式不正确或已截断')
+  }
+  return validateParsedBundleObject(parsed, meta)
+}
+
+function prepareBundleInputBytes(rawInput: Uint8Array | Buffer | string): {
+  inputBytes: Buffer
+  isCompressed: boolean
 } {
   const inputBytes =
     typeof rawInput === 'string' ? Buffer.from(rawInput, 'utf8') : Buffer.from(rawInput)
-
   if (inputBytes.length === 0) {
     throw new Error('迁移包内容为空')
   }
   if (inputBytes.length > MAX_BACKUP_UPLOAD_BYTES) {
-    throw new Error(`迁移包体积超过上限 (${Math.round(MAX_BACKUP_UPLOAD_BYTES / 1024 / 1024)} MB)`)
+    throw new Error(`迁移包体积超过上限 (${Math.round(MAX_BACKUP_UPLOAD_BYTES / BYTES_PER_MB)} MB)`)
   }
+  return { inputBytes, isCompressed: isGzipBuffer(inputBytes) }
+}
 
-  const compressed = isGzipBuffer(inputBytes)
+/**
+ * Decodes and validates an uploaded migration bundle synchronously (supports `.lgbackup.json.gz` and `.json`).
+ */
+export function decodeAndValidateBackupBundle(
+  rawInput: Uint8Array | Buffer | string,
+): DecodedBundlePayload {
+  const { inputBytes, isCompressed } = prepareBundleInputBytes(rawInput)
   let jsonText: string
-  if (compressed) {
+
+  if (isCompressed) {
     try {
       const decompressed = gunzipSync(inputBytes, {
         maxOutputLength: MAX_BACKUP_UNCOMPRESSED_BYTES,
       })
       jsonText = decompressed.toString('utf8')
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      throw new Error(`迁移包解压失败（可能文件已损坏或超出体积上限）：${msg}`)
+      throw new Error(`迁移包解压失败（可能文件已损坏或超出体积上限）：${formatErrorMessage(error)}`)
     }
   } else {
-    if (inputBytes.length > MAX_BACKUP_UNCOMPRESSED_BYTES) {
-      throw new Error('迁移包体积超过上限')
-    }
     jsonText = inputBytes.toString('utf8')
   }
 
   return parseAndValidateBundleJsonText(jsonText, {
-    compressed,
+    isCompressed,
     sizeBytes: inputBytes.length,
   })
 }
@@ -640,65 +712,45 @@ export function decodeAndValidateBackupBundle(rawInput: Uint8Array | Buffer | st
  */
 export async function decodeAndValidateBackupBundleAsync(
   rawInput: Uint8Array | Buffer | string,
-): Promise<{
-  bundle: LuckyGeminiBackupBundle
-  inspection: BackupInspectionReport
-}> {
-  const inputBytes =
-    typeof rawInput === 'string' ? Buffer.from(rawInput, 'utf8') : Buffer.from(rawInput)
-
-  if (inputBytes.length === 0) {
-    throw new Error('迁移包内容为空')
-  }
-  if (inputBytes.length > MAX_BACKUP_UPLOAD_BYTES) {
-    throw new Error(`迁移包体积超过上限 (${Math.round(MAX_BACKUP_UPLOAD_BYTES / 1024 / 1024)} MB)`)
-  }
-
-  const compressed = isGzipBuffer(inputBytes)
+): Promise<DecodedBundlePayload> {
+  const { inputBytes, isCompressed } = prepareBundleInputBytes(rawInput)
   let jsonText: string
-  if (compressed) {
+
+  if (isCompressed) {
     try {
       const decompressed = await gunzipBoundedAsync(inputBytes, MAX_BACKUP_UNCOMPRESSED_BYTES)
       jsonText = decompressed.toString('utf8')
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      throw new Error(`迁移包解压失败（可能文件已损坏或超出体积上限）：${msg}`)
+      throw new Error(`迁移包解压失败（可能文件已损坏或超出体积上限）：${formatErrorMessage(error)}`)
     }
   } else {
-    if (inputBytes.length > MAX_BACKUP_UNCOMPRESSED_BYTES) {
-      throw new Error('迁移包体积超过上限')
-    }
     jsonText = inputBytes.toString('utf8')
   }
 
   return parseAndValidateBundleJsonText(jsonText, {
-    compressed,
+    isCompressed,
     sizeBytes: inputBytes.length,
   })
 }
 
 async function readJsonAssetsFromDir(dir: string): Promise<BackupAssetFile[]> {
-  let entries: string[]
-  try {
-    entries = await readdir(dir)
-  } catch {
-    return []
-  }
+  return loadJsonFilesFromDir<BackupAssetFile>(
+    dir,
+    (content, _fallbackId, filePath) => ({ filename: basename(filePath), content }),
+    { maxBytes: MAX_ASSET_FILE_BYTES },
+  )
+}
 
-  const files: BackupAssetFile[] = []
-  for (const entry of entries.sort()) {
-    if (extname(entry).toLowerCase() !== '.json') continue
-    const filePath = join(dir, entry)
-    try {
-      const info = await stat(filePath)
-      if (!info.isFile() || info.size > MAX_ASSET_FILE_BYTES) continue
-      const content = JSON.parse(await readFile(filePath, 'utf8')) as unknown
-      files.push({ filename: entry, content })
-    } catch {
-      // Skip malformed JSON files
+async function pruneStaleManagedAssets(dir: string, writtenFilenames: Set<string>): Promise<void> {
+  try {
+    const existing = await readdir(dir)
+    for (const file of existing) {
+      if (extname(file).toLowerCase() !== '.json' || writtenFilenames.has(file)) continue
+      await rm(join(dir, file), { force: true }).catch(() => {})
     }
+  } catch {
+    // Ignore directory read errors during best-effort cleanup.
   }
-  return files
 }
 
 async function writeJsonAssetsToDir(params: {
@@ -714,13 +766,13 @@ async function writeJsonAssetsToDir(params: {
   const writtenFilenames = new Set<string>()
   let writtenCount = 0
 
-  for (let i = 0; i < params.assets.length; i++) {
-    const asset = params.assets[i]
+  for (let index = 0; index < params.assets.length; index++) {
+    const asset = params.assets[index]
     if (!asset || typeof asset.filename !== 'string' || asset.content === undefined) {
       continue
     }
-    const safeName = sanitizeAssetFilename(asset.filename, params.fallbackPrefix, i)
-    const stem = safeName.replace(/\.json$/i, '')
+    const safeName = sanitizeAssetFilename(asset.filename, params.fallbackPrefix, index)
+    const stem = safeName.replace(ASSET_JSON_EXT_REGEX, '')
     if (!params.validate(asset.content, stem)) {
       params.warnings.push(`跳过格式无效的资产文件：${safeName}`)
       continue
@@ -732,28 +784,13 @@ async function writeJsonAssetsToDir(params: {
 
   // Only prune obsolete JSON assets when operating in replace mode inside LuckyGemini's own managed dir.
   if (params.mode === 'replace' && params.isManagedDefaultDir) {
-    try {
-      const existing = await readdir(params.dir)
-      for (const file of existing) {
-        if (extname(file).toLowerCase() !== '.json') continue
-        if (!writtenFilenames.has(file)) {
-          await rm(join(params.dir, file), { force: true }).catch(() => {})
-        }
-      }
-    } catch {
-      // Ignore cleanup errors
-    }
+    await pruneStaleManagedAssets(params.dir, writtenFilenames)
   }
 
   return writtenCount
 }
 
-async function resolveAssetDirs(deps: MigrationDeps): Promise<{
-  personasDir: string
-  lorebooksDir: string
-  isDefaultPersonasDir: boolean
-  isDefaultLorebooksDir: boolean
-}> {
+async function resolveAssetDirs(deps: MigrationDeps): Promise<ResolvedAssetDirs> {
   const dataDir = await deps.getDataDir()
   const configuredPersonas = deps.runtime.config.persona.presetsDir.trim()
   const configuredLorebooks = deps.runtime.config.lorebook.lorebooksDir.trim()
@@ -767,50 +804,21 @@ async function resolveAssetDirs(deps: MigrationDeps): Promise<{
 
 async function getBackupsDir(deps: MigrationDeps): Promise<string> {
   const dataDir = await deps.getDataDir()
-  const dir = join(dataDir, BACKUPS_SUBDIR)
-  await mkdir(dir, { recursive: true })
-  return dir
+  const backupsDir = join(dataDir, BACKUPS_SUBDIR)
+  await mkdir(backupsDir, { recursive: true })
+  return backupsDir
 }
 
 function assertSafeBackupFilename(filename: string): string {
-  const clean = basename(filename.trim())
-  if (!clean || clean !== filename.trim() || !SAFE_BACKUP_FILENAME_RE.test(clean)) {
+  const trimmed = filename.trim()
+  const cleanName = basename(trimmed)
+  if (!cleanName || cleanName !== trimmed || !SAFE_BACKUP_FILENAME_REGEX.test(cleanName)) {
     throw new Error('非法的备份文件名')
   }
-  return clean
+  return cleanName
 }
 
-async function pruneOldLocalBackups(backupsDir: string): Promise<void> {
-  try {
-    const entries = await readdir(backupsDir)
-    const infos: Array<{ filename: string; mtimeMs: number }> = []
-    for (const file of entries) {
-      if (!SAFE_BACKUP_FILENAME_RE.test(file)) continue
-      try {
-        const fileStat = await stat(join(backupsDir, file))
-        if (fileStat.isFile()) {
-          infos.push({ filename: file, mtimeMs: fileStat.mtimeMs })
-        }
-      } catch {
-        // Skip unreadable entry
-      }
-    }
-    infos.sort((a, b) => b.mtimeMs - a.mtimeMs)
-    const toDelete = infos.slice(MAX_LOCAL_BACKUPS)
-    await Promise.all(
-      toDelete.map((item) => rm(join(backupsDir, item.filename), { force: true }).catch(() => {})),
-    )
-  } catch {
-    // Ignore prune errors
-  }
-}
-
-/**
- * Lists locally saved backup snapshots under `<dataDir>/backups/` sorted newest first.
- */
-export async function listLocalBackups(deps: MigrationDeps): Promise<LocalBackupFileInfo[]> {
-  const dataDir = await deps.getDataDir()
-  const backupsDir = join(dataDir, BACKUPS_SUBDIR)
+async function listBackupFileEntries(backupsDir: string): Promise<LocalBackupFileInfo[]> {
   let entries: string[]
   try {
     entries = await readdir(backupsDir)
@@ -819,22 +827,38 @@ export async function listLocalBackups(deps: MigrationDeps): Promise<LocalBackup
   }
 
   const items: LocalBackupFileInfo[] = []
-  for (const file of entries) {
-    if (!SAFE_BACKUP_FILENAME_RE.test(file)) continue
+  for (const filename of entries) {
+    if (!SAFE_BACKUP_FILENAME_REGEX.test(filename)) continue
     try {
-      const info = await stat(join(backupsDir, file))
-      if (!info.isFile()) continue
+      const fileStats = await stat(join(backupsDir, filename))
+      if (!fileStats.isFile()) continue
       items.push({
-        filename: file,
-        sizeBytes: info.size,
-        modifiedAt: Math.round(info.mtimeMs),
-        compressed: file.endsWith('.gz'),
+        filename,
+        sizeBytes: fileStats.size,
+        modifiedAt: Math.round(fileStats.mtimeMs),
+        compressed: filename.endsWith('.gz'),
       })
     } catch {
-      // Ignore vanished file
+      // Ignore vanished or unreadable entry.
     }
   }
   return items.sort((a, b) => b.modifiedAt - a.modifiedAt)
+}
+
+async function pruneOldLocalBackups(backupsDir: string): Promise<void> {
+  const entries = await listBackupFileEntries(backupsDir)
+  const obsoleteBackups = entries.slice(MAX_LOCAL_BACKUPS)
+  await Promise.all(
+    obsoleteBackups.map((item) => rm(join(backupsDir, item.filename), { force: true }).catch(() => {})),
+  )
+}
+
+/**
+ * Lists locally saved backup snapshots under `<dataDir>/backups/` sorted newest first.
+ */
+export async function listLocalBackups(deps: MigrationDeps): Promise<LocalBackupFileInfo[]> {
+  const dataDir = await deps.getDataDir()
+  return listBackupFileEntries(join(dataDir, BACKUPS_SUBDIR))
 }
 
 /**
@@ -855,7 +879,7 @@ export async function readLocalBackupFile(
   return {
     filename: safeName,
     bytes,
-    contentType: safeName.endsWith('.gz') ? 'application/gzip' : 'application/json; charset=utf-8',
+    contentType: safeName.endsWith('.gz') ? CONTENT_TYPE_GZIP : CONTENT_TYPE_JSON,
   }
 }
 
@@ -863,16 +887,17 @@ export async function readLocalBackupFile(
  * Computes a live summary of exportable config/memory/asset counts plus available local backup snapshots.
  */
 export async function getMigrationSummary(deps: MigrationDeps): Promise<MigrationSummary> {
-  const [globalState, groupSummaries, stickersList, dirs, localBackups, wsSnapshot] = await Promise.all([
-    deps.memory.getGlobalState(),
-    deps.memory.listGroupSummaries(),
-    deps.stickers.list(),
-    resolveAssetDirs(deps),
-    listLocalBackups(deps),
-    deps.workspaces
-      ? deps.workspaces.exportRuntimeSnapshot()
-      : Promise.resolve({ version: 1 as const, groups: {}, scopeAliases: {} }),
-  ])
+  const [globalState, groupSummaries, stickersList, dirs, localBackups, workspaceSnapshot] =
+    await Promise.all([
+      deps.memory.getGlobalState(),
+      deps.memory.listGroupSummaries(),
+      deps.stickers.list(),
+      resolveAssetDirs(deps),
+      listLocalBackups(deps),
+      deps.workspaces
+        ? deps.workspaces.exportRuntimeSnapshot()
+        : Promise.resolve({ version: 1 as const, groups: {}, scopeAliases: {} }),
+    ])
 
   const [personaFiles, lorebookFiles] = await Promise.all([
     readJsonAssetsFromDir(dirs.personasDir),
@@ -892,8 +917,8 @@ export async function getMigrationSummary(deps: MigrationDeps): Promise<Migratio
       globalMemories: globalState.memories.length,
       totalActiveMemories,
       totalProfiles,
-      workspaceOverrides: Object.keys(wsSnapshot.groups).length,
-      scopeAliases: Object.keys(wsSnapshot.scopeAliases).length,
+      workspaceOverrides: Object.keys(workspaceSnapshot.groups).length,
+      scopeAliases: Object.keys(workspaceSnapshot.scopeAliases).length,
       personaFiles: personaFiles.length,
       lorebookFiles: lorebookFiles.length,
       stickers: stickersList.length,
@@ -902,56 +927,34 @@ export async function getMigrationSummary(deps: MigrationDeps): Promise<Migratio
   }
 }
 
-/**
- * Exports all selected LuckyGemini configuration, workspace overrides, global & group memories,
- * affect states, persona/lorebook asset files, and stickers into a single verifiable migration bundle.
- */
-export async function exportMigrationBundle(
+async function collectExportSections(
   deps: MigrationDeps,
-  options: BackupExportOptions = {},
-): Promise<{
-  bundle: LuckyGeminiBackupBundle
-  filename: string
-  bytes: Buffer
-  contentType: string
-  compressed: boolean
-}> {
-  const includeSecrets = Boolean(options.includeSecrets)
-  const includeStickers = options.includeStickers !== false
-  const compress = options.compress !== false
-
-  const requestedSections = new Set<BackupSectionKey>(
-    options.sections?.length
-      ? options.sections.filter((key): key is BackupSectionKey =>
-          (BACKUP_SECTION_KEYS as readonly string[]).includes(key),
-        )
-      : BACKUP_SECTION_KEYS,
-  )
-  if (!includeStickers) {
-    requestedSections.delete('stickers')
-  }
-
+  requestedSections: Set<BackupSectionKey>,
+  shouldIncludeSecrets: boolean,
+): Promise<LuckyGeminiBackupSections> {
   const sections: LuckyGeminiBackupSections = {}
   const dirs = await resolveAssetDirs(deps)
 
   if (requestedSections.has('config')) {
-    sections.config = sanitizeExportConfig(deps.runtime.config, includeSecrets)
+    sections.config = sanitizeExportConfig(deps.runtime.config, shouldIncludeSecrets)
   }
 
   if (requestedSections.has('workspaces') && deps.workspaces) {
-    const ws = await deps.workspaces.exportRuntimeSnapshot()
+    const snapshot = await deps.workspaces.exportRuntimeSnapshot()
     sections.workspaces = {
       version: 1,
-      groups: ws.groups,
-      ...(Object.keys(ws.scopeAliases).length > 0 ? { scopeAliases: ws.scopeAliases } : {}),
+      groups: snapshot.groups,
+      ...(Object.keys(snapshot.scopeAliases).length > 0
+        ? { scopeAliases: snapshot.scopeAliases }
+        : {}),
     }
   }
 
   if (requestedSections.has('memories')) {
-    const mem = await deps.memory.exportSnapshot()
+    const snapshot = await deps.memory.exportSnapshot()
     sections.memories = {
-      global: mem.global,
-      groups: mem.groups,
+      global: snapshot.global,
+      groups: snapshot.groups,
     }
   }
 
@@ -971,11 +974,43 @@ export async function exportMigrationBundle(
     sections.stickers = await deps.stickers.exportSnapshot()
   }
 
+  return sections
+}
+
+/**
+ * Exports all selected LuckyGemini configuration, workspace overrides, global & group memories,
+ * affect states, persona/lorebook asset files, and stickers into a single verifiable migration bundle.
+ */
+export async function exportMigrationBundle(
+  deps: MigrationDeps,
+  options: BackupExportOptions = {},
+): Promise<{
+  bundle: LuckyGeminiBackupBundle
+  filename: string
+  bytes: Buffer
+  contentType: string
+  compressed: boolean
+}> {
+  const shouldIncludeSecrets = Boolean(options.includeSecrets)
+  const shouldIncludeStickers = options.includeStickers !== false
+  const shouldCompress = options.compress !== false
+
+  const requestedSections = new Set<BackupSectionKey>(
+    options.sections?.length
+      ? options.sections.filter((key): key is BackupSectionKey => VALID_BACKUP_SECTION_SET.has(key))
+      : BACKUP_SECTION_KEYS,
+  )
+  if (!shouldIncludeStickers) {
+    requestedSections.delete('stickers')
+  }
+
+  const sections = await collectExportSections(deps, requestedSections, shouldIncludeSecrets)
   const nowMs = Date.now()
   const counts = computeCountsFromSections(sections)
   const availableSections = detectAvailableSections(sections)
   const sectionsJson = JSON.stringify(sections)
   const checksum = createHash('sha256').update(sectionsJson, 'utf8').digest('hex')
+
   const bundle: LuckyGeminiBackupBundle = {
     format: BACKUP_FORMAT,
     version: BACKUP_SCHEMA_VERSION,
@@ -983,7 +1018,7 @@ export async function exportMigrationBundle(
     pluginVersion: PLUGIN_BACKUP_VERSION,
     checksum,
     meta: {
-      includesSecrets: includeSecrets,
+      includesSecrets: shouldIncludeSecrets,
       includesStickers: Boolean(sections.stickers && sections.stickers.length > 0),
       sections: availableSections,
       counts,
@@ -991,7 +1026,7 @@ export async function exportMigrationBundle(
     sections,
   }
 
-  const encoded = await encodeBackupBundleAsync(bundle, compress, sectionsJson)
+  const encoded = await encodeBackupBundleAsync(bundle, shouldCompress, sectionsJson)
   const filename = buildBackupFilename({ compressed: encoded.compressed, nowMs })
   return {
     bundle,
@@ -1020,7 +1055,7 @@ export async function saveLocalBackupSnapshot(
     compress: options.compress !== false,
   })
   const filename = buildBackupFilename({
-    prefix: options.prefix ?? 'luckygemini-backup',
+    prefix: options.prefix ?? DEFAULT_BACKUP_PREFIX,
     compressed: exported.compressed,
     nowMs: exported.bundle.exportedAt,
   })
@@ -1036,58 +1071,8 @@ export async function saveLocalBackupSnapshot(
   }
 }
 
-/**
- * Imports a validated migration bundle into the current LuckyGemini instance.
- * Automatically captures a local pre-import rollback backup, applies all selected sections atomically,
- * reloads assets and caches, and returns the normalized `appliedConfig` so the WebUI can persist it via `config.save`.
- */
-export async function importMigrationBundle(
-  deps: MigrationDeps,
-  rawInput: Uint8Array | Buffer | string | LuckyGeminiBackupBundle,
-  options: BackupImportOptions = {},
-): Promise<BackupImportResult> {
-  const { bundle, inspection } =
-    typeof rawInput === 'string' || rawInput instanceof Uint8Array
-      ? await decodeAndValidateBackupBundleAsync(rawInput)
-      : validateParsedBundleObject(rawInput, {
-          compressed: false,
-          sizeBytes: Buffer.byteLength(JSON.stringify(rawInput), 'utf8'),
-        })
-
-  const mode: BackupImportMode = options.mode === 'merge' ? 'merge' : 'replace'
-  const preserveLocalPaths = options.preserveLocalPaths !== false
-  const createAutoBackup = options.createAutoBackup !== false
-
-  const selectedSet = new Set<BackupSectionKey>(
-    options.sections?.length
-      ? options.sections.filter((key) => inspection.availableSections.includes(key))
-      : inspection.availableSections,
-  )
-
-  if (selectedSet.size === 0) {
-    throw new Error('未选择任何迁移包中存在的有效数据项')
-  }
-
-  const warnings: string[] = [...inspection.warnings]
-  let autoBackupFilename: string | undefined
-
-  if (createAutoBackup) {
-    try {
-      const autoSnap = await saveLocalBackupSnapshot(deps, {
-        prefix: 'pre-import',
-        includeSecrets: false,
-        includeStickers: selectedSet.has('stickers'),
-        compress: true,
-      })
-      autoBackupFilename = autoSnap.filename
-    } catch (error) {
-      warnings.push(
-        `导入前自动快照创建失败（已继续导入）：${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
-  }
-
-  const summary: BackupImportResult['summary'] = {
+function createEmptyImportSummary(): BackupImportResult['summary'] {
+  return {
     configUpdated: false,
     workspaceGroups: 0,
     workspaceAliases: 0,
@@ -1104,66 +1089,121 @@ export async function importMigrationBundle(
     stickersDeduplicated: 0,
     stickersSkipped: 0,
   }
+}
 
+async function createPreImportAutoBackup(
+  deps: MigrationDeps,
+  selectedSections: Set<BackupSectionKey>,
+  warnings: string[],
+): Promise<string | undefined> {
+  try {
+    const autoSnapshot = await saveLocalBackupSnapshot(deps, {
+      prefix: PRE_IMPORT_BACKUP_PREFIX,
+      includeSecrets: false,
+      includeStickers: selectedSections.has('stickers'),
+      compress: true,
+    })
+    return autoSnapshot.filename
+  } catch (error) {
+    warnings.push(`导入前自动快照创建失败（已继续导入）：${formatErrorMessage(error)}`)
+    return undefined
+  }
+}
+
+function applyImportedConfig(
+  deps: MigrationDeps,
+  incomingConfig: Partial<Config>,
+  shouldPreserveLocalPaths: boolean,
+): Config {
+  const appliedConfig = resolveImportedConfig(deps.runtime.config, incomingConfig, {
+    preserveLocalPaths: shouldPreserveLocalPaths,
+  })
+  if (deps.applyConfigInRuntime) {
+    deps.applyConfigInRuntime(appliedConfig)
+  } else {
+    deps.runtime.config = appliedConfig
+    deps.workspaces?.updateGlobalConfig(appliedConfig)
+    deps.presence?.updateConfig(appliedConfig.presence)
+    deps.affect?.updateConfig(appliedConfig.affect)
+    deps.memory.updateConfig(appliedConfig.memory)
+  }
+  return appliedConfig
+}
+
+function isValidLorebookAsset(content: unknown, stem: string): boolean {
+  try {
+    parseLorebookJson(content, stem)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function applyImportedSections(params: {
+  deps: MigrationDeps
+  bundle: LuckyGeminiBackupBundle
+  selectedSections: Set<BackupSectionKey>
+  mode: BackupImportMode
+  shouldPreserveLocalPaths: boolean
+  warnings: string[]
+}): Promise<{
+  appliedSections: BackupSectionKey[]
+  appliedConfig?: Config
+  summary: BackupImportResult['summary']
+}> {
+  const { deps, bundle, selectedSections, mode, shouldPreserveLocalPaths, warnings } = params
+  const summary = createEmptyImportSummary()
   const appliedSections: BackupSectionKey[] = []
   let appliedConfig: Config | undefined
 
-  // 1. Config normalization (must happen before resolving asset dirs if preserveLocalPaths=false)
-  if (selectedSet.has('config') && bundle.sections.config) {
-    appliedConfig = resolveImportedConfig(deps.runtime.config, bundle.sections.config, {
-      preserveLocalPaths,
-    })
-    if (deps.applyConfigInRuntime) {
-      deps.applyConfigInRuntime(appliedConfig)
-    } else {
-      deps.runtime.config = appliedConfig
-      deps.workspaces?.updateGlobalConfig(appliedConfig)
-      deps.presence?.updateConfig(appliedConfig.presence)
-      deps.affect?.updateConfig(appliedConfig.affect)
-      deps.memory.updateConfig(appliedConfig.memory)
-    }
+  // 1. Config normalization must run before resolving asset directories when preserveLocalPaths=false.
+  if (selectedSections.has('config') && bundle.sections.config) {
+    appliedConfig = applyImportedConfig(deps, bundle.sections.config, shouldPreserveLocalPaths)
     summary.configUpdated = true
     appliedSections.push('config')
   }
 
-  // 2. Runtime workspace overrides & cross-platform scope aliases
-  if (selectedSet.has('workspaces') && bundle.sections.workspaces && deps.workspaces) {
-    const wsResult = await deps.workspaces.importRuntimeSnapshot(bundle.sections.workspaces, mode)
-    summary.workspaceGroups = wsResult.groupsImported
-    summary.workspaceAliases = wsResult.aliasesImported
+  // 2. Runtime workspace overrides & cross-platform scope aliases.
+  if (selectedSections.has('workspaces') && bundle.sections.workspaces && deps.workspaces) {
+    const workspaceResult = await deps.workspaces.importRuntimeSnapshot(
+      bundle.sections.workspaces,
+      mode,
+    )
+    summary.workspaceGroups = workspaceResult.groupsImported
+    summary.workspaceAliases = workspaceResult.aliasesImported
     appliedSections.push('workspaces')
   }
 
-  // 3. Global & per-group memories
-  if (selectedSet.has('memories') && bundle.sections.memories) {
-    const memResult = await deps.memory.importSnapshot(
+  // 3. Global & per-group memories.
+  if (selectedSections.has('memories') && bundle.sections.memories) {
+    const memoryResult = await deps.memory.importSnapshot(
       {
         global: bundle.sections.memories.global,
         groups: bundle.sections.memories.groups,
       },
       mode,
     )
-    summary.globalMemories = memResult.globalMemories
-    summary.memoryGroups = memResult.groupsImported
-    summary.memoryGroupsRemoved = memResult.groupsRemoved
-    summary.totalMemories = memResult.totalMemories
-    summary.totalProfiles = memResult.totalProfiles
+    summary.globalMemories = memoryResult.globalMemories
+    summary.memoryGroups = memoryResult.groupsImported
+    summary.memoryGroupsRemoved = memoryResult.groupsRemoved
+    summary.totalMemories = memoryResult.totalMemories
+    summary.totalProfiles = memoryResult.totalProfiles
     appliedSections.push('memories')
   }
 
-  // 4. Persisted mood & interest affect state
-  if (selectedSet.has('affect') && bundle.sections.affect && deps.affect) {
+  // 4. Persisted mood & interest affect state.
+  if (selectedSections.has('affect') && bundle.sections.affect && deps.affect) {
     const affectResult = await deps.affect.importSnapshot(bundle.sections.affect, mode)
     summary.affectGroups = affectResult.groupsImported
     summary.affectReflections = affectResult.reflectionsImported
     appliedSections.push('affect')
   }
 
-  // 5. Persona & lorebook asset JSON files
+  // 5. Persona & lorebook asset JSON files.
   const dirs = await resolveAssetDirs(deps)
-  let needsAssetReload = false
+  let shouldReloadAssets = false
 
-  if (selectedSet.has('personas') && Array.isArray(bundle.sections.personas)) {
+  if (selectedSections.has('personas') && Array.isArray(bundle.sections.personas)) {
     summary.personaFiles = await writeJsonAssetsToDir({
       dir: dirs.personasDir,
       isManagedDefaultDir: dirs.isDefaultPersonasDir,
@@ -1173,37 +1213,30 @@ export async function importMigrationBundle(
       validate: (content, stem) => Boolean(normalizePersonaPreset(content, stem)),
       warnings,
     })
-    needsAssetReload = true
+    shouldReloadAssets = true
     appliedSections.push('personas')
   }
 
-  if (selectedSet.has('lorebooks') && Array.isArray(bundle.sections.lorebooks)) {
+  if (selectedSections.has('lorebooks') && Array.isArray(bundle.sections.lorebooks)) {
     summary.lorebookFiles = await writeJsonAssetsToDir({
       dir: dirs.lorebooksDir,
       isManagedDefaultDir: dirs.isDefaultLorebooksDir,
       assets: bundle.sections.lorebooks,
       mode,
       fallbackPrefix: 'lorebook',
-      validate: (content, stem) => {
-        try {
-          parseLorebookJson(content, stem)
-          return true
-        } catch {
-          return false
-        }
-      },
+      validate: isValidLorebookAsset,
       warnings,
     })
-    needsAssetReload = true
+    shouldReloadAssets = true
     appliedSections.push('lorebooks')
   }
 
-  if (needsAssetReload || summary.configUpdated) {
+  if (shouldReloadAssets || summary.configUpdated) {
     await deps.reloadAssets()
   }
 
-  // 6. Sticker library
-  if (selectedSet.has('stickers') && Array.isArray(bundle.sections.stickers)) {
+  // 6. Sticker library.
+  if (selectedSections.has('stickers') && Array.isArray(bundle.sections.stickers)) {
     const stickerResult = await deps.stickers.importSnapshot(bundle.sections.stickers, mode)
     summary.stickersImported = stickerResult.imported
     summary.stickersDeduplicated = stickerResult.deduplicated
@@ -1211,14 +1244,70 @@ export async function importMigrationBundle(
     appliedSections.push('stickers')
   }
 
-  // 7. Reset volatile runtime caches on full replacement so stale buffers/presence/cooldowns don't linger
-  if (mode === 'replace' && (selectedSet.has('memories') || selectedSet.has('workspaces'))) {
-    deps.presence?.clearAll()
-    deps.getChatHandler?.()?.clearAllScopeCaches?.()
-    deps.getEventHandler?.()?.clearAllScopeCaches?.()
+  return { appliedSections, appliedConfig, summary }
+}
+
+function resetRuntimeCachesOnReplace(
+  deps: MigrationDeps,
+  mode: BackupImportMode,
+  selectedSections: Set<BackupSectionKey>,
+): void {
+  if (mode !== 'replace' || (!selectedSections.has('memories') && !selectedSections.has('workspaces'))) {
+    return
+  }
+  deps.presence?.clearAll()
+  deps.getChatHandler?.()?.clearAllScopeCaches?.()
+  deps.getEventHandler?.()?.clearAllScopeCaches?.()
+}
+
+/**
+ * Imports a validated migration bundle into the current LuckyGemini instance.
+ * Automatically captures a local pre-import rollback backup, applies all selected sections atomically,
+ * reloads assets and caches, and returns the normalized `appliedConfig` so the WebUI can persist it via `config.save`.
+ */
+export async function importMigrationBundle(
+  deps: MigrationDeps,
+  rawInput: Uint8Array | Buffer | string | LuckyGeminiBackupBundle,
+  options: BackupImportOptions = {},
+): Promise<BackupImportResult> {
+  const { bundle, inspection } =
+    typeof rawInput === 'string' || rawInput instanceof Uint8Array
+      ? await decodeAndValidateBackupBundleAsync(rawInput)
+      : validateParsedBundleObject(rawInput, {
+          isCompressed: false,
+          sizeBytes: Buffer.byteLength(JSON.stringify(rawInput), 'utf8'),
+        })
+
+  const mode: BackupImportMode = options.mode === 'merge' ? 'merge' : 'replace'
+  const shouldPreserveLocalPaths = options.preserveLocalPaths !== false
+  const shouldCreateAutoBackup = options.createAutoBackup !== false
+
+  const selectedSections = new Set<BackupSectionKey>(
+    options.sections?.length
+      ? options.sections.filter((key) => inspection.availableSections.includes(key))
+      : inspection.availableSections,
+  )
+  if (selectedSections.size === 0) {
+    throw new Error('未选择任何迁移包中存在的有效数据项')
   }
 
-  // Ensure global memory scope is never left out of sync
+  const warnings: string[] = [...inspection.warnings]
+  const autoBackupFilename = shouldCreateAutoBackup
+    ? await createPreImportAutoBackup(deps, selectedSections, warnings)
+    : undefined
+
+  const { appliedSections, appliedConfig, summary } = await applyImportedSections({
+    deps,
+    bundle,
+    selectedSections,
+    mode,
+    shouldPreserveLocalPaths,
+    warnings,
+  })
+
+  resetRuntimeCachesOnReplace(deps, mode, selectedSections)
+
+  // Ensure global memory scope cache is freshly primed after import.
   await deps.memory.getState(GLOBAL_MEMORY_SCOPE)
 
   return {

@@ -2,6 +2,7 @@ import { h, type Context, type Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
+import type { LoreScanOutput } from '../lorebook/types.js'
 import {
   formatBilibiliVideoSummary,
   type BilibiliConfig,
@@ -16,7 +17,7 @@ import type {
   TrustedLocalMediaFile,
 } from '../media/staging.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
-import type { UserIdentity, WorkingMessage } from '../memory/types.js'
+import type { MemoryRecallResult, UserIdentity, WorkingMessage } from '../memory/types.js'
 import type { LanguageStyleConfig, PersonaConfig } from '../persona/types.js'
 import {
   assembleChatPrompt,
@@ -33,7 +34,7 @@ import {
   renderBubbleElements,
   type ParsedModelActions,
 } from './actions.js'
-import type { AffectManager } from './affect.js'
+import type { AffectManager, EffectiveAffectView } from './affect.js'
 import {
   buildParticipantRoster,
   deliverAutonomousActions,
@@ -43,6 +44,7 @@ import {
   observeBotSelfMessage,
   resolveParticipantFromRoster,
   splitBubbleTextForDelivery,
+  type AutonomousDeliveryResult,
   type ParticipantRosterEntry,
 } from './chat-delivery.js'
 import { formatReactionCatalogHint } from './emoji-catalog.js'
@@ -525,6 +527,168 @@ export async function promoteGlobalMemories(params: {
   }
 }
 
+interface PreparedTurnContext {
+  lore?: LoreScanOutput
+  recalledMemories: MemoryRecallResult
+  stagedMedia?: StagedMediaBundle
+  supportsNativeFace: boolean
+  stickerCatalog: string
+  effectiveAffect?: EffectiveAffectView
+}
+
+/**
+ * Shared context-preparation pipeline for lurking scans, active scans, and direct replies:
+ * dry-run lorebook scan, memory recall, multimodal + Bilibili staging, sticker catalog, and affect view.
+ */
+async function prepareTurnContext(params: {
+  deps: ChatScanPipelineDeps
+  scopeId: string
+  scopeCfg: ResolvedWorkspaceConfig
+  bot: Session['bot']
+  scanTexts: string[]
+  conversationLength: number
+  queryText: string
+  activeUserIds: string[]
+  mediaRefs: IncomingMediaRef[]
+  messages: WorkingMessage[]
+  unreadMessages?: WorkingMessage[]
+  currentText?: string
+  quoteId?: string
+  quoteText?: string
+  triggerMessageId?: string
+  forwardTranscript?: string
+  shouldSelectBilibili?: boolean
+  richLogLabel?: string
+  stickerCatalogLimit: number
+  precomputedAffect?: EffectiveAffectView
+  nowMs: number
+}): Promise<PreparedTurnContext> {
+  const lore =
+    params.deps.runtime.config.lorebook.enabled && params.scanTexts.length > 0
+      ? params.deps.lorebook.scan({
+          messages: params.scanTexts,
+          scopeId: params.scopeId,
+          conversationLength: params.conversationLength,
+          dryRun: true,
+        })
+      : undefined
+
+  const recalledMemories = await params.deps.memory.recallForContext({
+    groupId: params.scopeId,
+    queryText: params.queryText,
+    activeUserIds: [...new Set(params.activeUserIds)],
+    nowMs: params.nowMs,
+  })
+
+  const stagedMedia = await stageRichTurnMedia({
+    deps: params.deps,
+    scopeId: params.scopeId,
+    scopeBilibili: params.scopeCfg.bilibili,
+    bot: params.bot,
+    mediaRefs: params.mediaRefs,
+    messages: params.messages,
+    unreadMessages: params.unreadMessages,
+    currentText: params.currentText,
+    quoteId: params.quoteId,
+    quoteText: params.quoteText,
+    triggerMessageId: params.triggerMessageId,
+    forwardTranscript: params.forwardTranscript,
+    nowMs: params.nowMs,
+    shouldSelectBilibili: params.shouldSelectBilibili,
+    richLogLabel: params.richLogLabel,
+  })
+
+  try {
+    const supportsNativeFace = Boolean(params.bot.features?.includes('message.face'))
+    const stickerCatalog = await safeBuildStickerCatalogPrompt(
+      params.deps.stickers,
+      params.scopeCfg.chat.allowModelStickers,
+      params.stickerCatalogLimit,
+      (msg, err) => params.deps.ctx.logger('lucky-gemini').warn(msg, err),
+    )
+    const effectiveAffect =
+      params.precomputedAffect !== undefined
+        ? params.precomputedAffect
+        : params.deps.affect && params.scopeCfg.affect.enabled
+          ? await params.deps.affect.getEffectiveView(params.scopeId, params.nowMs)
+          : undefined
+
+    return {
+      lore,
+      recalledMemories,
+      stagedMedia,
+      supportsNativeFace,
+      stickerCatalog,
+      effectiveAffect,
+    }
+  } catch (error) {
+    await stagedMedia?.cleanup()
+    throw error
+  }
+}
+
+/**
+ * Shared post-LLM delivery pipeline for autonomous lurking and active group scans:
+ * promotes `[[remember_global:...]]`, delivers bubbles/reactions/pokes/stickers, updates the
+ * scan watermark, and commits lorebook sticky/cooldown state only after an actual reply.
+ */
+async function finalizeAutonomousScanDelivery(params: {
+  deps: ChatScanPipelineDeps
+  record: GroupPresenceRecord
+  scopeCfg: ResolvedWorkspaceConfig
+  actions: ParsedModelActions
+  indexedMessages: PromptMessageRef[]
+  participants: ParticipantRosterEntry[]
+  recalledMemories: MemoryRecallResult
+  lore?: LoreScanOutput
+  supportsNativeFace: boolean
+  snapshottedMessages: WorkingMessage[]
+  nowMs: number
+  defaultMessageId?: string
+  defaultUserId?: string
+}): Promise<{ delivered: AutonomousDeliveryResult; latestMessageTimestamp: number }> {
+  const latestMessageTimestamp = params.snapshottedMessages.reduce(
+    (maxTimestamp, message) => Math.max(maxTimestamp, message.timestamp),
+    0,
+  )
+
+  await promoteGlobalMemories({
+    memory: params.deps.memory,
+    scopeId: params.record.scopeId,
+    summaries: params.actions.globalMemories,
+    roster: params.participants,
+    isEnabled: params.scopeCfg.memory.enabled && params.scopeCfg.memory.globalPromotionEnabled,
+    allowInstantGlobalWrite: Boolean(params.scopeCfg.memory.allowInstantModelGlobalWrite),
+  })
+
+  const delivered = await deliverAutonomousActions({
+    record: params.record,
+    persona: params.scopeCfg.persona,
+    chatCfg: params.scopeCfg.chat,
+    actions: params.actions,
+    indexedMessages: params.indexedMessages,
+    profiles: params.recalledMemories.profiles,
+    supportsNativeFace: params.supportsNativeFace,
+    memory: params.deps.memory,
+    stickers: params.deps.stickers,
+    defaultMessageId: params.defaultMessageId,
+    defaultUserId: params.defaultUserId,
+  })
+
+  if (params.actions.isSilent || delivered.hasSpoken || !delivered.hasDeliveryFailure) {
+    params.deps.presence.markScanned(
+      params.record.scopeId,
+      Math.max(params.nowMs, latestMessageTimestamp),
+    )
+  }
+
+  if (delivered.hasSpoken && params.lore) {
+    params.deps.lorebook.commitScanResult(params.record.scopeId, params.lore.activated)
+  }
+
+  return { delivered, latestMessageTimestamp }
+}
+
 /**
  * Executes a **Lurking Short-Context Scan**:
  * - Inspects only recent messages that arrived after `lastScanAt` within `lurkShortContextWindowMinutes`.
@@ -562,14 +726,14 @@ export async function executeLurkScanTurn(
       scopeCfg.presence,
     )
     const hasRecentHumanMessages = shortContext.some((message) => !message.isBot)
-    const effectiveAffect =
+    const precomputedAffect =
       deps.affect && scopeCfg.affect.enabled
         ? await deps.affect.getEffectiveView(record.scopeId, nowMs)
         : undefined
     const isTooDownToRevive = Boolean(
-      effectiveAffect &&
-        effectiveAffect.effectiveMood < LOW_AFFECT_COLD_REVIVE_THRESHOLD &&
-        effectiveAffect.effectiveInterest < LOW_AFFECT_COLD_REVIVE_THRESHOLD,
+      precomputedAffect &&
+        precomputedAffect.effectiveMood < LOW_AFFECT_COLD_REVIVE_THRESHOLD &&
+        precomputedAffect.effectiveInterest < LOW_AFFECT_COLD_REVIVE_THRESHOLD,
     )
     const canColdRevive =
       !hasRecentHumanMessages &&
@@ -584,7 +748,6 @@ export async function executeLurkScanTurn(
       )
     }
 
-    const { persona, style } = scopeCfg
     const isColdGroup = !hasRecentHumanMessages && canColdRevive
     const indexedMessages: PromptMessageRef[] = isColdGroup
       ? []
@@ -593,83 +756,59 @@ export async function executeLurkScanTurn(
           message,
           isNew: true,
         }))
-
     const mediaRefs = isColdGroup ? [] : deps.collectMediaForMessages(record.scopeId, shortContext)
     const forwardTranscript = isColdGroup
       ? undefined
       : deps.collectForwardForMessages(record.scopeId, shortContext)
-
-    const scanTexts = buildScanTextsWithForward(
-      indexedMessages.map((entry) => entry.message),
-      forwardTranscript,
-    )
-    const lore =
-      deps.runtime.config.lorebook.enabled && scanTexts.length > 0
-        ? deps.lorebook.scan({
-            messages: scanTexts,
-            scopeId: record.scopeId,
-            conversationLength: workingMessages.length,
-            dryRun: true,
-          })
-        : undefined
-
-    const activeUserIds = [
-      ...new Set(
-        indexedMessages.filter((entry) => !entry.message.isBot).map((entry) => entry.message.userId),
-      ),
-    ]
     const queryText = isColdGroup
       ? `${record.groupName ?? '群聊'} 日常 话题 兴趣 氛围`
       : [
           ...indexedMessages.map((entry) => entry.message.content),
           ...(forwardTranscript ? [forwardTranscript.slice(0, FORWARD_QUERY_PREVIEW_CHARS)] : []),
         ].join(' ')
-    const recalledMemories = await deps.memory.recallForContext({
-      groupId: record.scopeId,
-      queryText,
-      activeUserIds,
-      nowMs,
-    })
 
-    const stagedMedia = await stageRichTurnMedia({
+    const turnContext = await prepareTurnContext({
       deps,
       scopeId: record.scopeId,
-      scopeBilibili: scopeCfg.bilibili,
+      scopeCfg,
       bot: record.bot,
+      scanTexts: buildScanTextsWithForward(
+        indexedMessages.map((entry) => entry.message),
+        forwardTranscript,
+      ),
+      conversationLength: workingMessages.length,
+      queryText,
+      activeUserIds: indexedMessages
+        .filter((entry) => !entry.message.isBot)
+        .map((entry) => entry.message.userId),
       mediaRefs,
       messages: shortContext,
       unreadMessages: shortContext,
       forwardTranscript,
-      nowMs,
       shouldSelectBilibili: !isColdGroup,
+      stickerCatalogLimit: LURK_STICKER_CATALOG_LIMIT,
+      precomputedAffect,
+      nowMs,
     })
 
     try {
-      const supportsNativeFace = Boolean(record.bot.features?.includes('message.face'))
-      const stickerCatalog = await safeBuildStickerCatalogPrompt(
-        deps.stickers,
-        scopeCfg.chat.allowModelStickers,
-        LURK_STICKER_CATALOG_LIMIT,
-        (msg, err) => deps.ctx.logger('lucky-gemini').warn(msg, err),
-      )
-
       const participants = buildParticipantRoster(
         isColdGroup ? workingMessages.slice(-COLD_GROUP_ROSTER_SLICE) : shortContext,
-        recalledMemories.profiles,
+        turnContext.recalledMemories.profiles,
       )
       const probabilityBreakdown = computeLurkScanProbability(
         record.lastActiveAt,
         nowMs,
         scopeCfg.presence,
-        effectiveAffect?.frequencyMultiplier ?? 1.0,
+        turnContext.effectiveAffect?.frequencyMultiplier ?? 1.0,
       )
       const silenceMinutes = Math.max(0, (nowMs - record.lastGroupMessageAt) / MS_PER_MINUTE)
 
       const assembledPrompt = assembleChatPrompt({
-        persona,
-        style,
-        lore,
-        memory: recalledMemories,
+        persona: scopeCfg.persona,
+        style: scopeCfg.style,
+        lore: turnContext.lore,
+        memory: turnContext.recalledMemories,
         workingMessages: shortContext,
         presence: {
           mode: 'lurking_scan',
@@ -679,15 +818,15 @@ export async function executeLurkScanTurn(
           indexedMessages,
           participants,
         },
-        affect: effectiveAffect,
-        stagedMedia: stagedMedia?.files,
+        affect: turnContext.effectiveAffect,
+        stagedMedia: turnContext.stagedMedia?.files,
         forwardTranscript,
         capabilities: buildPromptCapabilities({
           agyConfig: deps.runtime.config.agy,
           chatConfig: scopeCfg.chat,
-          stickerCatalog,
-          hasEffectiveAffect: Boolean(effectiveAffect),
-          supportsNativeFace,
+          stickerCatalog: turnContext.stickerCatalog,
+          hasEffectiveAffect: Boolean(turnContext.effectiveAffect),
+          supportsNativeFace: turnContext.supportsNativeFace,
           allowPoke: scopeCfg.chat.respondToPoke,
           allowAutonomousControls: true,
           allowGlobalMemoryPromotion:
@@ -705,9 +844,9 @@ export async function executeLurkScanTurn(
         model: deps.runtime.config.agy.defaultModel,
         enableWebSearch: deps.runtime.config.agy.enableWebSearch,
         prompt: assembledPrompt.prompt,
-        stagedDir: stagedMedia?.dir,
+        stagedDir: turnContext.stagedMedia?.dir,
         signal: deps.getAbortSignal(),
-        multiBubbleDelimiter: style.multiBubbleDelimiter,
+        multiBubbleDelimiter: scopeCfg.style.multiBubbleDelimiter,
         affect: deps.affect,
         isAffectEnabled: scopeCfg.affect.enabled,
         scopeId: record.scopeId,
@@ -718,70 +857,51 @@ export async function executeLurkScanTurn(
         return createSkippedScanOutcome(record.mode, 'disposed')
       }
 
-      const latestMessageTimestamp = shortContext.reduce(
-        (maxTimestamp, message) => Math.max(maxTimestamp, message.timestamp),
-        0,
-      )
-
-      await promoteGlobalMemories({
-        memory: deps.memory,
-        scopeId: record.scopeId,
-        summaries: actions.globalMemories,
-        roster: participants,
-        isEnabled: scopeCfg.memory.enabled && scopeCfg.memory.globalPromotionEnabled,
-        allowInstantGlobalWrite: Boolean(scopeCfg.memory.allowInstantModelGlobalWrite),
-      })
-
-      const delivered = await deliverAutonomousActions({
+      const { delivered } = await finalizeAutonomousScanDelivery({
+        deps,
         record,
-        persona,
-        chatCfg: scopeCfg.chat,
+        scopeCfg,
         actions,
         indexedMessages,
-        profiles: recalledMemories.profiles,
-        supportsNativeFace,
-        memory: deps.memory,
-        stickers: deps.stickers,
+        participants,
+        recalledMemories: turnContext.recalledMemories,
+        lore: turnContext.lore,
+        supportsNativeFace: turnContext.supportsNativeFace,
+        snapshottedMessages: shortContext,
+        nowMs,
       })
 
-      if (actions.isSilent || delivered.hasSpoken || !delivered.hasDeliveryFailure) {
-        deps.presence.markScanned(record.scopeId, Math.max(nowMs, latestMessageTimestamp))
-      }
-
-      if (delivered.hasSpoken) {
-        if (lore) {
-          deps.lorebook.commitScanResult(record.scopeId, lore.activated)
-        }
-        const hasEnteredActive = !actions.shouldLeaveActive
-        if (hasEnteredActive) {
-          deps.presence.enterActive(
-            record.scopeId,
-            isColdGroup ? 'lurk_cold_revive' : 'lurk_join',
-            Date.now(),
-          )
-        }
-        deps.presence.recordBotMessage(record.scopeId, Date.now(), { isColdRevive: isColdGroup })
-        deps.recordLastReplyAt(record.scopeId, Date.now())
+      if (!delivered.hasSpoken) {
         return {
           hasExecuted: true,
-          mode: hasEnteredActive ? 'active' : 'lurking',
-          hasSpoken: true,
-          hasLeftActive: actions.shouldLeaveActive,
-          hasEnteredActive,
-          reason: isColdGroup ? 'lurk_cold_revive' : 'lurk_join',
+          mode: 'lurking',
+          hasSpoken: false,
+          hasLeftActive: false,
+          hasEnteredActive: false,
+          reason: actions.isSilent ? 'model_silent' : 'empty_lurk_output',
         }
       }
 
+      const hasEnteredActive = !actions.shouldLeaveActive
+      if (hasEnteredActive) {
+        deps.presence.enterActive(
+          record.scopeId,
+          isColdGroup ? 'lurk_cold_revive' : 'lurk_join',
+          Date.now(),
+        )
+      }
+      deps.presence.recordBotMessage(record.scopeId, Date.now(), { isColdRevive: isColdGroup })
+      deps.recordLastReplyAt(record.scopeId, Date.now())
       return {
         hasExecuted: true,
-        mode: 'lurking',
-        hasSpoken: false,
-        hasLeftActive: false,
-        hasEnteredActive: false,
-        reason: actions.isSilent ? 'model_silent' : 'empty_lurk_output',
+        mode: hasEnteredActive ? 'active' : 'lurking',
+        hasSpoken: true,
+        hasLeftActive: actions.shouldLeaveActive,
+        hasEnteredActive,
+        reason: isColdGroup ? 'lurk_cold_revive' : 'lurk_join',
       }
     } finally {
-      await stagedMedia?.cleanup()
+      await turnContext.stagedMedia?.cleanup()
     }
   } catch (error) {
     deps.ctx.logger('lucky-gemini').warn(`Lurking scan failed for ${record.scopeId}:`, error)
@@ -834,7 +954,6 @@ export async function executeActiveScanTurn(
 
   try {
     const scopeCfg = deps.resolveScopeConfig(record.scopeId)
-    const { persona, style } = scopeCfg
     await maybeWaitForInflightBilibiliBeforeSnapshot({
       deps,
       scopeId: record.scopeId,
@@ -853,7 +972,6 @@ export async function executeActiveScanTurn(
         (message.timestamp > previousScanAt ||
           (Boolean(options.triggerMessageId) && message.id === options.triggerMessageId)),
     }))
-
     const unreadMessages = indexedMessages
       .filter((entry) => entry.isNew)
       .map((entry) => entry.message)
@@ -863,17 +981,6 @@ export async function executeActiveScanTurn(
     )
     const forwardTranscript =
       options.extraForwardTranscript ?? deps.collectForwardForMessages(record.scopeId, unreadMessages)
-
-    const scanTexts = buildScanTextsWithForward(fullHistory, forwardTranscript)
-    const lore = deps.runtime.config.lorebook.enabled
-      ? deps.lorebook.scan({
-          messages: scanTexts,
-          scopeId: record.scopeId,
-          conversationLength: fullHistory.length,
-          dryRun: true,
-        })
-      : undefined
-
     const activeUserIds = [
       ...(options.triggerUserId ? [options.triggerUserId] : []),
       ...fullHistory
@@ -885,48 +992,36 @@ export async function executeActiveScanTurn(
       ...fullHistory.slice(-ACTIVE_RECALL_QUERY_SLICE).map((message) => message.content),
       ...(forwardTranscript ? [forwardTranscript.slice(0, FORWARD_QUERY_PREVIEW_CHARS)] : []),
     ].join(' ')
-    const recalledMemories = await deps.memory.recallForContext({
-      groupId: record.scopeId,
-      queryText,
-      activeUserIds: [...new Set(activeUserIds)],
-      nowMs,
-    })
 
-    const stagedMedia = await stageRichTurnMedia({
+    const turnContext = await prepareTurnContext({
       deps,
       scopeId: record.scopeId,
-      scopeBilibili: scopeCfg.bilibili,
+      scopeCfg,
       bot: record.bot,
+      scanTexts: buildScanTextsWithForward(fullHistory, forwardTranscript),
+      conversationLength: fullHistory.length,
+      queryText,
+      activeUserIds,
       mediaRefs,
       messages: fullHistory,
       unreadMessages,
       quoteId: options.quoteId,
       triggerMessageId: options.triggerMessageId,
       forwardTranscript,
-      nowMs,
       richLogLabel: 'active',
+      stickerCatalogLimit: ACTIVE_STICKER_CATALOG_LIMIT,
+      nowMs,
     })
 
     try {
-      const supportsNativeFace = Boolean(record.bot.features?.includes('message.face'))
-      const stickerCatalog = await safeBuildStickerCatalogPrompt(
-        deps.stickers,
-        scopeCfg.chat.allowModelStickers,
-        ACTIVE_STICKER_CATALOG_LIMIT,
-        (msg, err) => deps.ctx.logger('lucky-gemini').warn(msg, err),
-      )
-      const participants = buildParticipantRoster(fullHistory, recalledMemories.profiles)
+      const participants = buildParticipantRoster(fullHistory, turnContext.recalledMemories.profiles)
       const silenceMinutes = Math.max(0, (nowMs - record.lastGroupMessageAt) / MS_PER_MINUTE)
-      const effectiveAffect =
-        deps.affect && scopeCfg.affect.enabled
-          ? await deps.affect.getEffectiveView(record.scopeId, nowMs)
-          : undefined
 
       const assembledPrompt = assembleChatPrompt({
-        persona,
-        style,
-        lore,
-        memory: recalledMemories,
+        persona: scopeCfg.persona,
+        style: scopeCfg.style,
+        lore: turnContext.lore,
+        memory: turnContext.recalledMemories,
         workingMessages: fullHistory,
         presence: {
           mode: 'active_scan',
@@ -935,15 +1030,15 @@ export async function executeActiveScanTurn(
           indexedMessages,
           participants,
         },
-        affect: effectiveAffect,
-        stagedMedia: stagedMedia?.files,
+        affect: turnContext.effectiveAffect,
+        stagedMedia: turnContext.stagedMedia?.files,
         forwardTranscript,
         capabilities: buildPromptCapabilities({
           agyConfig: deps.runtime.config.agy,
           chatConfig: scopeCfg.chat,
-          stickerCatalog,
-          hasEffectiveAffect: Boolean(effectiveAffect),
-          supportsNativeFace,
+          stickerCatalog: turnContext.stickerCatalog,
+          hasEffectiveAffect: Boolean(turnContext.effectiveAffect),
+          supportsNativeFace: turnContext.supportsNativeFace,
           allowPoke: scopeCfg.chat.respondToPoke,
           allowAutonomousControls: true,
           allowGlobalMemoryPromotion:
@@ -961,9 +1056,9 @@ export async function executeActiveScanTurn(
         model: deps.runtime.config.agy.defaultModel,
         enableWebSearch: deps.runtime.config.agy.enableWebSearch,
         prompt: assembledPrompt.prompt,
-        stagedDir: stagedMedia?.dir,
+        stagedDir: turnContext.stagedMedia?.dir,
         signal: deps.getAbortSignal(),
-        multiBubbleDelimiter: style.multiBubbleDelimiter,
+        multiBubbleDelimiter: scopeCfg.style.multiBubbleDelimiter,
         affect: deps.affect,
         isAffectEnabled: scopeCfg.affect.enabled,
         scopeId: record.scopeId,
@@ -974,51 +1069,32 @@ export async function executeActiveScanTurn(
         return createSkippedScanOutcome(record.mode, 'disposed')
       }
 
-      const latestMessageTimestamp = fullHistory.reduce(
-        (maxTimestamp, message) => Math.max(maxTimestamp, message.timestamp),
-        0,
-      )
-
-      await promoteGlobalMemories({
-        memory: deps.memory,
-        scopeId: record.scopeId,
-        summaries: actions.globalMemories,
-        roster: participants,
-        isEnabled: scopeCfg.memory.enabled && scopeCfg.memory.globalPromotionEnabled,
-        allowInstantGlobalWrite: Boolean(scopeCfg.memory.allowInstantModelGlobalWrite),
-      })
-
-      const delivered = await deliverAutonomousActions({
+      const { delivered, latestMessageTimestamp } = await finalizeAutonomousScanDelivery({
+        deps,
         record,
-        persona,
-        chatCfg: scopeCfg.chat,
+        scopeCfg,
         actions,
         indexedMessages,
-        profiles: recalledMemories.profiles,
-        supportsNativeFace,
-        memory: deps.memory,
-        stickers: deps.stickers,
+        participants,
+        recalledMemories: turnContext.recalledMemories,
+        lore: turnContext.lore,
+        supportsNativeFace: turnContext.supportsNativeFace,
+        snapshottedMessages: fullHistory,
+        nowMs,
         defaultMessageId: options.triggerMessageId,
         defaultUserId: options.triggerUserId,
       })
 
-      if (actions.isSilent || delivered.hasSpoken || !delivered.hasDeliveryFailure) {
-        deps.presence.markScanned(record.scopeId, Math.max(nowMs, latestMessageTimestamp))
-      }
-
       if (delivered.hasSpoken) {
-        if (lore) {
-          deps.lorebook.commitScanResult(record.scopeId, lore.activated)
-        }
         deps.presence.recordBotMessage(record.scopeId, Date.now())
         deps.recordLastReplyAt(record.scopeId, Date.now())
       }
 
+      const transitionWatermark = latestMessageTimestamp > 0 ? latestMessageTimestamp : nowMs
       if (actions.shouldLeaveActive) {
         deps.cancelPendingActiveBatch(record.scopeId)
-        // Use the watermark of the snapshotted messages (not Date.now()) so messages arriving mid-scan are never hidden.
-        const leaveWatermark = latestMessageTimestamp > 0 ? latestMessageTimestamp : nowMs
-        deps.presence.enterLurking(record.scopeId, 'model_leave', leaveWatermark)
+        // Use snapshotted watermark (not Date.now()) so messages arriving mid-scan remain visible.
+        deps.presence.enterLurking(record.scopeId, 'model_leave', transitionWatermark)
         deps.ctx.logger('lucky-gemini').info(`Group ${record.scopeId} model chose [[leave]] -> lurking`)
         return {
           hasExecuted: true,
@@ -1039,9 +1115,7 @@ export async function executeActiveScanTurn(
             nowMs: Date.now(),
           })
         }
-        const silentWatermark = latestMessageTimestamp > 0 ? latestMessageTimestamp : nowMs
-        const hasAutoLurked = deps.presence.recordSilentScan(record.scopeId, silentWatermark)
-        if (hasAutoLurked) {
+        if (deps.presence.recordSilentScan(record.scopeId, transitionWatermark)) {
           deps.cancelPendingActiveBatch(record.scopeId)
           return {
             hasExecuted: true,
@@ -1063,7 +1137,7 @@ export async function executeActiveScanTurn(
         reason: delivered.hasSpoken ? 'active_reply' : 'active_silent',
       }
     } finally {
-      await stagedMedia?.cleanup()
+      await turnContext.stagedMedia?.cleanup()
     }
   } catch (error) {
     deps.ctx.logger('lucky-gemini').error('Failed during active scan:', error)
@@ -1210,15 +1284,6 @@ export async function executeDirectReplyTurn(
     ...historyWithoutLast.map((message) => formatMessageForLoreScan(message)),
     formatMessageForLoreScan(triggerScanMessage),
   ]
-  const lore = deps.runtime.config.lorebook.enabled
-    ? deps.lorebook.scan({
-        messages: scanTexts,
-        scopeId: params.scopeId,
-        conversationLength: recentMessages.length,
-        dryRun: true,
-      })
-    : undefined
-
   const activeUserIds = [
     params.userId,
     ...recentMessages
@@ -1231,18 +1296,16 @@ export async function executeDirectReplyTurn(
     params.cleanInput,
     ...(params.forwardTranscript ? [params.forwardTranscript.slice(0, FORWARD_QUERY_PREVIEW_CHARS)] : []),
   ].join(' ')
-  const recalledMemories = await deps.memory.recallForContext({
-    groupId: params.scopeId,
-    queryText,
-    activeUserIds: [...new Set(activeUserIds)],
-    nowMs,
-  })
 
-  const stagedMedia = await stageRichTurnMedia({
+  const turnContext = await prepareTurnContext({
     deps,
     scopeId: params.scopeId,
-    scopeBilibili: scopeCfg.bilibili,
+    scopeCfg,
     bot: params.session.bot,
+    scanTexts,
+    conversationLength: recentMessages.length,
+    queryText,
+    activeUserIds,
     mediaRefs: params.media,
     messages: recentMessages,
     currentText: params.cleanInput,
@@ -1250,29 +1313,17 @@ export async function executeDirectReplyTurn(
     quoteText: params.quoteText,
     triggerMessageId: params.session.messageId,
     forwardTranscript: params.forwardTranscript,
-    nowMs,
     richLogLabel: 'direct',
+    stickerCatalogLimit: DIRECT_STICKER_CATALOG_LIMIT,
+    nowMs,
   })
 
-  const supportsNativeFace = Boolean(params.session.bot.features?.includes('message.face'))
-  const stickerCatalog = await safeBuildStickerCatalogPrompt(
-    deps.stickers,
-    scopeCfg.chat.allowModelStickers,
-    DIRECT_STICKER_CATALOG_LIMIT,
-    (msg, err) => deps.ctx.logger('lucky-gemini').warn(msg, err),
-  )
-
   try {
-    const effectiveAffect =
-      deps.affect && scopeCfg.affect.enabled
-        ? await deps.affect.getEffectiveView(params.scopeId, nowMs)
-        : undefined
-
     const assembledPrompt = assembleChatPrompt({
       persona: params.persona,
       style: params.style,
-      lore,
-      memory: recalledMemories,
+      lore: turnContext.lore,
+      memory: turnContext.recalledMemories,
       workingMessages: historyWithoutLast,
       triggerMessage: {
         userId: params.identity.userId,
@@ -1285,15 +1336,15 @@ export async function executeDirectReplyTurn(
         replyToIdentity: params.replyToIdentity,
         quoteText: params.quoteText,
       },
-      affect: effectiveAffect,
-      stagedMedia: stagedMedia?.files,
+      affect: turnContext.effectiveAffect,
+      stagedMedia: turnContext.stagedMedia?.files,
       forwardTranscript: params.forwardTranscript,
       capabilities: buildPromptCapabilities({
         agyConfig: deps.runtime.config.agy,
         chatConfig: scopeCfg.chat,
-        stickerCatalog,
-        hasEffectiveAffect: Boolean(effectiveAffect),
-        supportsNativeFace,
+        stickerCatalog: turnContext.stickerCatalog,
+        hasEffectiveAffect: Boolean(turnContext.effectiveAffect),
+        supportsNativeFace: turnContext.supportsNativeFace,
       }),
       groupName: params.groupName,
       isDirect: params.session.isDirect,
@@ -1305,7 +1356,7 @@ export async function executeDirectReplyTurn(
       model: deps.runtime.config.agy.defaultModel,
       enableWebSearch: deps.runtime.config.agy.enableWebSearch,
       prompt: assembledPrompt.prompt,
-      stagedDir: stagedMedia?.dir,
+      stagedDir: turnContext.stagedMedia?.dir,
       signal: deps.getAbortSignal(),
       multiBubbleDelimiter: params.style.multiBubbleDelimiter,
       affect: deps.affect,
@@ -1331,7 +1382,7 @@ export async function executeDirectReplyTurn(
       }
     }
 
-    const roster = buildParticipantRoster(recentMessages, recalledMemories.profiles)
+    const roster = buildParticipantRoster(recentMessages, turnContext.recalledMemories.profiles)
     const cleanedBubbles = actions.isSilent
       ? []
       : actions.bubbles
@@ -1344,7 +1395,7 @@ export async function executeDirectReplyTurn(
       bubbles: cleanedBubbles,
       quoteReply: scopeCfg.chat.quoteReply,
       multiBubbleDelayMs: scopeCfg.chat.multiBubbleDelayMs,
-      supportsNativeFace,
+      supportsNativeFace: turnContext.supportsNativeFace,
       roster,
     })
 
@@ -1363,8 +1414,8 @@ export async function executeDirectReplyTurn(
     }
 
     const hasSpoken = textDelivery.spokenMemoryChunks.length > 0 || sentStickers.length > 0
-    if (hasSpoken && lore) {
-      deps.lorebook.commitScanResult(params.scopeId, lore.activated)
+    if (hasSpoken && turnContext.lore) {
+      deps.lorebook.commitScanResult(params.scopeId, turnContext.lore.activated)
     }
 
     const memorySummary = [
@@ -1387,6 +1438,6 @@ export async function executeDirectReplyTurn(
       })
     }
   } finally {
-    await stagedMedia?.cleanup()
+    await turnContext.stagedMedia?.cleanup()
   }
 }

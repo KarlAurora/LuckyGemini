@@ -1,0 +1,222 @@
+import type { MemoryClarity, MemoryNode } from '../../memory/types.js'
+import { resolveSessionUserId } from '../session-scope.js'
+import {
+  getCanonicalUserId,
+  parseSubcommandArgs,
+  type CommandContext,
+} from './types.js'
+
+const MAX_MEMORIES_DISPLAY = 10
+const MAX_GLOBAL_PROFILES_DISPLAY = 8
+const MANUAL_MEMORY_IMPORTANCE = 9
+
+function formatMemorySummaryLine(
+  memoryItem: { memory: MemoryNode; clarity: MemoryClarity; retrievability: number },
+  extraTag?: string,
+): string {
+  const percent = Math.round(memoryItem.retrievability * 100)
+  const pinTag = memoryItem.memory.isPinned ? '📌' : ''
+  const suffixTag = extraTag ? `|${extraTag}` : ''
+  return `- ${pinTag}[${memoryItem.memory.id}|${memoryItem.clarity} ${percent}%${suffixTag}] ${memoryItem.memory.summary}`
+}
+
+/** Handles `lg memory global <list|add|pin|forget>` (owner). */
+export async function handleGlobalMemoryOp(
+  context: CommandContext,
+  globalArgText: string,
+): Promise<string> {
+  const { deps, session, scopeId } = context
+  const { memory, runtime } = deps
+  const { operation, restText } = parseSubcommandArgs(globalArgText, 'list')
+
+  if (operation === 'list' || operation === 'stats') {
+    const [globalItems, globalProfiles] = await Promise.all([
+      memory.listGlobalMemories(),
+      memory.listGlobalProfiles(),
+    ])
+    if (globalItems.length === 0 && globalProfiles.length === 0) {
+      return '全局记忆工作区当前为空（不同群记忆严格隔离，仅极重要或长期强烈印象会上升至此）。'
+    }
+    const lines = [
+      `[全局跨群记忆工作区] 记忆 ${globalItems.length} 条 | 跨群熟人 ${globalProfiles.length} 位`,
+    ]
+    for (const memoryItem of globalItems.slice(0, MAX_MEMORIES_DISPLAY)) {
+      lines.push(formatMemorySummaryLine(memoryItem, memoryItem.memory.promotionReason))
+    }
+    if (globalProfiles.length > 0) {
+      lines.push(
+        `跨群熟人：${globalProfiles
+          .slice(0, MAX_GLOBAL_PROFILES_DISPLAY)
+          .map(
+            (profile) =>
+              `QQ:${profile.userId}${profile.displayName && profile.displayName !== profile.userId ? `(${profile.displayName})` : ''}[熟悉度${Math.round(profile.familiarity)}]`,
+          )
+          .join('、')}`,
+      )
+    }
+    return lines.join('\n')
+  }
+
+  if ((operation === 'add' || operation === 'remember') && restText) {
+    const canonicalUserId = getCanonicalUserId(session, runtime)
+    const createdNode = await memory.addGlobalMemory({
+      summary: restText,
+      sourceGroupId: scopeId,
+      promotionReason: 'manual',
+      importance: MANUAL_MEMORY_IMPORTANCE,
+      participants: canonicalUserId ? [canonicalUserId] : [],
+    })
+    await memory.flushAll()
+    return `已写入全局记忆工作区 [${createdNode.id}]：${createdNode.summary}`
+  }
+
+  if (operation === 'pin' && restText) {
+    const isUpdated = await memory.pinGlobalMemory(restText, true)
+    if (isUpdated) await memory.flushAll()
+    return isUpdated ? `已永久固定全局记忆 ${restText}。` : `未找到全局记忆 ID：${restText}`
+  }
+
+  if (operation === 'forget' && restText) {
+    const isDeleted = await memory.forgetGlobalMemory(restText)
+    if (isDeleted) await memory.flushAll()
+    return isDeleted ? `已遗忘归档全局记忆 ${restText}。` : `未找到全局记忆 ID：${restText}`
+  }
+
+  return '用法：lg memory global <list|add <内容>|pin <id>|forget <id>>'
+}
+
+/** Handles `lg memory promote <id>` (owner). */
+export async function handleMemoryPromoteCommand({
+  deps,
+  scopeId,
+  argText,
+}: CommandContext): Promise<string> {
+  const targetId = argText.trim()
+  if (!targetId) return '用法：lg memory promote <记忆id>'
+  const promoted = await deps.memory.promoteMemoryToGlobal(scopeId, targetId, 'manual')
+  if (!promoted) return `未在当前群工作区找到记忆 ID：${targetId}`
+  await deps.memory.flushAll()
+  return `已将本群记忆 ${targetId} 上升至全局记忆工作区 [${promoted.id}]：${promoted.summary}`
+}
+
+/** Handles `lg reset` to clear the current scope's short-term working buffer. */
+export async function handleResetCommand({ deps, scopeId }: CommandContext): Promise<string> {
+  await deps.memory.clearWorkingBuffer(scopeId)
+  return '已清空当前群短期工作记忆缓冲（长期记忆与群友档案已保留）。'
+}
+
+/** Handles per-group `lg memory <stats|list|search|remember|pin|forget|consolidate|sweep|profile>`. */
+export async function handleMemoryCommand(context: CommandContext): Promise<string> {
+  const { deps, session, scopeId, argText } = context
+  const { memory, runtime } = deps
+  const { operation, restText } = parseSubcommandArgs(argText, 'stats')
+
+  if (operation === 'stats') {
+    const [groupStats, globalStats] = await Promise.all([
+      memory.getStats(scopeId),
+      memory.getGlobalStats(),
+    ])
+    return [
+      `[当前群工作区记忆统计 (${scopeId})]`,
+      `- 短期工作记忆：${groupStats.workingMessages} 条（待提炼 ${groupStats.unconsolidated} 条）`,
+      `- 本群活跃记忆：${groupStats.totalActive} 条（清晰 ${groupStats.vivid} / 模糊 ${groupStats.hazy} / 沉睡 ${groupStats.dormant} / 永久固定 ${groupStats.pinned}）`,
+      `- 已自然遗忘归档：${groupStats.archived} 条 | 群友档案：${groupStats.profiles} 份 | 群梗文化：${groupStats.cultureNotes} 条`,
+      '[全局跨群工作区记忆统计]',
+      `- 全局核心记忆：${globalStats.totalActive} 条（清晰 ${globalStats.vivid} / 模糊 ${globalStats.hazy} / 永久固定 ${globalStats.pinned}） | 跨群熟人档案：${globalStats.profiles} 份`,
+    ].join('\n')
+  }
+
+  if (operation === 'promote') {
+    return '记忆晋升全局属于 Bot 拥有者独立指令，请使用 `lg memory promote <id>` 或 `lg.memory.promote`。'
+  }
+  if (operation === 'global') {
+    return '全局跨群记忆管理属于 Bot 拥有者独立指令，请使用 `lg memory global <list|add|pin|forget>` 或 `lg.memory.global`。'
+  }
+
+  if (operation === 'list') {
+    const memoryItems = await memory.listMemories(scopeId)
+    if (memoryItems.length === 0) return '当前群还没有生成长期记忆。'
+    return [
+      `当前群活跃记忆（按记忆清晰度排序，前 ${MAX_MEMORIES_DISPLAY} 条）：`,
+      ...memoryItems
+        .slice(0, MAX_MEMORIES_DISPLAY)
+        .map((memoryItem) => formatMemorySummaryLine(memoryItem, memoryItem.memory.type)),
+    ].join('\n')
+  }
+
+  if (operation === 'search' && restText) {
+    const canonicalUserId = getCanonicalUserId(session, runtime)
+    const recalled = await memory.recallForContext({
+      groupId: scopeId,
+      queryText: restText,
+      activeUserIds: canonicalUserId ? [canonicalUserId] : [],
+      reinforce: false,
+    })
+    const allRecalled = [...recalled.vivid, ...recalled.hazy, ...recalled.reactivated]
+    if (allRecalled.length === 0) return `没有检索到与「${restText}」相关的记忆。`
+    return [
+      `检索到 ${allRecalled.length} 条相关记忆：`,
+      ...allRecalled.map(
+        (memoryItem) =>
+          `- [${memoryItem.memory.id}|${memoryItem.clarity}${memoryItem.isCueReactivated ? '·唤醒' : ''}] ${
+            memoryItem.clarity === 'hazy' ? memoryItem.memory.gist : memoryItem.memory.summary
+          }`,
+      ),
+    ].join('\n')
+  }
+
+  if (operation === 'remember' && restText) {
+    const canonicalUserId = getCanonicalUserId(session, runtime)
+    const createdNode = await memory.addManualMemory({
+      groupId: scopeId,
+      summary: restText,
+      type: 'fact',
+      importance: MANUAL_MEMORY_IMPORTANCE,
+      isPinned: false,
+      participants: canonicalUserId ? [canonicalUserId] : [],
+    })
+    await memory.flushAll()
+    return `已记下这条记忆 [${createdNode.id}]：${createdNode.summary}`
+  }
+
+  if (operation === 'pin' && restText) {
+    const isUpdated = await memory.pinMemory(scopeId, restText, true)
+    if (isUpdated) await memory.flushAll()
+    return isUpdated
+      ? `已将记忆 ${restText} 设为永久固定（不会自然遗忘）。`
+      : `未找到记忆 ID：${restText}`
+  }
+
+  if (operation === 'forget' && restText) {
+    const isDeleted = await memory.forgetMemory(scopeId, restText)
+    if (isDeleted) await memory.flushAll()
+    return isDeleted ? `已手动遗忘并归档记忆 ${restText}。` : `未找到记忆 ID：${restText}`
+  }
+
+  if (operation === 'consolidate') {
+    const report = await memory.consolidate(scopeId)
+    return `记忆提炼完成：新增 ${report.added} 条，强化合并 ${report.merged} 条，更新覆盖 ${report.superseded} 条，刷新群友档案 ${report.profilesUpdated} 份${report.promotedToGlobal > 0 ? `，上升至全局记忆 ${report.promotedToGlobal} 条` : ''}。`
+  }
+
+  if (operation === 'sweep') {
+    const report = await memory.runForgettingSweep(scopeId)
+    return `遗忘曲线维护完成：清晰 ${report.vivid} / 模糊 ${report.hazy} / 沉睡 ${report.dormant} / 本次自然遗忘 ${report.newlyForgotten} 条。`
+  }
+
+  if (operation === 'profile') {
+    const rawUserId = restText || session.userId || ''
+    const canonicalUserId = rawUserId ? resolveSessionUserId(rawUserId, runtime) : ''
+    const profile = await memory.getMemberProfile(scopeId, canonicalUserId)
+    if (!profile) return `暂无 QQ:${canonicalUserId} 的群友印象档案。`
+    return [
+      `[群友印象：QQ:${profile.userId}]`,
+      `- 用户昵称：${profile.userNick || '（未知）'} | 群昵称：${profile.groupNick || '（无）'}${profile.aliases.length > 0 ? ` | 曾用名：${profile.aliases.join('、')}` : ''}`,
+      `- 熟悉度：${profile.familiarity}/100 | 互动次数：${profile.interactionCount}`,
+      `- 性格印象：${profile.traits.join('、') || '暂无'}`,
+      `- 兴趣偏好：${profile.interests.join('、') || '暂无'}`,
+      `- 已知信息：${profile.notableFacts.join('；') || '暂无'}`,
+    ].join('\n')
+  }
+
+  return '用法：lg memory <stats|list|search <词>|remember <内容>|pin <id>|forget <id>|consolidate|sweep|profile [uid]>'
+}
