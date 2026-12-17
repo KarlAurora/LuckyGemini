@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { h, type Context, type Session } from '@luckylillia/plugin-sdk'
+import { h, type Bot, type Context, type Session } from '@luckylillia/plugin-sdk'
 import type { AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
@@ -18,6 +18,7 @@ import { BYTES_PER_MB, MS_PER_MINUTE } from '../utils/math.js'
 import { escapeRegExp, formatErrorMessage } from '../utils/text.js'
 import type { ResolvedWorkspaceConfig } from '../workspace/config.js'
 import type { AffectManager, MemoryReflectionResult } from './affect.js'
+import { observeBotSelfMessage } from './chat-delivery.js'
 import {
   buildMediaResolveFileId,
   createSkippedScanOutcome,
@@ -30,6 +31,12 @@ import {
 } from './chat-scan-pipeline.js'
 import { extractRichMessageContent, type ExtractedMessageContent } from './forward.js'
 import { getPreferredDisplayName, resolveSessionIdentity } from './identity.js'
+import {
+  formatOutboundElementsForMemory,
+  OwnOutboundTracker,
+  resolveOutboundChannelScope,
+  type ChannelScopeInfo,
+} from './outbound-observer.js'
 import { GroupPresenceManager, type GroupPresenceRecord } from './presence.js'
 import {
   extractCanonicalGroupId,
@@ -78,6 +85,7 @@ const FINGERPRINT_MEDIA_SLICE = 3
 const STICKER_MAX_COLLECT_BYTES = 4 * BYTES_PER_MB
 const STICKER_CONTEXT_TAG_MAX_CHARS = 10
 const ERROR_PREVIEW_MAX_CHARS = 140
+const PENDING_SESSION_SYNC_TIMEOUT_MS = 1_000
 
 interface RecentGroupMedia {
   messageId?: string
@@ -103,6 +111,36 @@ interface ExplicitTriggerMatch {
   reason?: string
   cleanInput: string
   note?: string
+}
+
+interface PreparedIncomingSession {
+  scopeId: string
+  canonicalUserId: string
+  canonicalGroupId?: string
+  groupName?: string
+  senderIdentity: UserIdentity
+  speakerName: string
+  observedContent: string
+  messageTimestamp: number
+  richContent: ExtractedMessageContent
+  quoteId?: string
+  scopeCfg: ResolvedWorkspaceConfig
+}
+
+async function awaitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    await Promise.race([
+      promise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
 }
 
 function matchesPersonaNameMention(rawText: string, personaName: string): boolean {
@@ -240,6 +278,13 @@ export class GroupChatHandler {
   private readonly recentMediaCache = new Map<string, RecentGroupMedia[]>()
   private readonly recentForwardCache = new Map<string, RecentGroupForward[]>()
   private readonly recentIngressFingerprints = new Map<string, { at: number; botSid: string }>()
+  private readonly channelScopeCache = new Map<string, ChannelScopeInfo>()
+  private readonly observedSessionPromises = new WeakMap<
+    Session,
+    Promise<PreparedIncomingSession | undefined>
+  >()
+  private readonly pendingSessionByChannel = new Map<string, Set<Promise<unknown>>>()
+  private readonly ownOutbound: OwnOutboundTracker
   private readonly pipelineDeps: ChatScanPipelineDeps
   private isDisposed = false
   private readonly disposeAbortController = new AbortController()
@@ -257,6 +302,9 @@ export class GroupChatHandler {
     private readonly affect?: AffectManager,
     private readonly bilibiliCache?: BilibiliVideoCache,
   ) {
+    this.ownOutbound = runtime.ownOutbound ?? new OwnOutboundTracker()
+    runtime.ownOutbound = this.ownOutbound
+
     this.presence =
       presenceManager ??
       new GroupPresenceManager(
@@ -310,16 +358,43 @@ export class GroupChatHandler {
   }
 
   /**
-   * Registers the `bot/message` middleware and lifecycle disposal hook on the Cordis context.
+   * Registers the `bot/session` passive observer, `bot/message` middleware,
+   * `bot/before-send` cross-plugin outbound observer, and lifecycle disposal hook.
    */
   register(): void {
     this.ctx.effect(() => () => {
       this.dispose()
     })
 
+    // Passive tap before middleware routing so commands consumed by upstream plugins
+    // (e.g., LuckySealDice `.rd6` or LuckyMusicVoice `/music`) still enter working memory
+    // without triggering LuckyGemini reply pipelines.
+    this.ctx.on('bot/session', async (session) => {
+      if (this.isDisposed || session.type !== 'message-created') return
+      try {
+        await this.ensureSessionObserved(session)
+      } catch (error) {
+        this.ctx.logger('lucky-gemini').warn('Failed passive session observation:', error)
+      }
+    })
+
     this.ctx.on('bot/message', async (session, next) => {
       const wasHandled = await this.handleIncomingMessage(session)
       if (!wasHandled) return next()
+    })
+
+    // Cross-plugin outbound observer: captures replies sent by other plugins under the same
+    // bot account (e.g., LuckySealDice roll results) into working memory while skipping
+    // LuckyGemini's own replies and `/lg` command outputs.
+    this.ctx.on('bot/before-send', async (bot, channelId, content, next) => {
+      const isOwnSend = this.ownOutbound.isOwn(content)
+      const outgoing = await next()
+      if (!this.isDisposed && !isOwnSend && Array.isArray(outgoing) && outgoing.length > 0) {
+        await this.observeExternalBotSend(bot, channelId, outgoing).catch((error) => {
+          this.ctx.logger('lucky-gemini').warn('Failed observing external bot send:', error)
+        })
+      }
+      return outgoing
     })
   }
 
@@ -351,11 +426,12 @@ export class GroupChatHandler {
     }
     this.pendingActiveBatches.clear()
     this.pendingUnreadTurns.clear()
+    this.pendingSessionByChannel.clear()
   }
 
   /**
    * Evicts all per-scope transient caches (media, forward, cooldown, pending batch/unread,
-   * cross-bot fingerprints, and Bilibili sightings) for `scopeId`.
+   * cross-bot fingerprints, channel scope mappings, and Bilibili sightings) for `scopeId`.
    */
   clearScopeCaches(scopeId: string): void {
     this.cancelPendingActiveBatch(scopeId)
@@ -367,6 +443,11 @@ export class GroupChatHandler {
     for (const key of this.recentIngressFingerprints.keys()) {
       if (key.startsWith(fingerprintPrefix)) {
         this.recentIngressFingerprints.delete(key)
+      }
+    }
+    for (const [channelKey, info] of this.channelScopeCache.entries()) {
+      if (info.scopeId === scopeId) {
+        this.channelScopeCache.delete(channelKey)
       }
     }
     void this.bilibiliCache?.clearScopeSightings(scopeId).catch(() => {})
@@ -385,6 +466,7 @@ export class GroupChatHandler {
     this.recentMediaCache.clear()
     this.recentForwardCache.clear()
     this.recentIngressFingerprints.clear()
+    this.channelScopeCache.clear()
   }
 
   /**
@@ -512,8 +594,66 @@ export class GroupChatHandler {
     return executeLurkScanTurn(this.pipelineDeps, record, nowMs)
   }
 
-  private async handleIncomingMessage(session: Session): Promise<boolean> {
-    if (!this.shouldAcceptSessionMessage(session)) return false
+  private buildChannelKey(botSid: string, channelId: string): string {
+    return `${botSid}|${channelId}`
+  }
+
+  private rememberChannelScope(
+    botSid: string,
+    channelId: string | undefined,
+    info: ChannelScopeInfo,
+  ): void {
+    if (!channelId) return
+    setBoundedMapEntry(
+      this.channelScopeCache,
+      this.buildChannelKey(botSid, channelId),
+      info,
+      MAX_CACHED_SCOPES,
+    )
+  }
+
+  /**
+   * Idempotently extracts, validates, and records an incoming `Session` into `workingBuffer`.
+   * Shared via `WeakMap<Session, Promise>` between `bot/session` (passive pre-middleware tap)
+   * and `bot/message` (active chat pipeline) so normal messages are never double-recorded and
+   * swallowed commands (e.g., `.rd6`) are observed without triggering LuckyGemini replies.
+   */
+  private ensureSessionObserved(session: Session): Promise<PreparedIncomingSession | undefined> {
+    const existing = this.observedSessionPromises.get(session)
+    if (existing) return existing
+
+    const channelId = session.channelId ?? session.guildId ?? ''
+    const channelKey = channelId ? this.buildChannelKey(session.bot.sid, channelId) : ''
+
+    const observationPromise = this.runObserveIncomingSession(session)
+    this.observedSessionPromises.set(session, observationPromise)
+
+    if (channelKey) {
+      let pendingSet = this.pendingSessionByChannel.get(channelKey)
+      if (!pendingSet) {
+        pendingSet = new Set()
+        this.pendingSessionByChannel.set(channelKey, pendingSet)
+      }
+      pendingSet.add(observationPromise)
+      void observationPromise
+        .catch(() => {})
+        .finally(() => {
+          const currentSet = this.pendingSessionByChannel.get(channelKey)
+          if (!currentSet) return
+          currentSet.delete(observationPromise)
+          if (currentSet.size === 0) {
+            this.pendingSessionByChannel.delete(channelKey)
+          }
+        })
+    }
+
+    return observationPromise
+  }
+
+  private async runObserveIncomingSession(
+    session: Session,
+  ): Promise<PreparedIncomingSession | undefined> {
+    if (this.isDisposed || !this.shouldAcceptSessionMessage(session)) return undefined
 
     const scopeId = resolveSessionScopeId(session, this.runtime)
     const canonicalUserId = resolveSessionUserId(session.userId!, this.runtime)
@@ -523,12 +663,12 @@ export class GroupChatHandler {
       !session.isDirect &&
       !isGroupAllowedForScope(canonicalGroupId, session.guildId, this.runtime.config.chat)
     ) {
-      return false
+      return undefined
     }
 
     const scopeCfg = this.resolveScopeConfig(scopeId)
     if (!scopeCfg.chat.enabled || (session.isDirect && !scopeCfg.chat.replyInPrivate)) {
-      return false
+      return undefined
     }
 
     const richContent = await extractRichMessageContent({
@@ -551,7 +691,7 @@ export class GroupChatHandler {
       !richContent.forwardTranscript &&
       !richContent.quoteText
     ) {
-      return false
+      return undefined
     }
 
     const senderIdentity = await resolveSessionIdentity(session, canonicalUserId)
@@ -569,8 +709,15 @@ export class GroupChatHandler {
         messageTimestamp,
       )
     ) {
-      return false
+      return undefined
     }
+
+    this.rememberChannelScope(session.bot.sid, session.channelId ?? session.guildId, {
+      scopeId,
+      isDirect: Boolean(session.isDirect),
+      rawGroupId: session.guildId,
+      groupName,
+    })
 
     const quoteElement = session.elements.find((element) => element.type === 'quote')
     const quoteId =
@@ -579,6 +726,126 @@ export class GroupChatHandler {
         : quoteElement?.attrs?.id
           ? String(quoteElement.attrs.id)
           : undefined
+
+    const observedContent = buildObservedMessageContent(richContent, richContent.quoteAuthor)
+
+    await this.memory.observeMessage(
+      scopeId,
+      {
+        id: session.messageId,
+        userId: senderIdentity.userId,
+        userName: speakerName,
+        userNick: senderIdentity.userNick,
+        groupNick: senderIdentity.groupNick,
+        content: observedContent,
+        timestamp: messageTimestamp,
+        replyToUser: richContent.quoteAuthor,
+        ...(richContent.quoteIdentity ? { replyToIdentity: richContent.quoteIdentity } : {}),
+        ...(richContent.forwardIdentities.length > 0
+          ? { forwardIdentities: richContent.forwardIdentities }
+          : {}),
+        ...(richContent.mentionedIdentities.length > 0
+          ? { mentionedIdentities: richContent.mentionedIdentities }
+          : {}),
+      },
+      { groupName },
+    )
+
+    return {
+      scopeId,
+      canonicalUserId,
+      canonicalGroupId,
+      groupName,
+      senderIdentity,
+      speakerName,
+      observedContent,
+      messageTimestamp,
+      richContent,
+      quoteId,
+      scopeCfg,
+    }
+  }
+
+  private async observeExternalBotSend(
+    bot: Bot,
+    channelId: string,
+    elements: readonly h[],
+  ): Promise<void> {
+    if (this.isDisposed || !this.runtime.config.chat.enabled) return
+    if (
+      !isBotAllowedByConfig(
+        { platform: bot.platform, selfId: bot.selfId, bot },
+        this.runtime.config.chat,
+      )
+    ) {
+      return
+    }
+
+    const formattedContent = formatOutboundElementsForMemory(elements)
+    if (!formattedContent) return
+
+    // Wait briefly for any in-flight `bot/session` observation on the same channel so a user's
+    // triggering command (e.g., `.rd6`) is recorded before the plugin's reply in `workingBuffer`.
+    const channelKey = this.buildChannelKey(bot.sid, channelId)
+    const pendingObservations = this.pendingSessionByChannel.get(channelKey)
+    if (pendingObservations && pendingObservations.size > 0) {
+      await awaitWithTimeout(
+        Promise.allSettled([...pendingObservations]),
+        PENDING_SESSION_SYNC_TIMEOUT_MS,
+      )
+      if (this.isDisposed) return
+    }
+
+    const resolvedScope = resolveOutboundChannelScope({
+      bot,
+      channelId,
+      cachedChannel: this.channelScopeCache.get(channelKey),
+      presenceRecords: this.presence.listRecords(),
+      runtime: this.runtime,
+    })
+
+    if (
+      !resolvedScope.isDirect &&
+      !isGroupAllowedForScope(
+        resolvedScope.canonicalGroupId,
+        resolvedScope.rawGroupId,
+        this.runtime.config.chat,
+      )
+    ) {
+      return
+    }
+
+    const scopeCfg = this.resolveScopeConfig(resolvedScope.scopeId)
+    if (!scopeCfg.chat.enabled || (resolvedScope.isDirect && !scopeCfg.chat.replyInPrivate)) {
+      return
+    }
+
+    await observeBotSelfMessage({
+      memory: this.memory,
+      scopeId: resolvedScope.scopeId,
+      groupName: resolvedScope.groupName,
+      selfId: bot.selfId,
+      personaName: scopeCfg.persona.name,
+      content: formattedContent,
+    })
+  }
+
+  private async handleIncomingMessage(session: Session): Promise<boolean> {
+    const prepared = await this.ensureSessionObserved(session)
+    if (!prepared) return false
+
+    const {
+      scopeId,
+      canonicalUserId,
+      groupName,
+      senderIdentity,
+      speakerName,
+      observedContent,
+      messageTimestamp,
+      richContent,
+      quoteId,
+      scopeCfg,
+    } = prepared
 
     const { effectiveMedia, effectiveForwardTranscript } = this.cacheAndRecoverRichContext({
       scopeId,
@@ -589,58 +856,17 @@ export class GroupChatHandler {
       quoteId,
     })
 
-    const observedContent = buildObservedMessageContent(richContent, richContent.quoteAuthor)
-    await this.observeIncomingMessage({
+    await this.applyChatPipelineSideEffects({
       session,
       scopeId,
       groupName,
-      senderIdentity,
       speakerName,
       observedContent,
       messageTimestamp,
       richContent,
+      quoteId,
       scopeCfg,
     })
-
-    // Background parse & cache any Bilibili video links / QQ mini-program cards for on-demand multimodal recall.
-    if (scopeCfg.bilibili.enabled && this.bilibiliCache) {
-      const bilibiliLinks = extractBilibiliLinks({
-        text: richContent.text,
-        quoteText: richContent.quoteText,
-        forwardTranscript: richContent.forwardTranscript,
-        cardLinks: richContent.cardLinks,
-      })
-      if (bilibiliLinks.length > 0) {
-        this.ctx
-          .logger('lucky-gemini')
-          .info(
-            `Detected ${bilibiliLinks.length} Bilibili candidate(s) in ${scopeId}: ${bilibiliLinks.map((item) => item.dedupeKey).join(', ')}`,
-          )
-        const quoteLinks = quoteId
-          ? bilibiliLinks.filter((item) => item.source?.startsWith('引用消息'))
-          : []
-        const otherLinks = quoteId
-          ? bilibiliLinks.filter((item) => !item.source?.startsWith('引用消息'))
-          : bilibiliLinks
-        if (otherLinks.length > 0) {
-          this.bilibiliCache.enqueueBackgroundResolve(otherLinks, {
-            scopeId,
-            messageId: session.messageId,
-            sharedBy: speakerName,
-            nowMs: messageTimestamp,
-          })
-        }
-        if (quoteLinks.length > 0) {
-          this.bilibiliCache.enqueueBackgroundResolve(quoteLinks, {
-            scopeId,
-            messageId: session.messageId,
-            extraMessageIds: quoteId ? [quoteId] : undefined,
-            sharedBy: richContent.quoteAuthor || speakerName,
-            nowMs: messageTimestamp,
-          })
-        }
-      }
-    }
 
     // Branch A: Private / Direct Chat OR Legacy Mode (`presence.enabled === false`)
     if (session.isDirect || !scopeCfg.presence.enabled) {
@@ -774,50 +1000,28 @@ export class GroupChatHandler {
     return { effectiveMedia, effectiveForwardTranscript }
   }
 
-  private async observeIncomingMessage(params: {
+  private async applyChatPipelineSideEffects(params: {
     session: Session
     scopeId: string
     groupName?: string
-    senderIdentity: UserIdentity
     speakerName: string
     observedContent: string
     messageTimestamp: number
     richContent: ExtractedMessageContent
+    quoteId?: string
     scopeCfg: ResolvedWorkspaceConfig
   }): Promise<void> {
     const {
       session,
       scopeId,
       groupName,
-      senderIdentity,
       speakerName,
       observedContent,
       messageTimestamp,
       richContent,
+      quoteId,
       scopeCfg,
     } = params
-
-    await this.memory.observeMessage(
-      scopeId,
-      {
-        id: session.messageId,
-        userId: senderIdentity.userId,
-        userName: speakerName,
-        userNick: senderIdentity.userNick,
-        groupNick: senderIdentity.groupNick,
-        content: observedContent,
-        timestamp: messageTimestamp,
-        replyToUser: richContent.quoteAuthor,
-        ...(richContent.quoteIdentity ? { replyToIdentity: richContent.quoteIdentity } : {}),
-        ...(richContent.forwardIdentities.length > 0
-          ? { forwardIdentities: richContent.forwardIdentities }
-          : {}),
-        ...(richContent.mentionedIdentities.length > 0
-          ? { mentionedIdentities: richContent.mentionedIdentities }
-          : {}),
-      },
-      { groupName },
-    )
 
     if (
       this.runtime.config.chat.autoCollectStickers &&
@@ -853,6 +1057,46 @@ export class GroupChatHandler {
         })
       } catch (error) {
         this.ctx.logger('lucky-gemini').warn(`Failed updating affect state for ${scopeId}:`, error)
+      }
+    }
+
+    // Background parse & cache any Bilibili video links / QQ mini-program cards for on-demand multimodal recall.
+    if (scopeCfg.bilibili.enabled && this.bilibiliCache) {
+      const bilibiliLinks = extractBilibiliLinks({
+        text: richContent.text,
+        quoteText: richContent.quoteText,
+        forwardTranscript: richContent.forwardTranscript,
+        cardLinks: richContent.cardLinks,
+      })
+      if (bilibiliLinks.length > 0) {
+        this.ctx
+          .logger('lucky-gemini')
+          .info(
+            `Detected ${bilibiliLinks.length} Bilibili candidate(s) in ${scopeId}: ${bilibiliLinks.map((item) => item.dedupeKey).join(', ')}`,
+          )
+        const quoteLinks = quoteId
+          ? bilibiliLinks.filter((item) => item.source?.startsWith('引用消息'))
+          : []
+        const otherLinks = quoteId
+          ? bilibiliLinks.filter((item) => !item.source?.startsWith('引用消息'))
+          : bilibiliLinks
+        if (otherLinks.length > 0) {
+          this.bilibiliCache.enqueueBackgroundResolve(otherLinks, {
+            scopeId,
+            messageId: session.messageId,
+            sharedBy: speakerName,
+            nowMs: messageTimestamp,
+          })
+        }
+        if (quoteLinks.length > 0) {
+          this.bilibiliCache.enqueueBackgroundResolve(quoteLinks, {
+            scopeId,
+            messageId: session.messageId,
+            extraMessageIds: quoteId ? [quoteId] : undefined,
+            sharedBy: richContent.quoteAuthor || speakerName,
+            nowMs: messageTimestamp,
+          })
+        }
       }
     }
   }
@@ -931,9 +1175,10 @@ export class GroupChatHandler {
       this.ctx.logger('lucky-gemini').error('Failed to generate reply:', error)
       if (trigger.isExplicit) {
         const errorMessage = formatErrorMessage(error)
-        await session.reply(
+        const errorElement = this.ownOutbound.mark(
           h.text(`（agy-cli 暂时开小差了：${errorMessage.slice(0, ERROR_PREVIEW_MAX_CHARS)}）`),
         )
+        await session.reply(errorElement)
       }
     } finally {
       releaseLock()

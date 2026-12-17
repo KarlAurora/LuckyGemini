@@ -167,7 +167,10 @@ export function registerGuardedCommand(
     }
     const argText = decodePlainCommandArg(typeof rawArg === 'string' ? rawArg : '')
     const output = await spec.handler({ deps, session, scopeId, argText })
+    if (!output) return undefined
     // Always wrap string replies in `h.text(...)` so Satori never XML-parses user-controlled text.
-    return output ? h.text(output) : undefined
+    const replyElement = h.text(output)
+    deps.runtime.ownOutbound?.mark(replyElement)
+    return replyElement
   })
 }

@@ -3,6 +3,7 @@ import type { Config } from '../config.js'
 import { resolvePersonaAndStyleLayers } from '../persona/presets.js'
 import type { LanguageStyleConfig, PersonaConfig, PersonaPreset } from '../persona/types.js'
 import type { WorkspaceConfigManager } from '../workspace/config.js'
+import type { OwnOutboundTracker } from './outbound-observer.js'
 
 const GROUP_SCOPE_PREFIX = 'group:'
 
@@ -13,6 +14,7 @@ export interface ChatRuntimeState {
   config: Config
   filePresets: Map<string, PersonaPreset>
   workspaces?: WorkspaceConfigManager
+  ownOutbound?: OwnOutboundTracker
 }
 
 /**

@@ -49,6 +49,7 @@ import {
 } from './chat-delivery.js'
 import { formatReactionCatalogHint } from './emoji-catalog.js'
 import { formatMessageForLoreScan } from './identity.js'
+import type { OwnOutboundTracker } from './outbound-observer.js'
 import { getQQInternal } from './platform.js'
 import {
   computeLurkScanProbability,
@@ -673,6 +674,7 @@ async function finalizeAutonomousScanDelivery(params: {
     stickers: params.deps.stickers,
     defaultMessageId: params.defaultMessageId,
     defaultUserId: params.defaultUserId,
+    ownOutbound: params.deps.runtime.ownOutbound,
   })
 
   if (params.actions.isSilent || delivered.hasSpoken || !delivered.hasDeliveryFailure) {
@@ -1147,6 +1149,7 @@ export async function executeActiveScanTurn(
       const elements = options.triggerMessageId
         ? [h.quote(options.triggerMessageId), errorText]
         : [errorText]
+      deps.runtime.ownOutbound?.mark(elements)
       await record.bot.sendMessage(record.channelId, elements).catch(() => {})
     }
     return createSkippedScanOutcome(record.mode, 'error')
@@ -1165,6 +1168,7 @@ async function deliverDirectReplyBubbles(params: {
   multiBubbleDelayMs: number
   supportsNativeFace: boolean
   roster: ParticipantRosterEntry[]
+  ownOutbound?: OwnOutboundTracker
 }): Promise<{ firstSentMessageId?: string; spokenMemoryChunks: string[] }> {
   let firstSentMessageId: string | undefined
   const spokenMemoryChunks: string[] = []
@@ -1177,6 +1181,7 @@ async function deliverDirectReplyBubbles(params: {
       supportsFace: params.supportsNativeFace,
       resolveAtTarget: resolveDirectAtTarget,
     })
+    params.ownOutbound?.mark(fragment)
     try {
       let sentMessages
       if (index === 0 && params.quoteReply) {
@@ -1204,6 +1209,7 @@ async function deliverDirectReplyStickers(params: {
   stickerQueries: string[]
   hasSpokenText: boolean
   initialMessageId?: string
+  ownOutbound?: OwnOutboundTracker
 }): Promise<{ firstSentMessageId?: string; sentStickers: string[] }> {
   let firstSentMessageId = params.initialMessageId
   const sentStickers: string[] = []
@@ -1216,9 +1222,11 @@ async function deliverDirectReplyStickers(params: {
     const dataUrl = await params.stickers.readStickerDataUrl(matchedSticker.id)
     if (!dataUrl) continue
     try {
+      const imageElement = h.image(dataUrl)
+      params.ownOutbound?.mark(imageElement)
       const sentMessages = params.hasSpokenText
-        ? await params.session.sendQueued(h.image(dataUrl), DIRECT_STICKER_QUEUE_DELAY_MS)
-        : await params.session.send(h.image(dataUrl))
+        ? await params.session.sendQueued(imageElement, DIRECT_STICKER_QUEUE_DELAY_MS)
+        : await params.session.send(imageElement)
       if (!firstSentMessageId && sentMessages?.[0]?.id) {
         firstSentMessageId = String(sentMessages[0].id)
       }
@@ -1397,6 +1405,7 @@ export async function executeDirectReplyTurn(
       multiBubbleDelayMs: scopeCfg.chat.multiBubbleDelayMs,
       supportsNativeFace: turnContext.supportsNativeFace,
       roster,
+      ownOutbound: deps.runtime.ownOutbound,
     })
 
     let firstSentMessageId = textDelivery.firstSentMessageId
@@ -1408,6 +1417,7 @@ export async function executeDirectReplyTurn(
         stickerQueries: actions.stickers,
         hasSpokenText: cleanedBubbles.length > 0,
         initialMessageId: firstSentMessageId,
+        ownOutbound: deps.runtime.ownOutbound,
       })
       firstSentMessageId = stickerDelivery.firstSentMessageId
       sentStickers = stickerDelivery.sentStickers

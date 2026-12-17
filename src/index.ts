@@ -7,6 +7,7 @@ import { AffectManager } from './bot/affect.js'
 import { GroupChatHandler } from './bot/chat-handler.js'
 import { registerLuckyGeminiCommands } from './bot/commands.js'
 import { BotEventHandler } from './bot/events.js'
+import { OwnOutboundTracker } from './bot/outbound-observer.js'
 import { GroupPresenceManager } from './bot/presence.js'
 import {
   resolveEffectivePersonaAndStyle,
@@ -487,6 +488,7 @@ export function apply(
     config,
     filePresets: new Map(),
     workspaces,
+    ownOutbound: new OwnOutboundTracker(),
   }
 
   const presence = new GroupPresenceManager(config.presence, (scopeId) =>

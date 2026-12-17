@@ -815,6 +815,7 @@ export class BotEventHandler {
         multiBubbleDelayMs: scopeChat.multiBubbleDelayMs,
         stickers: this.stickers,
         maxStickersPerTurn: MAX_EVENT_STICKERS_PER_TURN,
+        ownOutbound: this.runtime.ownOutbound,
       })
 
       if (delivered.hasSpoken && lore) {

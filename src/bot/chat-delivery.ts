@@ -14,6 +14,7 @@ import {
   type ResolvedAtTarget,
 } from './actions.js'
 import { extractWorkingMessageIdentity, stripUserIdPrefix } from './identity.js'
+import type { OwnOutboundTracker } from './outbound-observer.js'
 import type { GroupPresenceRecord } from './presence.js'
 import type { StickerManager } from './stickers.js'
 
@@ -277,6 +278,7 @@ export async function sendBubbleStickers(params: {
   sentStickersCount: number
   bubbleIndex: number
   delayMs: number
+  ownOutbound?: OwnOutboundTracker
 }): Promise<{
   sentMessageIds: string[]
   spokenSummaries: string[]
@@ -299,7 +301,9 @@ export async function sendBubbleStickers(params: {
       await sleep(Math.min(MAX_STICKER_BUBBLE_DELAY_MS, Math.max(0, params.delayMs)))
     }
     try {
-      const sentMessages = await params.bot.sendMessage(params.channelId, h.image(dataUrl))
+      const imageElement = h.image(dataUrl)
+      params.ownOutbound?.mark(imageElement)
+      const sentMessages = await params.bot.sendMessage(params.channelId, imageElement)
       const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
       if (sentId) sentMessageIds.push(sentId)
       spokenSummaries.push(`[发表情包:${stickerQuery}]`)
@@ -327,6 +331,7 @@ async function sendBubbleTextChunks(params: {
   supportsNativeFace: boolean
   delayMs: number
   bubbleIndex: number
+  ownOutbound?: OwnOutboundTracker
 }): Promise<{
   sentMessageIds: string[]
   spokenSummaries: string[]
@@ -352,6 +357,7 @@ async function sendBubbleTextChunks(params: {
       await sleep(params.delayMs)
     }
     try {
+      params.ownOutbound?.mark(elements)
       const sentMessages = await params.bot.sendMessage(params.channelId, elements)
       const sentId = sentMessages?.[0]?.id ? String(sentMessages[0].id) : undefined
       if (sentId) sentMessageIds.push(sentId)
@@ -381,6 +387,7 @@ export async function deliverReplyBubblesAndStickers(params: {
   stickers?: StickerManager
   maxStickersPerTurn?: number
   resolveQuoteMessageId?: (replyToRef: string) => string | undefined
+  ownOutbound?: OwnOutboundTracker
 }): Promise<BubbleDeliveryResult> {
   const sentMessageIds: string[] = []
   const spokenSummaries: string[] = []
@@ -410,6 +417,7 @@ export async function deliverReplyBubblesAndStickers(params: {
         supportsNativeFace: params.supportsNativeFace,
         delayMs,
         bubbleIndex,
+        ownOutbound: params.ownOutbound,
       })
       sentMessageIds.push(...textResult.sentMessageIds)
       spokenSummaries.push(...textResult.spokenSummaries)
@@ -427,6 +435,7 @@ export async function deliverReplyBubblesAndStickers(params: {
         sentStickersCount,
         bubbleIndex,
         delayMs,
+        ownOutbound: params.ownOutbound,
       })
       sentMessageIds.push(...stickerResult.sentMessageIds)
       spokenSummaries.push(...stickerResult.spokenSummaries)
@@ -486,6 +495,7 @@ export async function deliverAutonomousActions(params: {
   stickers?: StickerManager
   defaultMessageId?: string
   defaultUserId?: string
+  ownOutbound?: OwnOutboundTracker
 }): Promise<AutonomousDeliveryResult> {
   const { record, persona, chatCfg, actions, indexedMessages, profiles, supportsNativeFace } = params
 
@@ -544,6 +554,7 @@ export async function deliverAutonomousActions(params: {
     // Do not fall back to quoting an unrelated latest message when `[[reply:ref]]` fails to match.
     resolveQuoteMessageId: (replyToRef) =>
       resolveMessageId(replyToRef, indexedMessages, { shouldFallbackToDefault: false }),
+    ownOutbound: params.ownOutbound,
   })
 
   const memorySummary = [
