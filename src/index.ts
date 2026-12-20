@@ -101,6 +101,7 @@ export interface LuckyGeminiApplyOptions {
     lorebook: LorebookEngine
     bilibiliCache: BilibiliVideoCache
     chatHandler: GroupChatHandler
+    initialAssetsReady: Promise<void>
   }) => void
 }
 
@@ -153,11 +154,16 @@ function createAssetReloader(params: {
     const personasDir = params.runtime.config.persona.presetsDir.trim() || defaultPersonasDir
     const lorebooksDir = params.runtime.config.lorebook.lorebooksDir.trim() || defaultLorebooksDir
 
-    params.runtime.filePresets = await loadPersonaPresetsFromDir(personasDir)
+    const [filePresets, fileBooks] = await Promise.all([
+      loadPersonaPresetsFromDir(personasDir),
+      loadLorebooksFromDir(lorebooksDir),
+    ])
+
+    params.runtime.filePresets = filePresets
     params.workspaces.setFilePresets(params.runtime.filePresets)
 
+    // Swap lorebooks synchronously after disk I/O finishes so concurrent scans never see an empty window.
     params.lorebook.clearBooks()
-    const fileBooks = await loadLorebooksFromDir(lorebooksDir)
     for (const book of fileBooks) {
       params.lorebook.registerBook(book, true)
     }
@@ -573,7 +579,12 @@ export function apply(
   const stickers = new StickerManager(getDataDir)
 
   const reloadAssets = createAssetReloader({ getDataDir, runtime, workspaces, lorebook })
-  void reloadAssets().catch((err) => logger.warn('Initial asset load failed:', err))
+  const initialAssetsReady = reloadAssets().then(
+    () => undefined,
+    (err) => {
+      logger.warn('Initial asset load failed:', err)
+    },
+  )
 
   // Register native Cordis `ctx.ai` service powered by `agy-cli` (with multimodal & persona API)
   ctx.plugin(AgyAiProviderService, {
@@ -702,6 +713,7 @@ export function apply(
       lorebook,
       bilibiliCache,
       chatHandler: handler,
+      initialAssetsReady,
     })
     botCtx.effect(() => () => {
       if (activeChatHandler === handler) {

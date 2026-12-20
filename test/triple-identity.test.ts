@@ -275,6 +275,11 @@ describe('Triple identity (QQ号 - 用户昵称 - 群昵称) in forwards, messag
     const capturedRequests: AgyRunRequest[] = []
     let lorebookRef: LorebookEngine | undefined
     let memoryRef: GroupMemoryManager | undefined
+    let initialAssetsReady: Promise<void> | undefined
+    let resolveReady: (() => void) | undefined
+    const runtimeReady = new Promise<void>((resolve) => {
+      resolveReady = resolve
+    })
 
     const mockExecutor: AgyExecutor = {
       async run(req) {
@@ -307,13 +312,16 @@ describe('Triple identity (QQ号 - 用户昵称 - 群昵称) in forwards, messag
     app.ctx.plugin((ctx) =>
       LuckyGemini.apply(ctx, config, {
         executor: mockExecutor,
-        onRuntimeReady: ({ lorebook, memory }) => {
+        onRuntimeReady: ({ lorebook, memory, initialAssetsReady: readyPromise }) => {
           lorebookRef = lorebook
           memoryRef = memory
+          initialAssetsReady = readyPromise
+          resolveReady?.()
         },
       }),
     )
-    await new Promise((r) => setTimeout(r, 60))
+    await runtimeReady
+    await initialAssetsReady
 
     expect(lorebookRef).toBeDefined()
     lorebookRef!.registerBook(
@@ -407,6 +415,11 @@ describe('Triple identity (QQ号 - 用户昵称 - 群昵称) in forwards, messag
     const app2 = await createTestApp()
     const capturedPresence: AgyRunRequest[] = []
     let lorebook2: LorebookEngine | undefined
+    let initialAssetsReady2: Promise<void> | undefined
+    let resolveReady2: (() => void) | undefined
+    const runtimeReady2 = new Promise<void>((resolve) => {
+      resolveReady2 = resolve
+    })
     const mockExecutor2: AgyExecutor = {
       async run(req) {
         capturedPresence.push(req)
@@ -427,12 +440,15 @@ describe('Triple identity (QQ号 - 用户昵称 - 群昵称) in forwards, messag
     app2.ctx.plugin((ctx) =>
       LuckyGemini.apply(ctx, cfg2, {
         executor: mockExecutor2,
-        onRuntimeReady: ({ lorebook }) => {
+        onRuntimeReady: ({ lorebook, initialAssetsReady: readyPromise }) => {
           lorebook2 = lorebook
+          initialAssetsReady2 = readyPromise
+          resolveReady2?.()
         },
       }),
     )
-    await new Promise((r) => setTimeout(r, 60))
+    await runtimeReady2
+    await initialAssetsReady2
     lorebook2!.registerBook(
       parseLorebookJson(
         {
