@@ -196,13 +196,18 @@ describe('Phase 4 lorebook, persona, parser & WebUI route fixes', () => {
     })
     expect(err.kind).toBe('server')
 
-    // P2-17: single-space model row parsed, ID  Name header ignored
+    // P2-17: single-space model row parsed, ID  Name header ignored, and Claude models filtered out
     const models = parseAgyModelsOutput(
-      ['ID  Name', 'gemini-4-neon-high Gemini 4 Neon (High)', 'claude-sonnet-5 Claude 5'].join('\n'),
+      [
+        'ID  Name',
+        'gemini-4-neon-high Gemini 4 Neon (High)',
+        'gpt-5-mini GPT 5 Mini',
+        'claude-sonnet-5 Claude 5',
+      ].join('\n'),
     )
     expect(models).toEqual([
       { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
-      { id: 'claude-sonnet-5', label: 'Claude 5' },
+      { id: 'gpt-5-mini', label: 'GPT 5 Mini' },
     ])
 
     // P2-18: step_update DONE snapshot marks isCumulative: true

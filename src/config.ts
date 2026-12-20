@@ -276,7 +276,7 @@ export const Config: Schema<Config> = Schema.object({
   agy: Schema.object({
     binaryPath: Schema.string().default(DEFAULT_AGY_BINARY_PATH).description('原生 agy-cli 可执行文件路径或命令名（默认 agy）'),
     serviceName: Schema.string().default('agy-cli').description('注册到 LuckyLilliaBot ctx.ai 的服务名称'),
-    defaultModel: Schema.string().default('').description('默认模型 ID（留空使用 agy 默认模型，可通过 `/lg models` 查看）'),
+    defaultModel: Schema.string().default('').description('默认模型 ID（留空使用 agy 默认模型，可通过 `/lg models` 查看；禁止接入 Claude/Anthropic 系列模型）'),
     models: Schema.array(Schema.string())
       .default([
         'gemini-4-neon-medium',
@@ -284,7 +284,7 @@ export const Config: Schema<Config> = Schema.object({
         'gemini-4-hydrogen-medium',
         'gemini-4-carbon-medium',
       ])
-      .description('提供给其他插件选择的模型列表（运行时也可自动发现 `agy models`）'),
+      .description('提供给其他插件选择的模型列表（运行时自动发现 `agy models`，且自动过滤并阻断 Claude/Anthropic 系列模型）'),
     effort: Schema.union([
       Schema.const('' as const).description('跟随模型默认'),
       Schema.const('none' as const),

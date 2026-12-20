@@ -1,3 +1,4 @@
+import { assertNonClaudeModel } from '../agy/claude-guard.js'
 import type { AgyExecutor } from '../agy/types.js'
 import {
   cleanIdentityString,
@@ -699,6 +700,7 @@ export async function extractMemoriesFromConversation(params: {
   }
 
   try {
+    assertNonClaudeModel(params.model, '记忆提炼专用模型')
     const prompt = buildExtractionPrompt({
       messages: params.messages,
       existingMemories: params.existingMemories,
@@ -710,6 +712,7 @@ export async function extractMemoriesFromConversation(params: {
       jsonSchema: EXTRACTION_JSON_SCHEMA,
       timeoutMs: EXTRACTION_TIMEOUT_MS,
     })
+    assertNonClaudeModel(result.model, '记忆提炼实际返回模型')
 
     const parsed = result.structuredOutput ?? tryParseJson(result.text)
     if (parsed && typeof parsed === 'object') {

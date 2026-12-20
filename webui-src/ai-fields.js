@@ -1,12 +1,14 @@
 import { createElement as h } from 'react'
 import { SelectInput } from '@luckylillia/plugin-sdk/webui'
-import { useAis } from './api.js'
+import { isBlockedClaudeModel, useAis } from './api.js'
 import { ERROR_TEXT_STYLE, STACK_SM_STYLE } from './styles.js'
 
 /** Schema field renderer for `.role('ai')` allowing other plugins to pick an AI service. */
 export function AiField({ value, onChange, error }) {
   const providerListState = useAis()
-  const providers = providerListState?.ais ?? []
+  const providers = (providerListState?.ais ?? []).filter(
+    (provider) => !isBlockedClaudeModel(provider?.name),
+  )
   const options = [
     { value: '', label: '跟随默认服务' },
     ...providers.map((provider) => ({ value: provider.name, label: provider.name })),
@@ -24,10 +26,14 @@ export function AiModelField({ value, onChange, error }) {
   const providerListState = useAis()
   const selection =
     typeof value === 'string' ? { ai: value, model: '' } : value ?? { ai: '', model: '' }
-  const providers = providerListState?.ais ?? []
+  const providers = (providerListState?.ais ?? []).filter(
+    (provider) => !isBlockedClaudeModel(provider?.name),
+  )
   const activeName = selection.ai || providerListState?.default || providers[0]?.name || ''
   const activeProvider = providers.find((entry) => entry.name === activeName)
-  const models = Array.isArray(activeProvider?.models) ? activeProvider.models : []
+  const models = (Array.isArray(activeProvider?.models) ? activeProvider.models : []).filter(
+    (modelId) => !isBlockedClaudeModel(modelId),
+  )
   const providerOptions = [
     { value: '', label: '跟随默认服务' },
     ...providers.map((entry) => ({ value: entry.name, label: entry.name })),

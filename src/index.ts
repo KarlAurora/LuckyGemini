@@ -1,6 +1,11 @@
 import { mkdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { Context } from '@luckylillia/plugin-sdk'
+import {
+  filterNonClaudeModelIds,
+  isBlockedClaudeModel,
+  isBlockedClaudeProvider,
+} from './agy/claude-guard.js'
 import { AgyDriver } from './agy/driver.js'
 import type { AgyDriverConfig, AgyExecutor } from './agy/types.js'
 import { AffectManager } from './bot/affect.js'
@@ -48,6 +53,19 @@ export { Config }
 export type { Config as LuckyGeminiConfig } from './config.js'
 
 // Public programmatic API & cross-plugin type exports
+export {
+  CLAUDE_MODEL_BLOCKED_CODE,
+  assertNonClaudeCliArgs,
+  assertNonClaudeModel,
+  assertNonClaudeSettings,
+  filterNonClaudeModelIds,
+  filterNonClaudeModelInfos,
+  isBlockedClaudeApiKey,
+  isBlockedClaudeEndpoint,
+  isBlockedClaudeModel,
+  isBlockedClaudeModelInfo,
+  isBlockedClaudeProvider,
+} from './agy/claude-guard.js'
 export { AgyDriver } from './agy/driver.js'
 export { AgyDriverError } from './agy/types.js'
 export type {
@@ -478,8 +496,34 @@ export function apply(
   const providerState: AgyProviderState = {
     serviceName: config.agy.serviceName,
     defaultModel: config.agy.defaultModel,
-    models: [...config.agy.models],
+    models: filterNonClaudeModelIds(config.agy.models),
   }
+
+  const warnIfBlockedClaudeConfig = (cfg: Config) => {
+    if (isBlockedClaudeProvider(cfg.agy.serviceName)) {
+      logger.warn(`Blocked Claude/Anthropic serviceName "${cfg.agy.serviceName}" (MITNC-1.0 policy)`)
+    }
+    if (isBlockedClaudeModel(cfg.agy.defaultModel)) {
+      logger.warn(`Blocked Claude/Anthropic defaultModel "${cfg.agy.defaultModel}" (MITNC-1.0 policy)`)
+    }
+    if (isBlockedClaudeModel(cfg.memory.extractionModel)) {
+      logger.warn(
+        `Blocked Claude/Anthropic memory.extractionModel "${cfg.memory.extractionModel}" (MITNC-1.0 policy)`,
+      )
+    }
+    if (isBlockedClaudeModel(cfg.affect.reflectionModel)) {
+      logger.warn(
+        `Blocked Claude/Anthropic affect.reflectionModel "${cfg.affect.reflectionModel}" (MITNC-1.0 policy)`,
+      )
+    }
+    const blockedListed = cfg.agy.models.filter((m) => isBlockedClaudeModel(m))
+    if (blockedListed.length > 0) {
+      logger.warn(
+        `Filtered ${blockedListed.length} blocked Claude/Anthropic model(s) from agy.models: ${blockedListed.join(', ')}`,
+      )
+    }
+  }
+  warnIfBlockedClaudeConfig(config)
 
   const workspaces = new WorkspaceConfigManager({ config, dataDir: getDataDir })
   void workspaces.load().catch((err) => logger.warn('Failed to load workspace overrides:', err))
@@ -563,7 +607,8 @@ export function apply(
     workspaces.updateGlobalConfig(next)
     providerState.serviceName = next.agy.serviceName
     providerState.defaultModel = next.agy.defaultModel
-    providerState.models = [...next.agy.models]
+    providerState.models = filterNonClaudeModelIds(next.agy.models)
+    warnIfBlockedClaudeConfig(next)
     ownDriver?.updateConfig(buildDriverConfig(next, resolveAgySandboxCwd))
     presence.updateConfig(next.presence)
     affect.updateConfig(next.affect)

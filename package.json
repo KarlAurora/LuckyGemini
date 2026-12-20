@@ -51,7 +51,7 @@
     "lorebook",
     "memory"
   ],
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "peerDependencies": {
     "@luckylillia/plugin-sdk": "^1.0.1"
   },

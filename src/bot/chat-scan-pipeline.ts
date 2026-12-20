@@ -1,4 +1,5 @@
 import { h, type Context, type Session } from '@luckylillia/plugin-sdk'
+import { assertNonClaudeModel } from '../agy/claude-guard.js'
 import type { AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
@@ -465,6 +466,7 @@ export async function runLlmAndApplyMetaActions(params: {
   scopeId: string
   groupName?: string
 }): Promise<ParsedModelActions> {
+  assertNonClaudeModel(params.model, '群聊对话模型')
   const llmResult = await params.driver.run({
     prompt: params.prompt,
     model: params.model || undefined,
@@ -472,6 +474,7 @@ export async function runLlmAndApplyMetaActions(params: {
     ...(params.stagedDir ? { addDirs: [params.stagedDir] } : {}),
     ...(params.signal ? { signal: params.signal } : {}),
   })
+  assertNonClaudeModel(llmResult.model, '群聊对话实际返回模型')
 
   const actions = parseModelActions(llmResult.text, {
     multiBubbleDelimiter: params.multiBubbleDelimiter,

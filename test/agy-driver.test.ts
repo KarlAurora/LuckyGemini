@@ -13,7 +13,7 @@ import {
 import { AgyDriverError } from '../src/agy/types.js'
 
 describe('agy-cli parsers', () => {
-  it('parses agy models tab-separated output', () => {
+  it('parses agy models tab-separated output and filters out blocked Claude models', () => {
     const sample = [
       'Fetching available models...',
       'gemini-4-neon-high\tGemini 4 Neon (High)',
@@ -25,7 +25,6 @@ describe('agy-cli parsers', () => {
     expect(models).toEqual([
       { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
       { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
-      { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
     ])
   })
 

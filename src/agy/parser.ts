@@ -1,5 +1,6 @@
 import { parseFiniteNumber } from '../utils/math.js'
 import { extractFirstJsonObject } from '../utils/text.js'
+import { isBlockedClaudeModelInfo } from './claude-guard.js'
 import type { AgyErrorKind, AgyModelInfo, AgyStreamEvent, AgyUsage } from './types.js'
 
 const THINK_OPEN = '<think>'
@@ -439,6 +440,7 @@ export function parseAgyModelsOutput(stdout: string): AgyModelInfo[] {
     }
 
     if (!modelId || modelId.endsWith('...') || seenIds.has(modelId)) continue
+    if (isBlockedClaudeModelInfo({ id: modelId, label })) continue
     seenIds.add(modelId)
     models.push({ id: modelId, label })
   }

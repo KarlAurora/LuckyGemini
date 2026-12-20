@@ -5,6 +5,12 @@ import { join } from 'node:path'
 import { MS_PER_MINUTE, MS_PER_SECOND } from '../utils/math.js'
 import { formatErrorMessage } from '../utils/text.js'
 import {
+  assertNonClaudeCliArgs,
+  assertNonClaudeModel,
+  assertNonClaudeSettings,
+  filterNonClaudeModelInfos,
+} from './claude-guard.js'
+import {
   classifyAgyError,
   parseAgyJsonOutput,
   parseAgyModelsOutput,
@@ -118,6 +124,7 @@ interface StreamLineProcessor {
   processLine(line: string): string | undefined
   flushFilter(): string
   getStreamError(): string | undefined
+  getObservedModel(): string | undefined
 }
 
 function isWindowsShellScript(binaryPath: string): boolean {
@@ -312,11 +319,20 @@ function createStreamLineProcessor(): StreamLineProcessor {
   let emittedSnapshot = ''
   let hasEmittedDelta = false
   let streamError: string | undefined
+  let observedModel: string | undefined
 
   return {
     processLine(line: string): string | undefined {
       const event = parseAgyStreamLine(line)
       if (!event) return undefined
+
+      if (event.type === 'init') {
+        if (event.model) {
+          observedModel = event.model
+          assertNonClaudeModel(event.model, 'agy-cli 实际会话模型')
+        }
+        return undefined
+      }
 
       if (event.type === 'error') {
         streamError = event.message
@@ -338,11 +354,17 @@ function createStreamLineProcessor(): StreamLineProcessor {
         return undefined
       }
 
-      if (event.type === 'result' && !hasEmittedDelta && event.text) {
-        const visible = filter.push(event.text)
-        if (visible) {
-          hasEmittedDelta = true
-          return visible
+      if (event.type === 'result') {
+        if (event.model) {
+          observedModel = event.model
+          assertNonClaudeModel(event.model, 'agy-cli 实际返回模型')
+        }
+        if (!hasEmittedDelta && event.text) {
+          const visible = filter.push(event.text)
+          if (visible) {
+            hasEmittedDelta = true
+            return visible
+          }
         }
       }
 
@@ -357,6 +379,10 @@ function createStreamLineProcessor(): StreamLineProcessor {
 
     getStreamError(): string | undefined {
       return streamError
+    },
+
+    getObservedModel(): string | undefined {
+      return observedModel
     },
   }
 }
@@ -476,6 +502,7 @@ export class AgyDriver implements AgyExecutor {
       ...(request.settingsJson ?? {}),
     }
 
+    assertNonClaudeSettings(merged)
     return Object.keys(merged).length > 0 ? merged : undefined
   }
 
@@ -497,6 +524,10 @@ export class AgyDriver implements AgyExecutor {
     }
 
     const model = request.model?.trim() || this.config.defaultModel.trim()
+    assertNonClaudeModel(model)
+    assertNonClaudeCliArgs(this.config.binaryArgs)
+    assertNonClaudeCliArgs(this.config.extraArgs)
+    assertNonClaudeCliArgs(request.extraArgs)
     if (model) args.push('--model', model)
 
     const effort = request.effort ?? this.config.effort
@@ -608,6 +639,13 @@ export class AgyDriver implements AgyExecutor {
 
   /** Executes a single non-streaming `agy-cli` prompt and returns the parsed JSON result. */
   async run(request: AgyRunRequest): Promise<AgyRunResult> {
+    assertNonClaudeModel(request.model?.trim() || this.config.defaultModel.trim())
+    assertNonClaudeCliArgs(this.config.binaryArgs)
+    assertNonClaudeCliArgs(this.config.extraArgs)
+    assertNonClaudeCliArgs(request.extraArgs)
+    assertNonClaudeSettings(this.config.settingsJson)
+    assertNonClaudeSettings(request.settingsJson)
+
     const release = await this.semaphore.acquire(request.signal)
     const startedAtMs = Date.now()
     const cleanups: Array<() => Promise<void>> = []
@@ -650,6 +688,8 @@ export class AgyDriver implements AgyExecutor {
         })
       }
 
+      assertNonClaudeModel(parsed.model, 'agy-cli 实际返回的模型')
+
       return {
         text: parsed.text,
         model: parsed.model,
@@ -670,6 +710,13 @@ export class AgyDriver implements AgyExecutor {
 
   /** Executes a streaming `agy-cli` prompt and yields visible answer text chunks. */
   async *stream(request: AgyRunRequest): AsyncIterable<string> {
+    assertNonClaudeModel(request.model?.trim() || this.config.defaultModel.trim())
+    assertNonClaudeCliArgs(this.config.binaryArgs)
+    assertNonClaudeCliArgs(this.config.extraArgs)
+    assertNonClaudeCliArgs(request.extraArgs)
+    assertNonClaudeSettings(this.config.settingsJson)
+    assertNonClaudeSettings(request.settingsJson)
+
     const release = await this.semaphore.acquire(request.signal)
     const cleanups: Array<() => Promise<void>> = []
     let child: ChildProcess | undefined
@@ -795,7 +842,7 @@ export class AgyDriver implements AgyExecutor {
       })
     }
 
-    const models = parseAgyModelsOutput(stdout)
+    const models = filterNonClaudeModelInfos(parseAgyModelsOutput(stdout))
     this.cachedModels = { fetchedAt: Date.now(), models }
     return [...models]
   }

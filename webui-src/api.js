@@ -5,6 +5,17 @@ const AI_LIST_CACHE_TTL_MS = 5_000
 const BYTES_PER_KB = 1024
 const BYTES_PER_MB = 1024 * 1024
 const BLOB_REVOKE_DELAY_MS = 1_000
+const ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/g
+const CLAUDE_DIRECT_RE = /claude|anthropic/i
+const CLAUDE_FAMILY_RE = /(?:^|[^a-z])(?:sonnet|opus|haiku)(?:[^a-z]|$)/i
+
+/** Returns true if a model ID or provider name belongs to Claude / Anthropic (blocked by MITNC-1.0). */
+export function isBlockedClaudeModel(value) {
+  if (typeof value !== 'string') return false
+  const normalized = value.normalize('NFKC').replace(ZERO_WIDTH_RE, '').trim()
+  if (!normalized) return false
+  return CLAUDE_DIRECT_RE.test(normalized) || CLAUDE_FAMILY_RE.test(normalized)
+}
 
 /** Extracts a concise error message string from an unknown thrown value. */
 export function getErrorMessage(error) {

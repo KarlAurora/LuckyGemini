@@ -8,6 +8,14 @@ import type {
   ChatOptions,
   ChatResult,
 } from '@luckylillia/plugin-aiprovider'
+import {
+  CLAUDE_MODEL_BLOCKED_CODE,
+  filterNonClaudeModelIds,
+  filterNonClaudeModelInfos,
+  formatClaudeBlockedMessage,
+  isBlockedClaudeModel,
+  isBlockedClaudeProvider,
+} from '../agy/claude-guard.js'
 import { formatChatMessagesForAgy } from '../agy/message-format.js'
 import { AgyDriverError, type AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
@@ -163,7 +171,25 @@ export class AgyAiProviderService extends Service implements AiProvider {
     ]
       .map((modelId) => modelId.trim())
       .filter(Boolean)
-    return [...new Set(merged)]
+    return [...new Set(filterNonClaudeModelIds(merged))]
+  }
+
+  private assertAllowedTarget(serviceName: string, requestedModel?: string): void {
+    if (isBlockedClaudeProvider(serviceName)) {
+      throw new LuckyAiError(
+        formatClaudeBlockedMessage(`不允许接入服务源 "${serviceName}"`),
+        'config',
+        { ai: serviceName, code: CLAUDE_MODEL_BLOCKED_CODE },
+      )
+    }
+    const candidate = requestedModel?.trim() || this.state.defaultModel.trim()
+    if (isBlockedClaudeModel(candidate)) {
+      throw new LuckyAiError(
+        formatClaudeBlockedMessage(`不允许使用模型 "${candidate}"`),
+        'config',
+        { ai: serviceName, code: CLAUDE_MODEL_BLOCKED_CODE },
+      )
+    }
   }
 
   private async prepareTurn(
@@ -223,7 +249,7 @@ export class AgyAiProviderService extends Service implements AiProvider {
 
   /** Queries `agy-cli` for live available models and merges them into the cached catalog. */
   async discoverModels(forceRefresh = false): Promise<string[]> {
-    const models = await this.driver.listModels({ forceRefresh })
+    const models = filterNonClaudeModelInfos(await this.driver.listModels({ forceRefresh }))
     this.discoveredModels = models.map((modelInfo) => modelInfo.id)
     return this.getEffectiveModels()
   }
@@ -306,6 +332,7 @@ export class AgyAiProviderService extends Service implements AiProvider {
     let staged: StagedMediaBundle | undefined
 
     try {
+      this.assertAllowedTarget(serviceName, options.model)
       const prepared = await this.prepareTurn(input, options)
       staged = prepared.staged
       const result = await this.driver.run({
@@ -315,6 +342,13 @@ export class AgyAiProviderService extends Service implements AiProvider {
         signal: options.signal,
         ...(staged?.dir ? { addDirs: [staged.dir] } : {}),
       })
+      if (isBlockedClaudeModel(result.model)) {
+        throw new LuckyAiError(
+          formatClaudeBlockedMessage(`agy-cli 实际返回了禁止的模型 "${result.model}"`),
+          'config',
+          { ai: serviceName, code: CLAUDE_MODEL_BLOCKED_CODE },
+        )
+      }
       stats.latency = Date.now() - startedAtMs
       return {
         text: result.text,
@@ -343,6 +377,7 @@ export class AgyAiProviderService extends Service implements AiProvider {
     let staged: StagedMediaBundle | undefined
 
     try {
+      this.assertAllowedTarget(serviceName, options.model)
       const prepared = await this.prepareTurn(input, options)
       staged = prepared.staged
       for await (const chunk of this.driver.stream({

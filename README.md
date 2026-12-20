@@ -148,4 +148,6 @@ $$R(t) = \exp\left(-\frac{\Delta t \cdot \text{rate}}{S}\right)$$
 
 ## License
 
-MIT
+MIT + NO CLAUDE License (MITNC-1.0, `LicenseRef-MITNC-1.0`) — 详见 [LICENSE](./LICENSE)。
+
+> **模型接入策略**：为贯彻 MITNC-1.0 协议要求，本插件在 `agy-cli` 驱动层、`ctx.ai` 服务层、OpenAI 兼容桥接层及 WebUI 模型发现列表中全面阻断 Claude / Anthropic 相关模型（含 `claude` / `anthropic` / `sonnet` / `opus` / `haiku` 等）的发现与调用。

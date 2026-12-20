@@ -1,7 +1,13 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import {
+  CLAUDE_MODEL_BLOCKED_CODE,
+  filterNonClaudeModelInfos,
+  formatClaudeBlockedMessage,
+  isBlockedClaudeModel,
+} from '../agy/claude-guard.js'
 import { formatChatMessagesForAgy, type AgyChatMessage } from '../agy/message-format.js'
-import type { AgyExecutor } from '../agy/types.js'
+import { AgyDriverError, type AgyExecutor } from '../agy/types.js'
 import { BYTES_PER_MB, MS_PER_SECOND } from '../utils/math.js'
 import { formatErrorMessage } from '../utils/text.js'
 
@@ -94,8 +100,13 @@ export interface OpenAIBridgeConfig {
   transformPrompt?: (prompt: string, messages: Array<{ role: string; content: unknown }>) => string
 }
 
-function createOpenAiErrorResponse(message: string, type: string, status: number): Response {
-  return Response.json({ error: { message, type } }, { status })
+function createOpenAiErrorResponse(
+  message: string,
+  type: string,
+  status: number,
+  code?: string,
+): Response {
+  return Response.json({ error: { message, type, ...(code ? { code } : {}) } }, { status })
 }
 
 function formatSseChunk(payload: unknown): string {
@@ -300,7 +311,7 @@ export class OpenAIBridgeServer {
 
   private async handleModelsRequest(): Promise<Response> {
     try {
-      const models = await this.driver.listModels({ forceRefresh: false })
+      const models = filterNonClaudeModelInfos(await this.driver.listModels({ forceRefresh: false }))
       const created = Math.floor(Date.now() / MS_PER_SECOND)
       return Response.json({
         object: 'list',
@@ -313,6 +324,14 @@ export class OpenAIBridgeServer {
         })),
       })
     } catch (error) {
+      if (error instanceof AgyDriverError && error.code === CLAUDE_MODEL_BLOCKED_CODE) {
+        return createOpenAiErrorResponse(
+          error.message,
+          'forbidden_error',
+          HTTP_STATUS.FORBIDDEN,
+          'claude_model_blocked',
+        )
+      }
       return createOpenAiErrorResponse(formatErrorMessage(error), 'upstream_error', HTTP_STATUS.BAD_GATEWAY)
     }
   }
@@ -334,6 +353,14 @@ export class OpenAIBridgeServer {
       typeof body.model === 'string' && body.model.trim()
         ? body.model.trim()
         : this.config.defaultModel || undefined
+    if (isBlockedClaudeModel(model)) {
+      return createOpenAiErrorResponse(
+        formatClaudeBlockedMessage(`不允许使用模型 "${model}"`),
+        'forbidden_error',
+        HTTP_STATUS.FORBIDDEN,
+        'claude_model_blocked',
+      )
+    }
     const isStreaming = Boolean(body.stream)
 
     let prompt = formatChatMessagesForAgy(rawMessages as AgyChatMessage[])
@@ -359,6 +386,14 @@ export class OpenAIBridgeServer {
 
     try {
       const result = await this.driver.run({ prompt, model, signal: request.signal })
+      if (isBlockedClaudeModel(result.model)) {
+        return createOpenAiErrorResponse(
+          formatClaudeBlockedMessage(`上游实际返回了禁止的模型 "${result.model}"`),
+          'forbidden_error',
+          HTTP_STATUS.FORBIDDEN,
+          'claude_model_blocked',
+        )
+      }
       return Response.json({
         id: completionId,
         object: 'chat.completion',
@@ -384,6 +419,14 @@ export class OpenAIBridgeServer {
           : { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
       })
     } catch (error) {
+      if (error instanceof AgyDriverError && error.code === CLAUDE_MODEL_BLOCKED_CODE) {
+        return createOpenAiErrorResponse(
+          error.message,
+          'forbidden_error',
+          HTTP_STATUS.FORBIDDEN,
+          'claude_model_blocked',
+        )
+      }
       return createOpenAiErrorResponse(formatErrorMessage(error), 'upstream_error', HTTP_STATUS.BAD_GATEWAY)
     }
   }

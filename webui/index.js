@@ -15,6 +15,15 @@ var AI_LIST_CACHE_TTL_MS = 5e3;
 var BYTES_PER_KB = 1024;
 var BYTES_PER_MB = 1024 * 1024;
 var BLOB_REVOKE_DELAY_MS = 1e3;
+var ZERO_WIDTH_RE = /[\u200B-\u200D\uFEFF]/g;
+var CLAUDE_DIRECT_RE = /claude|anthropic/i;
+var CLAUDE_FAMILY_RE = /(?:^|[^a-z])(?:sonnet|opus|haiku)(?:[^a-z]|$)/i;
+function isBlockedClaudeModel(value) {
+  if (typeof value !== "string") return false;
+  const normalized = value.normalize("NFKC").replace(ZERO_WIDTH_RE, "").trim();
+  if (!normalized) return false;
+  return CLAUDE_DIRECT_RE.test(normalized) || CLAUDE_FAMILY_RE.test(normalized);
+}
 function getErrorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
@@ -169,7 +178,9 @@ var CHECKBOX_LABEL_STYLE = {
 // webui-src/ai-fields.js
 function AiField({ value, onChange, error }) {
   const providerListState = useAis();
-  const providers = providerListState?.ais ?? [];
+  const providers = (providerListState?.ais ?? []).filter(
+    (provider) => !isBlockedClaudeModel(provider?.name)
+  );
   const options = [
     { value: "", label: "跟随默认服务" },
     ...providers.map((provider) => ({ value: provider.name, label: provider.name }))
@@ -184,10 +195,14 @@ function AiField({ value, onChange, error }) {
 function AiModelField({ value, onChange, error }) {
   const providerListState = useAis();
   const selection = typeof value === "string" ? { ai: value, model: "" } : value ?? { ai: "", model: "" };
-  const providers = providerListState?.ais ?? [];
+  const providers = (providerListState?.ais ?? []).filter(
+    (provider) => !isBlockedClaudeModel(provider?.name)
+  );
   const activeName = selection.ai || providerListState?.default || providers[0]?.name || "";
   const activeProvider = providers.find((entry) => entry.name === activeName);
-  const models = Array.isArray(activeProvider?.models) ? activeProvider.models : [];
+  const models = (Array.isArray(activeProvider?.models) ? activeProvider.models : []).filter(
+    (modelId) => !isBlockedClaudeModel(modelId)
+  );
   const providerOptions = [
     { value: "", label: "跟随默认服务" },
     ...providers.map((entry) => ({ value: entry.name, label: entry.name }))
@@ -3329,10 +3344,11 @@ function OverviewTab({ draft, patchDraft, schema, errors, status, reloadStatus }
   };
   const modelChoices = useMemo3(
     () => [.../* @__PURE__ */ new Set([...discoveredModels, ...status?.service?.models ?? [], ...agy.models ?? []])].filter(
-      Boolean
+      (modelId) => Boolean(modelId) && !isBlockedClaudeModel(modelId)
     ),
     [discoveredModels, status, agy.models]
   );
+  const isDefaultModelBlocked = isBlockedClaudeModel(agy.defaultModel);
   const isReactionBothEnabled = Boolean(chat.respondToReaction && chat.allowModelReactions);
   const isReactionPartiallyEnabled = Boolean(chat.respondToReaction) !== Boolean(chat.allowModelReactions);
   const reactionCardDesc = isReactionPartiallyEnabled ? `当前仅开启了${chat.respondToReaction ? "感知群友贴表情" : "模型主动贴表情"}；点击可一键同步开启双向互动` : "感知群友贴表情并在合适时让模型主动给消息贴表情";
@@ -3399,6 +3415,17 @@ function OverviewTab({ draft, patchDraft, schema, errors, status, reloadStatus }
             isTesting ? "测试中…" : "一键测活"
           )
         )
+      ),
+      isDefaultModelBlocked && h8(
+        "div",
+        {
+          className: "rounded-lg bg-theme-item text-xs",
+          style: {
+            padding: "10px 12px",
+            borderLeft: `3px solid ${COLORS.red}`
+          }
+        },
+        `🚫 当前配置的默认模型 "${agy.defaultModel}" 属于已阻断的 Claude / Anthropic 模型（MITNC-1.0 策略），请改选下方其他模型或留空。`
       ),
       testResult && h8(
         "div",

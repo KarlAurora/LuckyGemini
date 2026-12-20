@@ -1,6 +1,6 @@
 import { createElement as h, useMemo, useState } from 'react'
 import { Icon, usePluginContext } from '@luckylillia/plugin-sdk/webui'
-import { getErrorMessage } from '../api.js'
+import { getErrorMessage, isBlockedClaudeModel } from '../api.js'
 import { CollapsibleSchemaSection, KpiCard, ToggleCard } from '../components.js'
 import { CARD_SECTION_STYLE, COLORS, ROW_BETWEEN_STYLE, ROW_STYLE, STACK_STYLE } from '../styles.js'
 
@@ -69,10 +69,11 @@ export function OverviewTab({ draft, patchDraft, schema, errors, status, reloadS
   const modelChoices = useMemo(
     () =>
       [...new Set([...discoveredModels, ...(status?.service?.models ?? []), ...(agy.models ?? [])])].filter(
-        Boolean,
+        (modelId) => Boolean(modelId) && !isBlockedClaudeModel(modelId),
       ),
     [discoveredModels, status, agy.models],
   )
+  const isDefaultModelBlocked = isBlockedClaudeModel(agy.defaultModel)
 
   const isReactionBothEnabled = Boolean(chat.respondToReaction && chat.allowModelReactions)
   const isReactionPartiallyEnabled =
@@ -146,6 +147,18 @@ export function OverviewTab({ draft, patchDraft, schema, errors, status, reloadS
           ),
         ),
       ),
+      isDefaultModelBlocked &&
+        h(
+          'div',
+          {
+            className: 'rounded-lg bg-theme-item text-xs',
+            style: {
+              padding: '10px 12px',
+              borderLeft: `3px solid ${COLORS.red}`,
+            },
+          },
+          `🚫 当前配置的默认模型 "${agy.defaultModel}" 属于已阻断的 Claude / Anthropic 模型（MITNC-1.0 策略），请改选下方其他模型或留空。`,
+        ),
       testResult &&
         h(
           'div',

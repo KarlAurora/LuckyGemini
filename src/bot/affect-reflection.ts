@@ -1,3 +1,4 @@
+import { assertNonClaudeModel } from '../agy/claude-guard.js'
 import type { AgyExecutor } from '../agy/types.js'
 import type { MemoryNode } from '../memory/types.js'
 import type { PersonaConfig } from '../persona/types.js'
@@ -77,12 +78,14 @@ async function reflectWithLlm(params: {
     }
   | undefined
 > {
+  assertNonClaudeModel(params.reflectionModel, '离线记忆回顾模型')
   const prompt = buildReflectionPrompt(params)
   const llmResult = await params.executor.run({
     prompt,
     model: params.reflectionModel || undefined,
     enableWebSearch: false,
   })
+  assertNonClaudeModel(llmResult.model, '离线记忆回顾实际返回模型')
 
   const parsed = parseFirstJsonObject(llmResult.text)
   if (!parsed) {

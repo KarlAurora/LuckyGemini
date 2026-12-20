@@ -1,4 +1,5 @@
 import type { Bot, Context, Session } from '@luckylillia/plugin-sdk'
+import { assertNonClaudeModel } from '../agy/claude-guard.js'
 import type { AgyExecutor } from '../agy/types.js'
 import type { Config } from '../config.js'
 import type { LorebookEngine } from '../lorebook/engine.js'
@@ -783,12 +784,14 @@ export class BotEventHandler {
       })
 
       if (this.isDisposed) return
+      assertNonClaudeModel(this.runtime.config.agy.defaultModel, '互动事件模型')
       const llmResult = await this.driver.run({
         prompt: assembledPrompt.prompt,
         model: this.runtime.config.agy.defaultModel || undefined,
         enableWebSearch: false,
         signal: this.disposeAbortController.signal,
       })
+      assertNonClaudeModel(llmResult.model, '互动事件实际返回模型')
       if (this.isDisposed) return
 
       const actions = parseModelActions(llmResult.text, {
