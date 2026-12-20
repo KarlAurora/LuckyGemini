@@ -6,6 +6,8 @@ const MAX_JSON_WALK_DEPTH = 8
 const MAX_JSON_STRINGS_COLLECTED = 120
 const MAX_JSON_CARD_LABEL_CHARS = 140
 const MAX_XML_CARD_TITLE_CHARS = 120
+const MAX_MULTIMSG_PREVIEW_LINES = 6
+const MAX_MULTIMSG_PREVIEW_CHARS = 320
 
 const ESCAPED_SLASH_REGEX = /\\\//g
 const UNICODE_AMP_REGEX = /\\u0026/gi
@@ -18,8 +20,13 @@ const BILIBILI_SOURCE_HINT_REGEX = /哔哩|bilibili|b站/i
 const BILIBILI_MINIAPP_APPID = '1109937557'
 const PROMPT_CARD_PREFIX_REGEX = /^\[(?:QQ小程序|分享)\]\s*/
 const XML_TITLE_REGEX = /<title[^>]*>([^<]+)<\/title>/i
+const XML_ALL_TITLES_REGEX = /<title[^>]*>([^<]+)<\/title>/gi
+const XML_SUMMARY_REGEX = /<summary[^>]*>([^<]+)<\/summary>/i
 const XML_BRIEF_ATTR_REGEX = /\bbrief="([^"]+)"/i
 const XML_URL_ATTR_REGEX = /\burl="([^"]+)"/i
+const XML_MULTIMSG_SERVICE_REGEX = /\bserviceID\s*=\s*["']35["']|\baction\s*=\s*["']viewMultiMsg["']/i
+const XML_MULTIMSG_RESID_REGEX = /\b(?:m_resid|resid)\s*=\s*["']([^"']+)["']/i
+const XML_MULTIMSG_FILENAME_REGEX = /\b(?:m_fileName|fileName)\s*=\s*["']([^"']+)["']/i
 
 /** Decodes common HTML entities found in Satori/OneBot card and CQ payloads. */
 export function decodeHtmlEntities(input: string): string {
@@ -238,4 +245,133 @@ export function extractXmlCardInfo(
       ? `[分享卡片${title ? `:${title.slice(0, MAX_XML_CARD_TITLE_CHARS)}` : ''}${primaryUrl ? ` (${primaryUrl})` : ''}]`
       : '[分享卡片]'
   return { summary, links }
+}
+
+/**
+ * Metadata extracted from a QQ merged-forward card (`com.tencent.multimsg` JSON/Ark or `serviceID="35"` XML).
+ */
+export interface MultimsgForwardCardInfo {
+  resId: string
+  fileName?: string
+  preview?: string
+}
+
+/**
+ * Detects whether a JSON/Ark/LightApp card payload represents a QQ merged-forward record
+ * (`app === "com.tencent.multimsg"` or `meta.detail.resid` with forward config) and extracts its `resId` + preview.
+ */
+export function extractMultimsgForwardCard(rawPayload: string): MultimsgForwardCardInfo | undefined {
+  const boundedPayload =
+    rawPayload.length > MAX_CARD_PAYLOAD_CHARS
+      ? rawPayload.slice(0, MAX_CARD_PAYLOAD_CHARS)
+      : rawPayload
+  const decoded = decodeHtmlEntities(boundedPayload).trim()
+  if (!decoded || !decoded.startsWith('{')) return undefined
+
+  let parsed: Record<string, unknown>
+  try {
+    const candidate: unknown = JSON.parse(decoded)
+    const record = asRecord(candidate)
+    if (!record) return undefined
+    parsed = record
+  } catch {
+    return undefined
+  }
+
+  const app = String(parsed.app ?? '').trim().toLowerCase()
+  const meta = asRecord(parsed.meta)
+  const detail = asRecord(meta?.detail)
+  const config = asRecord(parsed.config)
+  const resId = String(detail?.resid ?? detail?.resId ?? parsed.resid ?? parsed.resId ?? '').trim()
+
+  const isMultimsg =
+    app === 'com.tencent.multimsg' ||
+    (Boolean(resId) && (Boolean(config?.forward) || String(parsed.view ?? '').trim() === 'contact'))
+  if (!isMultimsg) return undefined
+
+  let fileName = String(detail?.uniseq ?? '').trim()
+  if (typeof parsed.extra === 'string' && parsed.extra.trim().startsWith('{')) {
+    try {
+      const extraRecord = asRecord(JSON.parse(parsed.extra))
+      const extraFileName = String(extraRecord?.filename ?? extraRecord?.fileName ?? '').trim()
+      if (extraFileName) fileName = extraFileName
+    } catch {
+      // Ignore malformed extra JSON
+    }
+  } else {
+    const extraRecord = asRecord(parsed.extra)
+    const extraFileName = String(extraRecord?.filename ?? extraRecord?.fileName ?? '').trim()
+    if (extraFileName) fileName = extraFileName
+  }
+
+  const previewParts: string[] = []
+  const seen = new Set<string>()
+  const pushPreview = (raw?: unknown) => {
+    if (typeof raw !== 'string') return
+    const cleaned = raw.replace(/\s+/g, ' ').trim()
+    if (!cleaned || seen.has(cleaned)) return
+    seen.add(cleaned)
+    previewParts.push(cleaned)
+  }
+
+  pushPreview(detail?.source)
+  if (Array.isArray(detail?.news)) {
+    for (const item of detail.news.slice(0, MAX_MULTIMSG_PREVIEW_LINES)) {
+      const itemRecord = asRecord(item)
+      pushPreview(itemRecord?.text)
+    }
+  }
+  pushPreview(detail?.summary)
+  if (previewParts.length === 0) {
+    pushPreview(parsed.prompt ?? parsed.desc)
+  }
+
+  const preview = previewParts.join(' | ').slice(0, MAX_MULTIMSG_PREVIEW_CHARS) || undefined
+  return {
+    resId,
+    ...(fileName ? { fileName } : {}),
+    ...(preview ? { preview } : {}),
+  }
+}
+
+/**
+ * Detects whether an XML card payload represents a QQ merged-forward record (`serviceID="35"` / `viewMultiMsg`).
+ */
+export function extractXmlMultimsgForward(rawPayload: string): MultimsgForwardCardInfo | undefined {
+  const boundedPayload =
+    rawPayload.length > MAX_CARD_PAYLOAD_CHARS
+      ? rawPayload.slice(0, MAX_CARD_PAYLOAD_CHARS)
+      : rawPayload
+  const decoded = decodeHtmlEntities(boundedPayload).trim()
+  if (!decoded || !XML_MULTIMSG_SERVICE_REGEX.test(decoded)) return undefined
+
+  const resId = (decoded.match(XML_MULTIMSG_RESID_REGEX)?.[1] ?? '').trim()
+  const fileName = (decoded.match(XML_MULTIMSG_FILENAME_REGEX)?.[1] ?? '').trim()
+  if (!resId) return undefined
+
+  const previewParts: string[] = []
+  const seen = new Set<string>()
+  const pushPreview = (raw?: string) => {
+    if (!raw) return
+    const cleaned = decodeHtmlEntities(raw).replace(/\s+/g, ' ').trim()
+    if (!cleaned || seen.has(cleaned)) return
+    seen.add(cleaned)
+    previewParts.push(cleaned)
+  }
+
+  for (const match of decoded.matchAll(XML_ALL_TITLES_REGEX)) {
+    if (previewParts.length >= MAX_MULTIMSG_PREVIEW_LINES) break
+    pushPreview(match[1])
+  }
+  pushPreview(decoded.match(XML_SUMMARY_REGEX)?.[1])
+  if (previewParts.length === 0) {
+    pushPreview(decoded.match(XML_BRIEF_ATTR_REGEX)?.[1])
+  }
+
+  const preview = previewParts.join(' | ').slice(0, MAX_MULTIMSG_PREVIEW_CHARS) || undefined
+  return {
+    resId,
+    ...(fileName ? { fileName } : {}),
+    ...(preview ? { preview } : {}),
+  }
 }

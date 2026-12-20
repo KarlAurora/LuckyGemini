@@ -9,8 +9,10 @@ import { describeEmojiId } from './emoji-catalog.js'
 import {
   decodeHtmlEntities,
   extractJsonCardInfo,
+  extractMultimsgForwardCard,
   extractNodeRawText,
   extractXmlCardInfo,
+  extractXmlMultimsgForward,
 } from './forward-card-parser.js'
 import { parseOneBotSegmentsToElements } from './forward-onebot.js'
 import {
@@ -19,6 +21,11 @@ import {
   getPreferredDisplayName,
   hasAnyIdentityField,
 } from './identity.js'
+import {
+  extractNTMultiForwardNodes,
+  type NTRawMessage,
+  type NTRawMessageElement,
+} from './nt-forward.js'
 import { getQQInternal } from './platform.js'
 
 const QQ_STICKER_SUBTYPES = new Set([1, 2, 11])
@@ -223,9 +230,23 @@ function handleJsonCardNode(node: h, state: InlineVisitState): void {
     serializeJsonCardAttr(attrs?.content) ||
     (attrs && ('meta' in attrs || 'fields' in attrs) ? serializeJsonCardAttr(attrs) : '') ||
     extractNodeRawText(node).trim()
+  const multimsg = extractMultimsgForwardCard(rawJson)
+  if (multimsg) {
+    const forwardAttrs: Record<string, string> = { id: multimsg.resId }
+    if (multimsg.fileName) forwardAttrs.fileName = multimsg.fileName
+    if (multimsg.preview) forwardAttrs.preview = multimsg.preview
+    state.forwardNodes.push(h('forward', forwardAttrs))
+    state.textParts.push('[合并转发聊天记录]')
+    return
+  }
   const parsedCard = extractJsonCardInfo(rawJson, state.options.source)
   if (parsedCard.summary) state.textParts.push(parsedCard.summary)
   if (parsedCard.links.length > 0) state.cardLinks.push(...parsedCard.links)
+}
+
+function handleForwardNode(node: h, state: InlineVisitState): void {
+  state.forwardNodes.push(node)
+  state.textParts.push('[合并转发聊天记录]')
 }
 
 const INLINE_NODE_HANDLERS: Record<string, InlineNodeHandler> = {
@@ -276,6 +297,15 @@ const INLINE_NODE_HANDLERS: Record<string, InlineNodeHandler> = {
   'luckylillia:ark': handleJsonCardNode,
   xml: (node, state) => {
     const rawXml = String(node.attrs?.data ?? node.attrs?.content ?? extractNodeRawText(node)).trim()
+    const multimsg = extractXmlMultimsgForward(rawXml)
+    if (multimsg) {
+      const forwardAttrs: Record<string, string> = { id: multimsg.resId }
+      if (multimsg.fileName) forwardAttrs.fileName = multimsg.fileName
+      if (multimsg.preview) forwardAttrs.preview = multimsg.preview
+      state.forwardNodes.push(h('forward', forwardAttrs))
+      state.textParts.push('[合并转发聊天记录]')
+      return
+    }
     const parsedCard = extractXmlCardInfo(rawXml, state.options.source)
     if (parsedCard.summary) state.textParts.push(parsedCard.summary)
     if (parsedCard.links.length > 0) state.cardLinks.push(...parsedCard.links)
@@ -302,10 +332,12 @@ const INLINE_NODE_HANDLERS: Record<string, InlineNodeHandler> = {
     }
     state.textParts.push(label && href && !label.includes(href) ? `${label} (${href})` : label || href)
   },
-  forward: (node, state) => {
-    state.forwardNodes.push(node)
-    state.textParts.push('[合并转发聊天记录]')
-  },
+  forward: handleForwardNode,
+  'ntqq:forward': handleForwardNode,
+  'qq:forward': handleForwardNode,
+  'luckylillia:forward': handleForwardNode,
+  'onebot:forward': handleForwardNode,
+  multiforward: handleForwardNode,
   quote: (node, state) => {
     state.quoteNodes.push(node)
   },
@@ -524,6 +556,115 @@ async function unpackForwardNode(
   }
 }
 
+function convertNativeNTElementsToSatori(elements: readonly NTRawMessageElement[] | undefined): h[] {
+  if (!Array.isArray(elements) || elements.length === 0) return []
+  const result: h[] = []
+  for (const element of elements) {
+    if (!element) continue
+    if (element.textElement) {
+      const atType = Number(element.textElement.atType ?? 0)
+      if (atType === 2 && element.textElement.atUin) {
+        result.push(
+          h('at', {
+            id: String(element.textElement.atUin),
+            name: String(element.textElement.content ?? '').replace(/^@/, ''),
+          }),
+        )
+      } else if (element.textElement.content) {
+        result.push(h.text(element.textElement.content))
+      }
+    } else if (element.picElement) {
+      const originUrl = String(element.picElement.originImageUrl ?? '').trim()
+      const url = /^https?:\/\//i.test(originUrl) ? originUrl : ''
+      result.push(
+        h('img', {
+          src: url,
+          file: String(element.picElement.fileUuid ?? element.picElement.fileName ?? ''),
+          summary: String(element.picElement.summary ?? ''),
+        }),
+      )
+    } else if (element.faceElement) {
+      result.push(
+        h('face', {
+          id: String(element.faceElement.faceIndex ?? ''),
+          ...(element.faceElement.faceText ? { name: element.faceElement.faceText } : {}),
+        }),
+      )
+    } else if (element.marketFaceElement) {
+      result.push(
+        h('mface', {
+          summary: String(element.marketFaceElement.faceName ?? '商城表情'),
+          emojiId: String(element.marketFaceElement.emojiId ?? ''),
+        }),
+      )
+    } else if (element.arkElement?.bytesData) {
+      result.push(h('ntqq:ark', { data: element.arkElement.bytesData }))
+    } else if (element.markdownElement?.content) {
+      result.push(h.text(element.markdownElement.content))
+    } else if (element.fileElement) {
+      result.push(
+        h('file', {
+          id: String(element.fileElement.fileUuid ?? ''),
+          name: String(element.fileElement.fileName ?? '文件'),
+        }),
+      )
+    } else if (element.videoElement) {
+      result.push(h('video', {}))
+    } else if (element.pttElement) {
+      result.push(h('audio', {}))
+    } else if (element.multiForwardMsgElement || element.elementType === 16) {
+      result.push(...extractNTMultiForwardNodes([element]))
+    }
+  }
+  return result
+}
+
+async function unpackNativeNTForwardMessages(
+  rawMessages: readonly NTRawMessage[],
+  context: ForwardUnpackContext,
+): Promise<void> {
+  for (const rawMsg of rawMessages) {
+    if (context.lines.length >= context.maxMessages) break
+    if (!rawMsg || typeof rawMsg !== 'object') continue
+    const identity: UserIdentity = {
+      userId: cleanIdentityString(rawMsg.senderUin),
+      userNick: cleanIdentityString(rawMsg.sendNickName),
+      groupNick: cleanIdentityString(rawMsg.sendMemberName),
+    }
+    const sender = getPreferredDisplayName(identity, DEFAULT_FORWARD_SENDER)
+    const rawTime = Number(rawMsg.msgTime ?? 0)
+    const formattedTime =
+      rawTime > 0
+        ? new Date(rawTime < EPOCH_MS_THRESHOLD ? rawTime * MS_PER_SECOND : rawTime).toLocaleTimeString(
+            'zh-CN',
+            { hour: '2-digit', minute: '2-digit', hour12: false },
+          )
+        : undefined
+
+    const extracted = extractInlineElementTextAndMedia(
+      convertNativeNTElementsToSatori(rawMsg.elements),
+      { source: `合并转发·${sender}` },
+    )
+    context.media.push(...extracted.media)
+    context.cardLinks.push(...extracted.cardLinks)
+
+    if (extracted.text) {
+      context.lines.push({
+        identity,
+        sender,
+        time: formattedTime,
+        content: extracted.text,
+        depth: context.depth,
+      })
+    }
+
+    for (const nestedNode of extracted.forwardNodes.slice(0, MAX_FORWARDS_PER_LEVEL)) {
+      if (context.lines.length >= context.maxMessages) break
+      await unpackForwardNode(nestedNode, { ...context, depth: context.depth + 1 })
+    }
+  }
+}
+
 async function fetchAndUnpackForwardViaInternal(
   forwardId: string,
   context: ForwardUnpackContext,
@@ -532,31 +673,53 @@ async function fetchAndUnpackForwardViaInternal(
     return false
   }
   const internal = getQQInternal(context.bot)
-  if (!internal?.getForwardMsg) return false
+  const hasOneBotForward = typeof internal?.getForwardMsg === 'function'
+  const hasNativeForward = typeof internal?.messages?.getForwardedMsgs === 'function'
+  if (!hasOneBotForward && !hasNativeForward) return false
 
   context.budget.visitedIds.add(forwardId)
-  context.budget.remainingRpcCalls--
 
-  let response: unknown
-  try {
-    response = await internal.getForwardMsg({ id: forwardId, message_id: forwardId })
-  } catch {
-    return false
+  if (hasOneBotForward && internal?.getForwardMsg && context.budget.remainingRpcCalls > 0) {
+    context.budget.remainingRpcCalls--
+    try {
+      const response = await internal.getForwardMsg({ id: forwardId, message_id: forwardId })
+      const root = unwrapOneBotPayload(response) as Record<string, unknown> | unknown[] | undefined
+      const rawItems: unknown[] = Array.isArray((root as Record<string, unknown> | undefined)?.messages)
+        ? ((root as Record<string, unknown>).messages as unknown[])
+        : Array.isArray((root as Record<string, unknown> | undefined)?.message)
+          ? ((root as Record<string, unknown>).message as unknown[])
+          : Array.isArray(root)
+            ? root
+            : []
+
+      if (rawItems.length > 0) {
+        await unpackRawOneBotForwardItems(rawItems, context)
+        return true
+      }
+    } catch {
+      // Fall through to native NTQQ `getForwardedMsgs` when available
+    }
   }
 
-  const root = unwrapOneBotPayload(response) as Record<string, unknown> | unknown[] | undefined
-  const rawItems: unknown[] = Array.isArray((root as Record<string, unknown> | undefined)?.messages)
-    ? ((root as Record<string, unknown>).messages as unknown[])
-    : Array.isArray((root as Record<string, unknown> | undefined)?.message)
-      ? ((root as Record<string, unknown>).message as unknown[])
-      : Array.isArray(root)
-        ? root
-        : []
+  if (
+    hasNativeForward &&
+    internal?.messages?.getForwardedMsgs &&
+    context.budget.remainingRpcCalls > 0
+  ) {
+    context.budget.remainingRpcCalls--
+    try {
+      const response = await internal.messages.getForwardedMsgs(forwardId)
+      const msgList = Array.isArray(response?.msgList) ? (response.msgList as NTRawMessage[]) : []
+      if (msgList.length > 0) {
+        await unpackNativeNTForwardMessages(msgList, context)
+        return true
+      }
+    } catch {
+      return false
+    }
+  }
 
-  if (rawItems.length === 0) return false
-
-  await unpackRawOneBotForwardItems(rawItems, context)
-  return true
+  return false
 }
 
 /**
@@ -813,6 +976,21 @@ export async function extractRichMessageContent(params: {
     }
     for (const target of pendingForwardTargets.slice(0, MAX_FORWARDS_PER_LEVEL)) {
       await unpackForwardNode(target.node, unpackContext, target.fallbackMessageId)
+    }
+  }
+
+  // If unpacking produced zero lines (e.g. expired resId, unavailable RPC, or readForwardMessages=false),
+  // preserve any card/XML preview snippet so the bot still knows what the forwarded record summarized.
+  if (forwardLines.length === 0 && pendingForwardTargets.length > 0) {
+    const previewSnippets = pendingForwardTargets
+      .map((target) => String(target.node.attrs?.preview ?? '').trim())
+      .filter(Boolean)
+    if (previewSnippets.length > 0) {
+      const joinedPreview = previewSnippets.join(' ; ')
+      baseText =
+        baseText === '[合并转发聊天记录]'
+          ? `[合并转发聊天记录: ${joinedPreview}]`
+          : `${baseText ? `${baseText} ` : ''}[合并转发预览: ${joinedPreview}]`
     }
   }
 

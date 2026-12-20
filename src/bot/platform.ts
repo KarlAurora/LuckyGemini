@@ -17,6 +17,7 @@ export interface NTQQNativeGroups {
       emojiId: string,
       isSet: boolean,
     ) => Promise<unknown>
+    getForwardedMsgs?: (resId: string) => Promise<{ msgList?: unknown[] }>
   }
 }
 

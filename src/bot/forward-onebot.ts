@@ -104,6 +104,8 @@ const ONEBOT_SEGMENT_BUILDERS: Record<
     }),
   json: (data) => h('json', { data: String(data.data ?? data.content ?? '') }),
   xml: (data) => h('xml', { data: String(data.data ?? data.content ?? '') }),
+  markdown: (data) => h.text(String(data.content ?? '')),
+  flash_file: (data) => h.text(`[闪传文件:${String(data.title ?? '文件')}]`),
   share: (data) =>
     h('share', {
       url: String(data.url ?? ''),

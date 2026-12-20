@@ -32,11 +32,21 @@ import {
 import { extractRichMessageContent, type ExtractedMessageContent } from './forward.js'
 import { getPreferredDisplayName, resolveSessionIdentity } from './identity.js'
 import {
+  createSyntheticNTForwardSession,
+  encodeNTQQMessageId,
+  extractNTMultiForwardNodes,
+  hasSatoriDecodableElements,
+  resolveNTQQChannelRouting,
+  type NTMessageCreatedPayload,
+  type NTRawMessage,
+} from './nt-forward.js'
+import {
   formatOutboundElementsForMemory,
   OwnOutboundTracker,
   resolveOutboundChannelScope,
   type ChannelScopeInfo,
 } from './outbound-observer.js'
+import { isNTQQPlatform } from './platform.js'
 import { GroupPresenceManager, type GroupPresenceRecord } from './presence.js'
 import {
   extractCanonicalGroupId,
@@ -63,6 +73,8 @@ const LG_COMMAND_PREFIX_REGEX = /^[!/／]?\s*lg(?:[\s.]|$)/i
 const ASCII_WORD_NAME_REGEX = /^[a-z0-9_-]+$/i
 const IMAGE_REF_REGEX =
   /这张图|那张图|上图|配图|原图|看图|发图|动图|gif|截图|照片|表情包|画的|转发的|聊天记录|看看这|看看那|怎么看这|什么意思|评价一下/i
+const FORWARD_REF_REGEX =
+  /转发|聊天记录|记录|总结|概括|发了什|发了啥|刚才发|上面发|那条|这段|看得见|看得到|看到吗|看到的吗|读得到|读到吗|怎么看这|什么意思|评价一下/i
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g
 const BRACKET_WRAPPER_REGEX = /^\[|\]$/g
 const INLINE_BRACKET_TAG_REGEX = /\[[^\]]+\]/g
@@ -73,7 +85,7 @@ const MAX_RECENT_FORWARDS_PER_SCOPE = 6
 const MAX_COLLECTED_FORWARDS_PER_SCAN = 2
 const MAX_CACHED_SCOPES = 200
 const QUOTE_PREVIEW_MAX_CHARS = 80
-const FORWARD_SUMMARY_MAX_CHARS = 400
+const FORWARD_SUMMARY_MAX_CHARS = 800
 const MIN_PASSIVE_REPLY_CHARS = 4
 const MIN_ACTIVE_DEBOUNCE_MS = 50
 const CROSS_BOT_DEDUPE_TTL_MS = 8_000
@@ -86,6 +98,10 @@ const STICKER_MAX_COLLECT_BYTES = 4 * BYTES_PER_MB
 const STICKER_CONTEXT_TAG_MAX_CHARS = 10
 const ERROR_PREVIEW_MAX_CHARS = 140
 const PENDING_SESSION_SYNC_TIMEOUT_MS = 1_000
+const PENDING_NT_FORWARD_SYNC_TIMEOUT_MS = 3_000
+const PENDING_NT_FORWARD_TTL_MS = 30_000
+const OBSERVED_MESSAGE_ID_TTL_MS = 60_000
+const MAX_TRACKED_NT_FORWARD_IDS = 256
 
 interface RecentGroupMedia {
   messageId?: string
@@ -229,6 +245,11 @@ function buildCrossBotFingerprint(
     .replace(COLLAPSE_WHITESPACE_REGEX, ' ')
     .trim()
     .slice(0, FINGERPRINT_TEXT_MAX_CHARS)
+
+  // Prefer transcript fingerprinting for standalone merged forwards whose text is a generic placeholder.
+  if (forwardTranscript && (!normalizedText || normalizedText === '[合并转发聊天记录]')) {
+    return `fwd:${forwardTranscript.length}:${forwardTranscript.slice(0, FINGERPRINT_FORWARD_MAX_CHARS)}`
+  }
   if (normalizedText) return `text:${normalizedText}`
 
   // When a message has no text (e.g. image-only or merged-forward-only), fingerprint its media/forward
@@ -283,7 +304,12 @@ export class GroupChatHandler {
     Session,
     Promise<PreparedIncomingSession | undefined>
   >()
+  private readonly syntheticNTForwardSessions = new WeakSet<Session>()
   private readonly pendingSessionByChannel = new Map<string, Set<Promise<unknown>>>()
+  private readonly pendingNtForwardTasksByChannel = new Map<string, Set<Promise<unknown>>>()
+  private readonly pendingNtForwardsByMsgId = new Map<string, { elements: h[]; at: number }>()
+  private readonly ntHandledMessageIds = new Map<string, number>()
+  private readonly satoriObservedMessageIds = new Map<string, number>()
   private readonly ownOutbound: OwnOutboundTracker
   private readonly pipelineDeps: ChatScanPipelineDeps
   private isDisposed = false
@@ -383,6 +409,25 @@ export class GroupChatHandler {
       if (!wasHandled) return next()
     })
 
+    // LLBot 9.x `@luckylillia-dev/plugin-nt-protocol`'s universal `decodeElement()` omits
+    // `multiForwardMsgElement`, causing standalone merged forwards to return `elements=[]` and
+    // get dropped before `ctx.bots.dispatch()`. Subscribe directly to `nt/message-created`
+    // (same Cordis bus as `nt/group-nudge`) so standalone and mixed merged forwards are never lost.
+    const ntEventBus = this.ctx as unknown as {
+      on(
+        event: 'nt/message-created',
+        listener: (data: NTMessageCreatedPayload) => void | Promise<void>,
+      ): () => void
+    }
+    ntEventBus.on('nt/message-created', async (data) => {
+      if (this.isDisposed || !data?.message) return
+      try {
+        await this.handleNTMessageCreated(data.message)
+      } catch (error) {
+        this.ctx.logger('lucky-gemini').warn('Failed handling nt/message-created forward bridge:', error)
+      }
+    })
+
     // Cross-plugin outbound observer: captures replies sent by other plugins under the same
     // bot account (e.g., LuckySealDice roll results) into working memory while skipping
     // LuckyGemini's own replies and `/lg` command outputs.
@@ -427,6 +472,10 @@ export class GroupChatHandler {
     this.pendingActiveBatches.clear()
     this.pendingUnreadTurns.clear()
     this.pendingSessionByChannel.clear()
+    this.pendingNtForwardTasksByChannel.clear()
+    this.pendingNtForwardsByMsgId.clear()
+    this.ntHandledMessageIds.clear()
+    this.satoriObservedMessageIds.clear()
   }
 
   /**
@@ -467,6 +516,9 @@ export class GroupChatHandler {
     this.recentForwardCache.clear()
     this.recentIngressFingerprints.clear()
     this.channelScopeCache.clear()
+    this.pendingNtForwardsByMsgId.clear()
+    this.ntHandledMessageIds.clear()
+    this.satoriObservedMessageIds.clear()
   }
 
   /**
@@ -655,6 +707,41 @@ export class GroupChatHandler {
   ): Promise<PreparedIncomingSession | undefined> {
     if (this.isDisposed || !this.shouldAcceptSessionMessage(session)) return undefined
 
+    const isSynthetic = this.syntheticNTForwardSessions.has(session)
+    const sessionMsgKey = session.messageId ? `${session.bot.sid}|${session.messageId}` : undefined
+    const nowMs = Date.now()
+
+    if (!isSynthetic) {
+      // Prevent duplicate observation if a future LLBot release also dispatches `bot/session`
+      // for a standalone merged forward already handled via `nt/message-created`.
+      if (sessionMsgKey && this.isRecentTrackedId(this.ntHandledMessageIds, sessionMsgKey, nowMs)) {
+        return undefined
+      }
+      if (sessionMsgKey) {
+        setBoundedMapEntry(
+          this.satoriObservedMessageIds,
+          sessionMsgKey,
+          nowMs,
+          MAX_TRACKED_NT_FORWARD_IDS,
+        )
+      }
+
+      // Wait briefly for any in-flight standalone NTQQ merged forward unpack on the same channel
+      // so a rapid follow-up message (e.g. `@bot 我发了什么`) always sees it in chronological order.
+      const channelId = session.channelId ?? session.guildId ?? ''
+      if (channelId) {
+        const channelKey = this.buildChannelKey(session.bot.sid, channelId)
+        const pendingNtForwards = this.pendingNtForwardTasksByChannel.get(channelKey)
+        if (pendingNtForwards && pendingNtForwards.size > 0) {
+          await awaitWithTimeout(
+            Promise.allSettled([...pendingNtForwards]),
+            PENDING_NT_FORWARD_SYNC_TIMEOUT_MS,
+          )
+          if (this.isDisposed) return undefined
+        }
+      }
+    }
+
     const scopeId = resolveSessionScopeId(session, this.runtime)
     const canonicalUserId = resolveSessionUserId(session.userId!, this.runtime)
     const canonicalGroupId = extractCanonicalGroupId(scopeId, session.guildId)
@@ -671,17 +758,33 @@ export class GroupChatHandler {
       return undefined
     }
 
+    let elementsForExtraction = session.elements
+    if (!isSynthetic && sessionMsgKey) {
+      const stashedForwards = this.consumePendingNtForwards(sessionMsgKey, nowMs)
+      if (
+        stashedForwards.length > 0 &&
+        !elementsForExtraction.some(
+          (element) =>
+            element.type === 'forward' ||
+            element.type.endsWith(':forward') ||
+            (element.type === 'message' && element.attrs?.forward !== undefined),
+        )
+      ) {
+        elementsForExtraction = [...elementsForExtraction, ...stashedForwards]
+      }
+    }
+
     const richContent = await extractRichMessageContent({
-      elements: session.elements,
+      elements: elementsForExtraction,
       bot: session.bot,
       selfId: session.selfId,
       channelId: session.channelId ?? session.guildId,
       messageId: session.messageId,
       quote: session.event.message?.quote,
       rawEventData: session.event._data,
-      readForwardMessages: this.runtime.config.chat.readForwardMessages,
-      maxForwardDepth: this.runtime.config.chat.maxForwardDepth,
-      maxForwardMessages: this.runtime.config.chat.maxForwardMessages,
+      readForwardMessages: scopeCfg.chat.readForwardMessages,
+      maxForwardDepth: scopeCfg.chat.maxForwardDepth,
+      maxForwardMessages: scopeCfg.chat.maxForwardMessages,
     })
 
     if (
@@ -830,7 +933,10 @@ export class GroupChatHandler {
     })
   }
 
-  private async handleIncomingMessage(session: Session): Promise<boolean> {
+  private async handleIncomingMessage(
+    session: Session,
+    onPreparedAndCached?: (prepared: PreparedIncomingSession) => void,
+  ): Promise<boolean> {
     const prepared = await this.ensureSessionObserved(session)
     if (!prepared) return false
 
@@ -867,6 +973,8 @@ export class GroupChatHandler {
       quoteId,
       scopeCfg,
     })
+
+    onPreparedAndCached?.(prepared)
 
     // Branch A: Private / Direct Chat OR Legacy Mode (`presence.enabled === false`)
     if (session.isDirect || !scopeCfg.presence.enabled) {
@@ -962,23 +1070,8 @@ export class GroupChatHandler {
     let effectiveForwardTranscript = richContent.forwardTranscript
     const recoveryNowMs = Date.now()
     const isReferencingRecentMedia = IMAGE_REF_REGEX.test(richContent.text)
-
-    if (effectiveMedia.length === 0) {
-      const cachedMedia = this.recentMediaCache.get(scopeId) ?? []
-      const quotedMedia = quoteId
-        ? cachedMedia.find((entry) => entry.messageId === quoteId)
-        : undefined
-      if (quotedMedia) {
-        effectiveMedia.push(...quotedMedia.media)
-      } else if (isReferencingRecentMedia) {
-        const recentEntry = [...cachedMedia]
-          .reverse()
-          .find((entry) => recoveryNowMs - entry.timestamp <= MEDIA_RECOVERY_WINDOW_MS)
-        if (recentEntry) {
-          effectiveMedia.push(...recentEntry.media.slice(0, this.runtime.config.agy.maxMediaPerTurn))
-        }
-      }
-    }
+    const isReferencingRecentForward = FORWARD_REF_REGEX.test(richContent.text)
+    let recoveredForwardMessageId: string | undefined
 
     if (!effectiveForwardTranscript) {
       const cachedForwards = this.recentForwardCache.get(scopeId) ?? []
@@ -987,12 +1080,39 @@ export class GroupChatHandler {
         : undefined
       if (quotedForward) {
         effectiveForwardTranscript = quotedForward.transcript
-      } else if (isReferencingRecentMedia) {
+        recoveredForwardMessageId = quotedForward.messageId
+      } else if (isReferencingRecentForward || isReferencingRecentMedia) {
         const recentForward = [...cachedForwards]
           .reverse()
           .find((entry) => recoveryNowMs - entry.timestamp <= MEDIA_RECOVERY_WINDOW_MS)
         if (recentForward) {
           effectiveForwardTranscript = recentForward.transcript
+          recoveredForwardMessageId = recentForward.messageId
+        }
+      }
+    }
+
+    if (effectiveMedia.length === 0) {
+      const cachedMedia = this.recentMediaCache.get(scopeId) ?? []
+      const quotedMedia = quoteId
+        ? cachedMedia.find((entry) => entry.messageId === quoteId)
+        : undefined
+      const recoveredForwardMedia =
+        !quotedMedia && recoveredForwardMessageId
+          ? cachedMedia.find((entry) => entry.messageId === recoveredForwardMessageId)
+          : undefined
+      if (quotedMedia) {
+        effectiveMedia.push(...quotedMedia.media.slice(0, this.runtime.config.agy.maxMediaPerTurn))
+      } else if (recoveredForwardMedia) {
+        effectiveMedia.push(
+          ...recoveredForwardMedia.media.slice(0, this.runtime.config.agy.maxMediaPerTurn),
+        )
+      } else if (isReferencingRecentMedia) {
+        const recentEntry = [...cachedMedia]
+          .reverse()
+          .find((entry) => recoveryNowMs - entry.timestamp <= MEDIA_RECOVERY_WINDOW_MS)
+        if (recentEntry) {
+          effectiveMedia.push(...recentEntry.media.slice(0, this.runtime.config.agy.maxMediaPerTurn))
         }
       }
     }
@@ -1634,5 +1754,171 @@ export class GroupChatHandler {
       MAX_CROSS_BOT_FINGERPRINTS,
     )
     return false
+  }
+
+  private isRecentTrackedId(
+    map: Map<string, number>,
+    key: string,
+    nowMs = Date.now(),
+  ): boolean {
+    const trackedAt = map.get(key)
+    if (trackedAt === undefined) return false
+    if (nowMs - trackedAt > OBSERVED_MESSAGE_ID_TTL_MS) {
+      map.delete(key)
+      return false
+    }
+    return true
+  }
+
+  private consumePendingNtForwards(key: string, nowMs = Date.now()): h[] {
+    const entry = this.pendingNtForwardsByMsgId.get(key)
+    if (!entry) return []
+    this.pendingNtForwardsByMsgId.delete(key)
+    if (nowMs - entry.at > PENDING_NT_FORWARD_TTL_MS) return []
+    return entry.elements
+  }
+
+  private findBotForNTQQChannel(channelId: string, senderUin: string): Bot | undefined {
+    if (!this.ctx.bots) return undefined
+    let bestCandidate: Bot | undefined
+    let bestScore = -1
+    for (const bot of this.ctx.bots) {
+      if (!isNTQQPlatform(bot.platform)) continue
+      if (bot.selfId === senderUin) continue
+      if (
+        !isBotAllowedByConfig(
+          { platform: bot.platform, selfId: bot.selfId, bot },
+          this.runtime.config.chat,
+        )
+      ) {
+        continue
+      }
+      let score = 0
+      if (this.channelScopeCache.has(this.buildChannelKey(bot.sid, channelId))) {
+        score += 4
+      } else if (
+        this.presence
+          .listRecords()
+          .some((record) => record.bot.sid === bot.sid && record.channelId === channelId)
+      ) {
+        score += 2
+      }
+      if (bot.internal && typeof bot.internal.getForwardMsg === 'function') {
+        score += 1
+      }
+      if (score > bestScore) {
+        bestScore = score
+        bestCandidate = bot
+      }
+    }
+    return bestCandidate
+  }
+
+  private trackPendingChannelTask(
+    registry: Map<string, Set<Promise<unknown>>>,
+    channelKey: string,
+    task: Promise<unknown>,
+  ): void {
+    let pendingSet = registry.get(channelKey)
+    if (!pendingSet) {
+      pendingSet = new Set()
+      registry.set(channelKey, pendingSet)
+    }
+    pendingSet.add(task)
+    void task
+      .catch(() => {})
+      .finally(() => {
+        const currentSet = registry.get(channelKey)
+        if (!currentSet) return
+        currentSet.delete(task)
+        if (currentSet.size === 0) {
+          registry.delete(channelKey)
+        }
+      })
+  }
+
+  private async handleNTMessageCreated(rawMessage: NTRawMessage): Promise<void> {
+    if (this.isDisposed || !this.runtime.config.chat.enabled) return
+
+    const forwardElements = extractNTMultiForwardNodes(rawMessage.elements)
+    if (forwardElements.length === 0) return
+
+    const senderUin = String(rawMessage.senderUin ?? '').trim()
+    if (!senderUin) return
+    if (this.ctx.bots) {
+      for (const registeredBot of this.ctx.bots) {
+        if (registeredBot.selfId && registeredBot.selfId === senderUin) return
+      }
+    }
+
+    const routing = resolveNTQQChannelRouting(rawMessage)
+    if (!routing.channelId) return
+
+    const bot = this.findBotForNTQQChannel(routing.channelId, senderUin)
+    if (!bot) return
+
+    const messageId =
+      encodeNTQQMessageId(rawMessage.chatType, rawMessage.peerUid || routing.guildId, rawMessage.msgSeq) ??
+      (String(rawMessage.msgId ?? '').trim() || undefined)
+    const msgKey = messageId ? `${bot.sid}|${messageId}` : undefined
+    const nowMs = Date.now()
+
+    // Mixed message (contains text/reply/image/ark alongside multiForwardMsgElement):
+    // `plugin-nt-protocol` WILL dispatch `bot/session` + `bot/message`, just missing the forward node.
+    // Stash the forward elements so `runObserveIncomingSession` attaches them without duplicating the message.
+    if (hasSatoriDecodableElements(rawMessage.elements)) {
+      if (msgKey) {
+        setBoundedMapEntry(
+          this.pendingNtForwardsByMsgId,
+          msgKey,
+          { elements: forwardElements, at: nowMs },
+          MAX_TRACKED_NT_FORWARD_IDS,
+        )
+      }
+      return
+    }
+
+    // Standalone merged forward dropped by `plugin-nt-protocol`'s `decodeElement()`.
+    if (
+      msgKey &&
+      (this.isRecentTrackedId(this.satoriObservedMessageIds, msgKey, nowMs) ||
+        this.isRecentTrackedId(this.ntHandledMessageIds, msgKey, nowMs))
+    ) {
+      return
+    }
+    if (msgKey) {
+      setBoundedMapEntry(this.ntHandledMessageIds, msgKey, nowMs, MAX_TRACKED_NT_FORWARD_IDS)
+    }
+
+    const syntheticSession = createSyntheticNTForwardSession({
+      bot,
+      rawMessage,
+      forwardElements,
+      nowMs,
+    })
+    if (!syntheticSession) return
+
+    this.syntheticNTForwardSessions.add(syntheticSession)
+    const channelKey = this.buildChannelKey(bot.sid, routing.channelId)
+
+    let resolveReady!: () => void
+    const readyPromise = new Promise<void>((resolve) => {
+      resolveReady = resolve
+    })
+    this.trackPendingChannelTask(this.pendingNtForwardTasksByChannel, channelKey, readyPromise)
+    this.trackPendingChannelTask(this.pendingSessionByChannel, channelKey, readyPromise)
+
+    try {
+      await this.handleIncomingMessage(syntheticSession, (prepared) => {
+        this.ctx
+          .logger('lucky-gemini')
+          .info(
+            `Bridged NTQQ merged forward in ${prepared.scopeId} (msgId=${messageId ?? 'unknown'}, lines=${prepared.richContent.forwardMessageCount}, media=${prepared.richContent.media.length})`,
+          )
+        resolveReady()
+      })
+    } finally {
+      resolveReady()
+    }
   }
 }
