@@ -1,7 +1,12 @@
 import { h, type Bot } from '@luckylillia/plugin-sdk'
+import {
+  AFFINITY_DELTA_BOUNDS,
+  MAX_AFFINITY_REASON_CHARS,
+} from '../memory/affinity.js'
 import { dedupeByKey, dedupeWithLimit } from '../utils/collections.js'
+import { clamp, roundTo } from '../utils/math.js'
 import { escapeRegExp } from '../utils/text.js'
-import type { ModelAffectFeedback } from './affect.js'
+import type { ModelAffectFeedback, ModelAffinityFeedback } from './affect.js'
 import { QQ_EMOJI_CATALOG, resolveEmojiSpec } from './emoji-catalog.js'
 import { getQQInternal } from './platform.js'
 
@@ -15,6 +20,7 @@ const MAX_REACTIONS = 3
 const MAX_POKES = 2
 const MAX_TOTAL_STICKERS = 2
 const MAX_GLOBAL_MEMORIES = 2
+const MAX_AFFINITY_UPDATES = 3
 const MAX_AT_PER_BUBBLE = 3
 const DEFAULT_POKE_TARGET_KEY = '__default__'
 
@@ -28,6 +34,7 @@ const SILENT_TAG_REGEX = /\[\[\s*(?:silent|skip|wait)\s*\]\]/gi
 const LEAVE_TAG_REGEX = /\[\[\s*(?:leave|lurk|exit)\s*\]\]/gi
 const REMEMBER_GLOBAL_TAG_REGEX = /\[\[\s*remember_global\s*[:：]\s*([^\]]+?)\s*\]\]/gi
 const AFFECT_TAG_REGEX = /\[\[\s*affect\s*[:：]\s*([^\]]+?)\s*\]\]/gi
+const AFFINITY_TAG_REGEX = /\[\[\s*(?:affinity|favor|bond)\s*[:：]\s*([^\]]+?)\s*\]\]/gi
 const REACT_TAG_REGEX = /\[\[\s*react\s*[:：]\s*([^\]]+?)\s*\]\]/gi
 const POKE_TAG_REGEX = /\[\[\s*poke(?:\s*[:：]\s*([^\]]+?))?\s*\]\]/gi
 const NEXT_BUBBLE_TAG_PATTERN = '\\[\\[\\s*next\\s*\\]\\]'
@@ -40,8 +47,25 @@ const FACE_TAG_PATTERN_SOURCE = '\\[\\[\\s*face\\s*[:：]\\s*([^\\]]+?)\\s*\\]\\
 const AT_TAG_PATTERN_SOURCE = '\\[\\[\\s*at\\s*[:：]\\s*([^\\]]+?)\\s*\\]\\]'
 const LEADING_AT_REGEX = /^@/
 const WHITESPACE_CHAR_REGEX = /\s/
+const SIGNED_NUMBER_REGEX = /^[+-]?\d+(?:\.\d+)?$/
+const AFFINITY_REASON_PAIR_REGEX = /^(?:reason|note|thought)\s*[=＝:：]\s*(.+)$/i
+const AFFINITY_DELTA_PAIR_REGEX =
+  /^(?:delta|change|value|affinity|favor|bond)\s*[=＝:：]\s*([+-]?\d+(?:\.\d+)?)$/i
+const AFFINITY_TARGET_EQUALS_REGEX =
+  /^(?:target|user|uid|qq|user_id|userid|uin)\s*[=＝]\s*(.+)$/i
+const AFFINITY_TARGET_COLON_EXPLICIT_REGEX = /^(?:target|user_id|userid)\s*[:：]\s*(.+)$/i
+const AFFINITY_TARGET_DELTA_REGEX =
+  /^(?:(?:qq|uid|user_id|userid|user|uin)\s*[:：]\s*)?(.+?)\s*[=＝:：]\s*([+-]?\d+(?:\.\d+)?)$/i
+const AFFINITY_RESERVED_DELTA_KEYS = new Set(['delta', 'change', 'value', 'affinity', 'favor', 'bond'])
+const AFFINITY_RESERVED_TARGET_KEYS = new Set(['target', 'user', 'uid', 'qq', 'user_id', 'userid', 'uin'])
+const AFFINITY_RESERVED_REASON_KEYS = new Set(['reason', 'note', 'thought'])
 
-type AffectNumericField = 'moodDelta' | 'interestDelta' | 'globalMoodDelta' | 'globalInterestDelta'
+type AffectNumericField =
+  | 'moodDelta'
+  | 'interestDelta'
+  | 'globalMoodDelta'
+  | 'globalInterestDelta'
+  | 'affinityDelta'
 
 const AFFECT_NUMERIC_FIELD_MAP: Record<string, AffectNumericField> = {
   mood: 'moodDelta',
@@ -52,6 +76,9 @@ const AFFECT_NUMERIC_FIELD_MAP: Record<string, AffectNumericField> = {
   gmood: 'globalMoodDelta',
   global_interest: 'globalInterestDelta',
   ginterest: 'globalInterestDelta',
+  affinity: 'affinityDelta',
+  favor: 'affinityDelta',
+  bond: 'affinityDelta',
 }
 
 const AFFECT_TEXT_FIELD_MAP: Record<string, { field: 'vibe' | 'thought'; maxChars: number }> = {
@@ -116,6 +143,8 @@ export interface ParsedModelActions {
   shouldLeaveActive: boolean
   /** Optional subjective mood/interest/vibe self-feedback emitted by the model (`[[affect:...]]`) */
   affect?: ModelAffectFeedback
+  /** Optional per-member affinity updates emitted via `[[affinity:...]]` (or inline `affinity=` in `[[affect:...]]`) */
+  affinityUpdates: ModelAffinityFeedback[]
   /** Optional essential memories explicitly promoted by AI to the Global Memory Workspace (`[[remember_global:...]]`) */
   globalMemories: string[]
   /** Structured per-bubble replies (supports multi-target / multi-bubble via `[[next]]` or custom delimiter) */
@@ -232,11 +261,134 @@ function parseAffectPayload(payload: string): ModelAffectFeedback | undefined {
   return Object.keys(feedback).length > 0 ? feedback : undefined
 }
 
+function clampModelAffinityDelta(rawValue: number): number {
+  return roundTo(
+    clamp(rawValue, AFFINITY_DELTA_BOUNDS.modelNegative, AFFINITY_DELTA_BOUNDS.modelPositive),
+    1,
+  )
+}
+
+/**
+ * Parses `[[affinity:...]]` payloads in flexible formats:
+ * - `10001=+2,reason=耐心安慰了我`
+ * - `QQ:10001=+3,reason=记得我喜欢的口味`
+ * - `阿哲=-4,reason=阴阳怪气`
+ * - `target=QQ:10001,delta=+3,reason=...`
+ * - `+2,reason=夸我可爱` (targets default speaker)
+ */
+function parseAffinityPayload(payload: string): ModelAffinityFeedback[] {
+  const entries = payload
+    .split(AFFECT_PAIR_SPLIT_REGEX)
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+  if (entries.length === 0) return []
+
+  const results: ModelAffinityFeedback[] = []
+  let structuredTarget: string | undefined
+  let structuredDelta: number | undefined
+  let sharedReason: string | undefined
+
+  for (const entry of entries) {
+    if (SIGNED_NUMBER_REGEX.test(entry)) {
+      const numeric = Number(entry)
+      if (Number.isFinite(numeric) && numeric !== 0) {
+        structuredDelta = numeric
+      }
+      continue
+    }
+
+    // Handle explicit reserved key-value fields first so values containing colons
+    // (such as `target=QQ:20002` or `reason=评分:10`) are never misread as `<target>:<delta>`.
+    const reasonMatch = entry.match(AFFINITY_REASON_PAIR_REGEX)
+    if (reasonMatch) {
+      sharedReason = reasonMatch[1].trim().slice(0, MAX_AFFINITY_REASON_CHARS)
+      continue
+    }
+
+    const deltaMatch = entry.match(AFFINITY_DELTA_PAIR_REGEX)
+    if (deltaMatch) {
+      const numeric = Number(deltaMatch[1])
+      if (Number.isFinite(numeric) && numeric !== 0) {
+        structuredDelta = numeric
+      }
+      continue
+    }
+
+    const explicitTargetMatch =
+      entry.match(AFFINITY_TARGET_EQUALS_REGEX) ?? entry.match(AFFINITY_TARGET_COLON_EXPLICIT_REGEX)
+    if (explicitTargetMatch) {
+      const targetValue = explicitTargetMatch[1].trim().replace(LEADING_AT_REGEX, '').trim()
+      if (targetValue) {
+        structuredTarget = targetValue
+      }
+      continue
+    }
+
+    // Check explicit `<target>=<±delta>` / `QQ:<id>=<±delta>` next so colons in `QQ:10001=+3` work cleanly.
+    const pairMatch = entry.match(AFFINITY_TARGET_DELTA_REGEX)
+    if (pairMatch) {
+      const candidateKey = pairMatch[1].trim()
+      const normalizedKey = candidateKey.toLowerCase().replace(AFFECT_KEY_NORMALIZE_REGEX, '_')
+      const numeric = Number(pairMatch[2])
+      if (Number.isFinite(numeric) && numeric !== 0) {
+        if (AFFINITY_RESERVED_TARGET_KEYS.has(normalizedKey)) {
+          // e.g. `qq:10001` (unsigned numeric ID, NOT a delta)
+          if (!pairMatch[2].startsWith('+') && !pairMatch[2].startsWith('-')) {
+            structuredTarget = pairMatch[2].trim()
+            continue
+          }
+        }
+        if (
+          !AFFINITY_RESERVED_DELTA_KEYS.has(normalizedKey) &&
+          !AFFINITY_RESERVED_REASON_KEYS.has(normalizedKey)
+        ) {
+          const cleanTarget = candidateKey.replace(LEADING_AT_REGEX, '').trim()
+          if (cleanTarget) {
+            results.push({
+              target: cleanTarget,
+              delta: clampModelAffinityDelta(numeric),
+            })
+            continue
+          }
+        }
+      }
+    }
+
+    const separatorIndex = entry.search(AFFECT_KEY_VALUE_SEPARATOR_REGEX)
+    if (separatorIndex <= 0) continue
+
+    const rawKey = entry.slice(0, separatorIndex).trim()
+    const normalizedKey = rawKey.toLowerCase().replace(AFFECT_KEY_NORMALIZE_REGEX, '_')
+    const rawValue = entry.slice(separatorIndex + 1).trim()
+    if (!rawValue) continue
+
+    if (AFFINITY_RESERVED_TARGET_KEYS.has(normalizedKey)) {
+      structuredTarget = rawValue.replace(LEADING_AT_REGEX, '').trim()
+    }
+  }
+
+  if (results.length === 0 && structuredDelta !== undefined && structuredDelta !== 0) {
+    results.push({
+      ...(structuredTarget ? { target: structuredTarget } : {}),
+      delta: clampModelAffinityDelta(structuredDelta),
+    })
+  }
+
+  if (sharedReason) {
+    for (const item of results) {
+      item.reason = sharedReason
+    }
+  }
+
+  return results
+}
+
 function extractGlobalActionTags(rawText: string): {
   remainingText: string
   isSilent: boolean
   shouldLeaveActive: boolean
   affect?: ModelAffectFeedback
+  affinityUpdates: ModelAffinityFeedback[]
   globalMemories: string[]
   targetedReactions: TargetedReactionAction[]
   pokes: TargetedPokeAction[]
@@ -244,6 +396,7 @@ function extractGlobalActionTags(rawText: string): {
   const targetedReactions: TargetedReactionAction[] = []
   const pokes: TargetedPokeAction[] = []
   const globalMemories: string[] = []
+  const affinityUpdates: ModelAffinityFeedback[] = []
   let isSilent = false
   let shouldLeaveActive = false
   let affect: ModelAffectFeedback | undefined
@@ -266,6 +419,14 @@ function extractGlobalActionTags(rawText: string): {
     return ''
   })
 
+  text = text.replace(AFFINITY_TAG_REGEX, (_, payload: string) => {
+    const parsedUpdates = parseAffinityPayload(payload)
+    if (parsedUpdates.length > 0) {
+      affinityUpdates.push(...parsedUpdates)
+    }
+    return ''
+  })
+
   text = text.replace(AFFECT_TAG_REGEX, (_, payload: string) => {
     const parsedFeedback = parseAffectPayload(payload)
     if (parsedFeedback) {
@@ -273,6 +434,20 @@ function extractGlobalActionTags(rawText: string): {
     }
     return ''
   })
+
+  // Support shorthand `[[affect:...,affinity=±N]]` when no explicit `[[affinity:...]]` targeted default user
+  if (
+    affect &&
+    typeof affect.affinityDelta === 'number' &&
+    Number.isFinite(affect.affinityDelta) &&
+    affect.affinityDelta !== 0 &&
+    !affinityUpdates.some((item) => !item.target)
+  ) {
+    affinityUpdates.push({
+      delta: clampModelAffinityDelta(affect.affinityDelta),
+      ...(affect.thought ? { reason: affect.thought.slice(0, MAX_AFFINITY_REASON_CHARS) } : {}),
+    })
+  }
 
   text = text.replace(REACT_TAG_REGEX, (_, target: string) => {
     const parsedReaction = parseReactionPayload(target)
@@ -291,6 +466,7 @@ function extractGlobalActionTags(rawText: string): {
     isSilent,
     shouldLeaveActive,
     affect,
+    affinityUpdates,
     globalMemories,
     targetedReactions,
     pokes,
@@ -380,6 +556,11 @@ export function parseModelActions(
     (poke) => poke.target ?? DEFAULT_POKE_TARGET_KEY,
     MAX_POKES,
   )
+  const dedupedAffinityUpdates = dedupeByKey(
+    extracted.affinityUpdates,
+    (update) => (update.target ? update.target.toLowerCase() : DEFAULT_POKE_TARGET_KEY),
+    MAX_AFFINITY_UPDATES,
+  )
 
   const cleanText = bubbles
     .map((bubble) => bubble.text)
@@ -397,6 +578,7 @@ export function parseModelActions(
     isSilent: extracted.isSilent,
     shouldLeaveActive: extracted.shouldLeaveActive,
     ...(extracted.affect ? { affect: extracted.affect } : {}),
+    affinityUpdates: dedupedAffinityUpdates,
     globalMemories: dedupeWithLimit(extracted.globalMemories, MAX_GLOBAL_MEMORIES),
     bubbles,
   }

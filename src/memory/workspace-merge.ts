@@ -1,3 +1,10 @@
+import { dedupeByKey } from '../utils/collections.js'
+import { roundTo } from '../utils/math.js'
+import {
+  affinityToWarmth,
+  MAX_RECENT_AFFINITY_EVENTS,
+  resolveProfileAffinity,
+} from './affinity.js'
 import {
   mergeMemberProfileCollections,
   mergeMemoryMetadata,
@@ -101,12 +108,18 @@ function mergeProfiles(
   for (const [userId, sourceProfile] of Object.entries(sourceState.profiles)) {
     const existing = targetState.profiles[userId]
     if (!existing) {
+      const resolvedAffinity = resolveProfileAffinity(sourceProfile)
       targetState.profiles[userId] = {
         ...sourceProfile,
+        affinity: resolvedAffinity,
+        warmth: affinityToWarmth(resolvedAffinity),
         aliases: [...sourceProfile.aliases],
         traits: [...sourceProfile.traits],
         interests: [...sourceProfile.interests],
         notableFacts: [...sourceProfile.notableFacts],
+        ...(sourceProfile.recentAffinityEvents
+          ? { recentAffinityEvents: sourceProfile.recentAffinityEvents.map((e) => ({ ...e })) }
+          : {}),
       }
       mergedCount++
       continue
@@ -126,6 +139,37 @@ function mergeProfiles(
       interests: sourceProfile.interests,
       notableFacts: sourceProfile.notableFacts,
     })
+
+    const existingWeight = Math.max(1, existing.interactionCount)
+    const sourceWeight = Math.max(1, sourceProfile.interactionCount)
+    const mergedAffinity = roundTo(
+      (resolveProfileAffinity(existing) * existingWeight +
+        resolveProfileAffinity(sourceProfile) * sourceWeight) /
+        (existingWeight + sourceWeight),
+      1,
+    )
+    existing.affinity = mergedAffinity
+    existing.warmth = affinityToWarmth(mergedAffinity)
+    if (sourceProfile.relationshipNote && (!existing.relationshipNote || sourceProfile.updatedAt > existing.updatedAt)) {
+      existing.relationshipNote = sourceProfile.relationshipNote
+    }
+    if (sourceProfile.recentAffinityEvents?.length) {
+      const combined = [
+        ...(existing.recentAffinityEvents ?? []),
+        ...sourceProfile.recentAffinityEvents,
+      ].sort((a, b) => a.timestamp - b.timestamp)
+      existing.recentAffinityEvents = dedupeByKey(
+        combined,
+        (event) => `${event.timestamp}|${event.delta}|${event.reason ?? ''}`,
+      ).slice(-MAX_RECENT_AFFINITY_EVENTS)
+    }
+    if (sourceProfile.lastAffinityChangeAt) {
+      existing.lastAffinityChangeAt = Math.max(
+        existing.lastAffinityChangeAt ?? 0,
+        sourceProfile.lastAffinityChangeAt,
+      )
+    }
+
     existing.familiarity = Math.max(existing.familiarity, sourceProfile.familiarity)
     existing.interactionCount += sourceProfile.interactionCount
     existing.lastSeenAt = Math.max(existing.lastSeenAt, sourceProfile.lastSeenAt)

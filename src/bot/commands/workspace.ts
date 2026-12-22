@@ -154,6 +154,16 @@ const WORKSPACE_SETTING_SPECS: readonly WorkspaceSettingSpec[] = [
     },
   },
   {
+    aliases: ['affinity', 'favor'],
+    section: 'affect',
+    field: 'affinityEnabled',
+    helpLabel: 'affinity(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { affect: { affinityEnabled: enabled } } : undefined
+    },
+  },
+  {
     aliases: ['freq_impact'],
     section: 'affect',
     field: 'frequencyImpactStrength',

@@ -35,7 +35,7 @@ import {
   renderBubbleElements,
   type ParsedModelActions,
 } from './actions.js'
-import type { AffectManager, EffectiveAffectView } from './affect.js'
+import type { AffectConfig, AffectManager, EffectiveAffectView, ModelAffinityFeedback } from './affect.js'
 import {
   buildParticipantRoster,
   deliverAutonomousActions,
@@ -340,6 +340,7 @@ export function buildPromptCapabilities(params: {
   chatConfig: Config['chat']
   stickerCatalog: string
   hasEffectiveAffect: boolean
+  allowAffinityFeedback?: boolean
   supportsNativeFace: boolean
   allowPoke?: boolean
   allowAutonomousControls?: boolean
@@ -356,6 +357,9 @@ export function buildPromptCapabilities(params: {
       ? { allowAutonomousControls: params.allowAutonomousControls }
       : {}),
     allowAffectFeedback: params.hasEffectiveAffect,
+    ...(params.allowAffinityFeedback !== undefined
+      ? { allowAffinityFeedback: params.allowAffinityFeedback }
+      : {}),
     ...(params.allowGlobalMemoryPromotion !== undefined
       ? { allowGlobalMemoryPromotion: params.allowGlobalMemoryPromotion }
       : {}),
@@ -451,7 +455,48 @@ async function stageRichTurnMedia(params: {
 }
 
 /**
- * Executes the LLM turn, parses structured action tags, and applies any `[[affect:...]]` self-feedback.
+ * Applies model-emitted `[[affinity:...]]` updates strictly to verified participants
+ * in the current turn's roster, respecting per-scope multipliers and non-linear damping.
+ */
+export async function applyModelAffinityFeedback(params: {
+  memory: GroupMemoryManager
+  scopeId: string
+  updates: ModelAffinityFeedback[]
+  roster: ParticipantRosterEntry[]
+  fallbackUserId?: string
+  affectConfig: Readonly<AffectConfig>
+  nowMs?: number
+}): Promise<void> {
+  if (params.affectConfig.affinityEnabled === false || params.updates.length === 0) return
+  const nowMs = params.nowMs ?? Date.now()
+  for (const update of params.updates) {
+    if (!Number.isFinite(update.delta) || update.delta === 0) continue
+    const resolved = resolveParticipantFromRoster(update.target, params.roster, {
+      fallbackUserId: params.fallbackUserId,
+    })
+    if (!resolved?.userId) continue
+    const rosterEntry = params.roster.find((entry) => entry.userId === resolved.userId)
+    await params.memory
+      .adjustMemberAffinity({
+        groupId: params.scopeId,
+        userId: resolved.userId,
+        displayName: rosterEntry?.userName ?? resolved.name,
+        userNick: rosterEntry?.userNick,
+        groupNick: rosterEntry?.groupNick,
+        delta: update.delta,
+        source: 'model',
+        reason: update.reason,
+        gainMultiplier: params.affectConfig.affinityGainMultiplier,
+        lossMultiplier: params.affectConfig.affinityLossMultiplier,
+        nowMs,
+      })
+      .catch(() => {})
+  }
+}
+
+/**
+ * Executes the LLM turn, parses structured action tags, and applies any `[[affect:...]]`
+ * and `[[affinity:...]]` self-feedback.
  */
 export async function runLlmAndApplyMetaActions(params: {
   driver: AgyExecutor
@@ -462,7 +507,11 @@ export async function runLlmAndApplyMetaActions(params: {
   signal?: AbortSignal
   multiBubbleDelimiter?: string
   affect?: AffectManager
+  affectConfig?: Readonly<AffectConfig>
   isAffectEnabled: boolean
+  memory?: GroupMemoryManager
+  roster?: ParticipantRosterEntry[]
+  fallbackUserId?: string
   scopeId: string
   groupName?: string
 }): Promise<ParsedModelActions> {
@@ -479,13 +528,26 @@ export async function runLlmAndApplyMetaActions(params: {
   const actions = parseModelActions(llmResult.text, {
     multiBubbleDelimiter: params.multiBubbleDelimiter,
   })
+  const nowMs = Date.now()
 
   if (actions.affect && params.affect && params.isAffectEnabled) {
     await params.affect.applyModelFeedback({
       scopeId: params.scopeId,
       groupName: params.groupName,
       feedback: actions.affect,
-      nowMs: Date.now(),
+      nowMs,
+    })
+  }
+
+  if (actions.affinityUpdates.length > 0 && params.memory && params.roster && params.affectConfig) {
+    await applyModelAffinityFeedback({
+      memory: params.memory,
+      scopeId: params.scopeId,
+      updates: actions.affinityUpdates,
+      roster: params.roster,
+      fallbackUserId: params.fallbackUserId,
+      affectConfig: params.affectConfig,
+      nowMs,
     })
   }
 
@@ -831,6 +893,7 @@ export async function executeLurkScanTurn(
           chatConfig: scopeCfg.chat,
           stickerCatalog: turnContext.stickerCatalog,
           hasEffectiveAffect: Boolean(turnContext.effectiveAffect),
+          allowAffinityFeedback: scopeCfg.affect.affinityEnabled !== false,
           supportsNativeFace: turnContext.supportsNativeFace,
           allowPoke: scopeCfg.chat.respondToPoke,
           allowAutonomousControls: true,
@@ -844,6 +907,7 @@ export async function executeLurkScanTurn(
         nowMs,
       })
 
+      const latestLurkHuman = [...indexedMessages].reverse().find((entry) => !entry.message.isBot)?.message
       const actions = await runLlmAndApplyMetaActions({
         driver: deps.driver,
         model: deps.runtime.config.agy.defaultModel,
@@ -853,7 +917,11 @@ export async function executeLurkScanTurn(
         signal: deps.getAbortSignal(),
         multiBubbleDelimiter: scopeCfg.style.multiBubbleDelimiter,
         affect: deps.affect,
+        affectConfig: scopeCfg.affect,
         isAffectEnabled: scopeCfg.affect.enabled,
+        memory: deps.memory,
+        roster: participants,
+        fallbackUserId: latestLurkHuman?.userId,
         scopeId: record.scopeId,
         groupName: record.groupName,
       })
@@ -1043,6 +1111,7 @@ export async function executeActiveScanTurn(
           chatConfig: scopeCfg.chat,
           stickerCatalog: turnContext.stickerCatalog,
           hasEffectiveAffect: Boolean(turnContext.effectiveAffect),
+          allowAffinityFeedback: scopeCfg.affect.affinityEnabled !== false,
           supportsNativeFace: turnContext.supportsNativeFace,
           allowPoke: scopeCfg.chat.respondToPoke,
           allowAutonomousControls: true,
@@ -1056,6 +1125,7 @@ export async function executeActiveScanTurn(
         nowMs,
       })
 
+      const latestActiveHuman = [...indexedMessages].reverse().find((entry) => !entry.message.isBot)?.message
       const actions = await runLlmAndApplyMetaActions({
         driver: deps.driver,
         model: deps.runtime.config.agy.defaultModel,
@@ -1065,7 +1135,11 @@ export async function executeActiveScanTurn(
         signal: deps.getAbortSignal(),
         multiBubbleDelimiter: scopeCfg.style.multiBubbleDelimiter,
         affect: deps.affect,
+        affectConfig: scopeCfg.affect,
         isAffectEnabled: scopeCfg.affect.enabled,
+        memory: deps.memory,
+        roster: participants,
+        fallbackUserId: options.triggerUserId ?? latestActiveHuman?.userId,
         scopeId: record.scopeId,
         groupName: record.groupName,
       })
@@ -1093,6 +1167,21 @@ export async function executeActiveScanTurn(
       if (delivered.hasSpoken) {
         deps.presence.recordBotMessage(record.scopeId, Date.now())
         deps.recordLastReplyAt(record.scopeId, Date.now())
+        // Gentle social satiation when interest is already very high and model didn't self-adjust
+        if (
+          !actions.affect &&
+          deps.affect &&
+          scopeCfg.affect.enabled &&
+          turnContext.effectiveAffect &&
+          turnContext.effectiveAffect.groupInterest > 78
+        ) {
+          await deps.affect.recordInteractionEvent({
+            scopeId: record.scopeId,
+            groupName: record.groupName,
+            kind: 'bot_spoken_satiation',
+            nowMs: Date.now(),
+          })
+        }
       }
 
       const transitionWatermark = latestMessageTimestamp > 0 ? latestMessageTimestamp : nowMs
@@ -1355,12 +1444,23 @@ export async function executeDirectReplyTurn(
         chatConfig: scopeCfg.chat,
         stickerCatalog: turnContext.stickerCatalog,
         hasEffectiveAffect: Boolean(turnContext.effectiveAffect),
+        allowAffinityFeedback: scopeCfg.affect.affinityEnabled !== false,
         supportsNativeFace: turnContext.supportsNativeFace,
       }),
       groupName: params.groupName,
       isDirect: params.session.isDirect,
       nowMs,
     })
+
+    const roster = buildParticipantRoster(recentMessages, turnContext.recalledMemories.profiles)
+    if (!roster.some((entry) => entry.userId === params.identity.userId)) {
+      roster.push({
+        userId: params.identity.userId,
+        userName: params.speakerName,
+        userNick: params.identity.userNick,
+        groupNick: params.identity.groupNick,
+      })
+    }
 
     const actions = await runLlmAndApplyMetaActions({
       driver: deps.driver,
@@ -1371,7 +1471,11 @@ export async function executeDirectReplyTurn(
       signal: deps.getAbortSignal(),
       multiBubbleDelimiter: params.style.multiBubbleDelimiter,
       affect: deps.affect,
+      affectConfig: scopeCfg.affect,
       isAffectEnabled: scopeCfg.affect.enabled,
+      memory: deps.memory,
+      roster,
+      fallbackUserId: params.identity.userId,
       scopeId: params.scopeId,
       groupName: params.groupName,
     })
@@ -1393,7 +1497,6 @@ export async function executeDirectReplyTurn(
       }
     }
 
-    const roster = buildParticipantRoster(recentMessages, turnContext.recalledMemories.profiles)
     const cleanedBubbles = actions.isSilent
       ? []
       : actions.bubbles

@@ -56,6 +56,7 @@ export interface GroupWorkspaceConfigEntry {
   activeDebounceMs: number
   activeMaxSilentScans: number
   affectEnabled: 'inherit' | 'on' | 'off'
+  affinityEnabled: 'inherit' | 'on' | 'off'
   baselineMood: number
   baselineInterest: number
   frequencyImpactStrength: number
@@ -257,6 +258,7 @@ const GroupWorkspaceEntrySchema: Schema<GroupWorkspaceConfigEntry> = Schema.obje
   activeDebounceMs: Schema.number().min(-1).max(60000).default(-1).description('本群活跃消息聚合防抖（毫秒，-1 表示继承全局）'),
   activeMaxSilentScans: Schema.number().min(-1).max(20).default(-1).description('本群活跃连续沉默退潜次数（-1 表示继承全局）'),
   affectEnabled: InheritTriStateSchema.description('本群动态心情与兴趣开关'),
+  affinityEnabled: InheritTriStateSchema.description('本群成员好感度演进与关系感知开关'),
   baselineMood: Schema.number().min(-1).max(100).default(-1).description('本群心情基准值（-1 表示继承全局）'),
   baselineInterest: Schema.number().min(-1).max(100).default(-1).description('本群发言兴趣基准值（-1 表示继承全局）'),
   frequencyImpactStrength: Schema.number().min(-1).max(2).step(0.1).default(-1).description('本群心情兴趣对发言频率的调制强度（-1 表示继承全局）'),
@@ -380,7 +382,11 @@ export const Config: Schema<Config> = Schema.object({
       Schema.const('llm' as ReflectionMode).description('调用 agy-cli 深度内心独白回顾（失败自动降级启发式）'),
     ]).default(DEFAULT_AFFECT_CONFIG.reflectionMode).description('离线记忆回顾引擎'),
     reflectionModel: Schema.string().default(DEFAULT_AFFECT_CONFIG.reflectionModel).description('离线记忆回顾专用模型 ID（仅 reflectionMode=llm 时生效，留空复用默认模型）'),
-  }).description('动态心情值、发言兴趣与离线记忆回顾（全局默认）'),
+    affinityEnabled: Schema.boolean().default(DEFAULT_AFFECT_CONFIG.affinityEnabled ?? true).description('启用成员好感度系统（0~100 统一刻度、关系阶段引导与实时 [[affinity:...]] 反馈）'),
+    affinityGainMultiplier: Schema.number().min(0.2).max(3).step(0.1).default(DEFAULT_AFFECT_CONFIG.affinityGainMultiplier ?? 1.0).description('好感度正向提升倍率（1.0=自然日积月累，>1 升温更快，<1 更慢热）'),
+    affinityLossMultiplier: Schema.number().min(0.2).max(3).step(0.1).default(DEFAULT_AFFECT_CONFIG.affinityLossMultiplier ?? 1.0).description('好感度负向扣除倍率（1.0=默认，>1 更记仇，<1 更宽容）'),
+    affinityMoodCoupling: Schema.number().min(0).max(1).step(0.05).default(DEFAULT_AFFECT_CONFIG.affinityMoodCoupling ?? 0.65).description('好感度对心情、发言兴致与潜水窥屏意愿的联动强度（0=完全独立，0.65=自然联动）'),
+  }).description('动态心情值、发言兴趣、成员好感度与离线记忆回顾（全局默认）'),
 
   workspaces: Schema.object({
     scopeAliases: Schema.array(ScopeAliasEntrySchema)

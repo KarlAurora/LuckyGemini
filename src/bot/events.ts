@@ -20,6 +20,7 @@ import {
   observeBotSelfMessage,
   type ParticipantRosterEntry,
 } from './chat-delivery.js'
+import { applyModelAffinityFeedback } from './chat-scan-pipeline.js'
 import { describeEmojiId, formatReactionCatalogHint } from './emoji-catalog.js'
 import {
   cleanIdentityString,
@@ -797,16 +798,29 @@ export class BotEventHandler {
       const actions = parseModelActions(llmResult.text, {
         multiBubbleDelimiter: style.multiBubbleDelimiter,
       })
+      const feedbackNowMs = Date.now()
       if (actions.affect && this.affect && scopeAffect.enabled) {
         await this.affect.applyModelFeedback({
           scopeId,
           feedback: actions.affect,
-          nowMs: Date.now(),
+          nowMs: feedbackNowMs,
+        })
+      }
+
+      const roster = buildEventParticipantRoster(actorIdentity, actorDisplay, latestRecentMessages)
+      if (actions.affinityUpdates.length > 0 && scopeAffect.affinityEnabled !== false) {
+        await applyModelAffinityFeedback({
+          memory: this.memory,
+          scopeId,
+          updates: actions.affinityUpdates,
+          roster,
+          fallbackUserId: actorIdentity.userId,
+          affectConfig: scopeAffect,
+          nowMs: feedbackNowMs,
         })
       }
 
       const executedReactions = await params.executeEventActions(actions)
-      const roster = buildEventParticipantRoster(actorIdentity, actorDisplay, latestRecentMessages)
       const delivered = await deliverReplyBubblesAndStickers({
         bot: eventBot.bot,
         channelId: params.channelId,
@@ -910,15 +924,58 @@ export class BotEventHandler {
         content: `[系统互动] ${actorDisplay} ${poke.actionText}`,
         timestamp: nowMs,
       },
-      { autoConsolidate: false, nowMs },
+      { autoConsolidate: false, isDirectInteraction: true, nowMs },
     )
+
+    const isAffinityEnabled = resolvedScope.scopeAffect.affinityEnabled !== false
+    const actorAffinity = isAffinityEnabled
+      ? await this.memory.getEffectiveMemberAffinity(
+          resolvedScope.scopeId,
+          actorIdentity.userId,
+          nowMs,
+        )
+      : undefined
+
+    const pokeThought =
+      actorAffinity !== undefined && actorAffinity < 40
+        ? `${actorDisplay} 戳了戳我，因为关系不算亲近所以稍微有点不太耐烦`
+        : actorAffinity !== undefined && actorAffinity >= 55
+          ? `${actorDisplay} 戳了戳我，感觉挺逗的`
+          : `${actorDisplay} 戳了戳我打招呼`
+
+    if (isAffinityEnabled) {
+      const pokeAffinityDelta =
+        actorAffinity !== undefined && actorAffinity < 40
+          ? -1.2
+          : actorAffinity !== undefined && actorAffinity >= 55
+            ? 1.0
+            : 0.5
+      const pokeAffinityReason =
+        pokeAffinityDelta < 0 ? '关系疏离时戳一戳打扰' : '轻松调皮的戳一戳互动'
+      await this.memory
+        .adjustMemberAffinity({
+          groupId: resolvedScope.scopeId,
+          userId: actorIdentity.userId,
+          displayName: actorDisplay,
+          userNick: actorIdentity.userNick,
+          groupNick: actorIdentity.groupNick,
+          delta: pokeAffinityDelta,
+          source: 'event',
+          reason: pokeAffinityReason,
+          gainMultiplier: resolvedScope.scopeAffect.affinityGainMultiplier,
+          lossMultiplier: resolvedScope.scopeAffect.affinityLossMultiplier,
+          nowMs,
+        })
+        .catch(() => {})
+    }
 
     const effectiveAffect =
       this.affect && resolvedScope.scopeAffect.enabled
         ? await this.affect.recordInteractionEvent({
             scopeId: resolvedScope.scopeId,
             kind: 'poke',
-            thought: `${actorDisplay} 戳了戳我，感觉挺逗的`,
+            speakerAffinity: actorAffinity,
+            thought: pokeThought,
             nowMs,
           })
         : undefined
@@ -934,13 +991,15 @@ export class BotEventHandler {
       actorDisplay,
       recentMessagesLimit: POKE_RECENT_MESSAGES_LIMIT,
       recallQueryText: `${actorDisplay} 戳一戳`,
-      triggerContent: `（${actorDisplay}刚刚在聊天里${poke.actionText}。请用符合人设的自然方式回应这次戳一戳，如果想反戳回去可以在回复里加上 [[poke]]。）`,
+      triggerContent: `（${actorDisplay}刚刚在聊天里${poke.actionText}。请结合你与对方的关系好感度和当前心境，用符合人设的自然方式回应这次戳一戳；如果愿意反戳回去可以在回复里加上 [[poke]]。）`,
       effectiveAffect,
       buildCapabilities: (stickerCatalog, supportsNativeFace) => ({
         allowWebSearch: false,
         allowPoke: true,
         allowStickers: resolvedScope.scopeChat.allowModelStickers,
         stickerCatalog,
+        allowAffectFeedback: Boolean(effectiveAffect),
+        allowAffinityFeedback: isAffinityEnabled,
         supportsNativeFace,
       }),
       executeEventActions: async (actions) => {
@@ -996,17 +1055,47 @@ export class BotEventHandler {
         content: `[贴表情] 给${targetSummary}贴了 ${reaction.emojiLabel}`,
         timestamp: nowMs,
       },
-      { autoConsolidate: false, nowMs },
+      { autoConsolidate: false, isDirectInteraction: isBotMessageReacted, nowMs },
     )
 
-    if (isBotMessageReacted && this.affect && resolvedScope.scopeAffect.enabled) {
+    const isAffinityEnabled = resolvedScope.scopeAffect.affinityEnabled !== false
+    if (isBotMessageReacted) {
       const isNegativeReaction = NEGATIVE_REACTION_REGEX.test(reaction.emojiLabel)
-      await this.affect.recordInteractionEvent({
-        scopeId: resolvedScope.scopeId,
-        kind: isNegativeReaction ? 'negative_reaction' : 'positive_reaction',
-        thought: `${actorDisplay} 给我的消息贴了「${reaction.emojiLabel}」`,
-        nowMs,
-      })
+      const actorAffinity = isAffinityEnabled
+        ? await this.memory.getEffectiveMemberAffinity(
+            resolvedScope.scopeId,
+            actorIdentity.userId,
+            nowMs,
+          )
+        : undefined
+
+      if (isAffinityEnabled) {
+        await this.memory
+          .adjustMemberAffinity({
+            groupId: resolvedScope.scopeId,
+            userId: actorIdentity.userId,
+            displayName: actorDisplay,
+            userNick: actorIdentity.userNick,
+            groupNick: actorIdentity.groupNick,
+            delta: isNegativeReaction ? -2.0 : 1.5,
+            source: 'event',
+            reason: `给我的消息贴了「${reaction.emojiLabel}」`,
+            gainMultiplier: resolvedScope.scopeAffect.affinityGainMultiplier,
+            lossMultiplier: resolvedScope.scopeAffect.affinityLossMultiplier,
+            nowMs,
+          })
+          .catch(() => {})
+      }
+
+      if (this.affect && resolvedScope.scopeAffect.enabled) {
+        await this.affect.recordInteractionEvent({
+          scopeId: resolvedScope.scopeId,
+          kind: isNegativeReaction ? 'negative_reaction' : 'positive_reaction',
+          speakerAffinity: actorAffinity,
+          thought: `${actorDisplay} 给我的消息贴了「${reaction.emojiLabel}」`,
+          nowMs,
+        })
+      }
     }
 
     if (
@@ -1045,6 +1134,8 @@ export class BotEventHandler {
         reactionCatalogHint: formatReactionCatalogHint(),
         allowStickers: resolvedScope.scopeChat.allowModelStickers,
         stickerCatalog,
+        allowAffectFeedback: Boolean(this.affect && resolvedScope.scopeAffect.enabled),
+        allowAffinityFeedback: isAffinityEnabled,
         supportsNativeFace,
       }),
       executeEventActions: async (actions) => {

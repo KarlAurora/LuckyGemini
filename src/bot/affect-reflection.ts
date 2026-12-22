@@ -16,11 +16,19 @@ const MAX_LLM_THOUGHT_CHARS = 80
 const MAX_PERSONA_HINT_CHARS = 120
 
 export const LLM_REFLECTION_DELTA_BOUNDS = {
-  groupMood: 14,
-  groupInterest: 16,
-  globalMood: 10,
-  globalInterest: 10,
+  groupMood: 12,
+  groupInterest: 14,
+  globalMood: 8,
+  globalInterest: 8,
 } as const
+
+/** Relationship snapshot for a member involved in a reminisced memory. */
+export interface ReflectionParticipantContext {
+  userId: string
+  displayName: string
+  effectiveAffinity: number
+  relationshipStage: string
+}
 
 /** Outcome of evaluating a sampled memory batch via LLM or heuristic reflection. */
 export interface ReflectionEvaluation {
@@ -32,12 +40,13 @@ export interface ReflectionEvaluation {
   thought: string
 }
 
-/** Builds the reflection prompt instructing the LLM to output a strict JSON affect delta. */
+/** Builds the reflection prompt instructing the LLM to output a calibrated strict JSON affect delta. */
 export function buildReflectionPrompt(params: {
   memories: Array<{ memory: MemoryNode; clarity: 'vivid' | 'hazy' | 'dormant' }>
   currentView: EffectiveAffectView
   persona?: PersonaConfig
   groupName?: string
+  participants?: ReflectionParticipantContext[]
 }): string {
   const memoryLines = params.memories.map((item) => {
     const text = item.clarity === 'hazy' ? item.memory.gist : item.memory.summary
@@ -48,15 +57,27 @@ export function buildReflectionPrompt(params: {
     ? `你是「${params.persona.name}」（性格：${params.persona.personality.slice(0, MAX_PERSONA_HINT_CHARS)}）。`
     : '你是一个有真实情感波动的群聊角色。'
 
+  const participantLine =
+    params.participants && params.participants.length > 0
+      ? `回忆涉及的群友关系：${params.participants
+          .map(
+            (p) =>
+              `${p.displayName}(QQ:${p.userId})「${p.relationshipStage}·好感 ${p.effectiveAffinity}/100」`,
+          )
+          .join('、')}。`
+      : ''
+
   return [
     personaHeader,
     `现在群里没人找你说话，你独自发呆时偶然回想起了「${params.groupName ?? '这个群'}」里的旧记忆：`,
     ...memoryLines,
+    ...(participantLine ? [participantLine] : []),
     '',
-    `你当前在该群的心情为 ${params.currentView.groupMood}/100，发言兴趣为 ${params.currentView.groupInterest}/100；全局心情为 ${params.currentView.globalMood}/100。`,
-    '请以角色内心视角评估这段回忆对你心情与想不想去水群的兴致产生了怎样的微小波动，并**严格只输出一个 JSON 对象**：',
+    '数值标尺（0~100）：心情 50 为平静基准（<35 偏低/郁闷，65~80 开心，>80 雀跃少见）；发言兴致 50 为随缘基准（<35 懒得聊，>65 很想聊）。',
+    `你当前在该群的心情为 ${params.currentView.groupMood}/100（${params.currentView.moodLabel}），发言兴趣为 ${params.currentView.groupInterest}/100（${params.currentView.interestLabel}）；全局心情为 ${params.currentView.globalMood}/100。`,
+    '请以角色内心视角评估这段回忆对你心情与想不想去水群的兴致产生了怎样的真实波动（普通回忆 ±1~3，难忘/触动回忆 ±4~8，极强烈回忆才用 ±9~12），并**严格只输出一个 JSON 对象**：',
     `{"thought":"一句简短的内心感想(<=${MAX_LLM_THOUGHT_CHARS}字)","groupMoodDelta":0,"groupInterestDelta":0,"globalMoodDelta":0,"globalInterestDelta":0}`,
-    `其中群内波动范围约为 -${LLM_REFLECTION_DELTA_BOUNDS.groupMood}~+${LLM_REFLECTION_DELTA_BOUNDS.groupMood}（兴趣 -${LLM_REFLECTION_DELTA_BOUNDS.groupInterest}~+${LLM_REFLECTION_DELTA_BOUNDS.groupInterest}），全局波动范围 -${LLM_REFLECTION_DELTA_BOUNDS.globalMood}~+${LLM_REFLECTION_DELTA_BOUNDS.globalMood}。`,
+    `其中群内波动范围 -${LLM_REFLECTION_DELTA_BOUNDS.groupMood}~+${LLM_REFLECTION_DELTA_BOUNDS.groupMood}（兴趣 -${LLM_REFLECTION_DELTA_BOUNDS.groupInterest}~+${LLM_REFLECTION_DELTA_BOUNDS.groupInterest}），全局波动范围 -${LLM_REFLECTION_DELTA_BOUNDS.globalMood}~+${LLM_REFLECTION_DELTA_BOUNDS.globalMood}。`,
   ].join('\n')
 }
 
@@ -67,6 +88,7 @@ async function reflectWithLlm(params: {
   currentView: EffectiveAffectView
   persona?: PersonaConfig
   groupName?: string
+  participants?: ReflectionParticipantContext[]
   onWarn?: (message: string) => void
 }): Promise<
   | {
@@ -119,6 +141,7 @@ export async function evaluateMemoryReflection(params: {
   executor?: AgyExecutor
   persona?: PersonaConfig
   groupName?: string
+  participants?: ReflectionParticipantContext[]
   onWarn?: (message: string, error?: unknown) => void
 }): Promise<ReflectionEvaluation> {
   if (params.scopeConfig.reflectionMode === 'llm' && params.executor) {
@@ -129,6 +152,7 @@ export async function evaluateMemoryReflection(params: {
       currentView: params.currentView,
       persona: params.persona,
       groupName: params.groupName,
+      participants: params.participants,
       onWarn: (message) => params.onWarn?.(message),
     }).catch((error) => {
       params.onWarn?.('LLM memory reflection failed, falling back to heuristic:', error)
@@ -163,7 +187,10 @@ export async function evaluateMemoryReflection(params: {
     }
   }
 
-  const heuristicResult = computeHeuristicMemoryReflection(params.selectedMemories)
+  const heuristicResult = computeHeuristicMemoryReflection(
+    params.selectedMemories,
+    params.participants?.map((p) => p.effectiveAffinity),
+  )
   return {
     modeUsed: 'heuristic',
     groupMoodDelta: heuristicResult.groupMoodDelta,

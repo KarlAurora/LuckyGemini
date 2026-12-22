@@ -1,5 +1,6 @@
 import { join } from 'node:path'
 import type { AgyExecutor } from '../agy/types.js'
+import { buildMemberRelationshipView } from '../memory/affinity.js'
 import { classifyClarity, computeRetrievability } from '../memory/forgetting.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import { GLOBAL_MEMORY_SCOPE } from '../memory/types.js'
@@ -10,6 +11,7 @@ import { clamp, MS_PER_HOUR, roundTo } from '../utils/math.js'
 import {
   analyzeMessageAtmosphere,
   appendReflectionEntry,
+  applyDampedMetricDelta,
   applyGlobalStateDeltas,
   applyHomeostaticDrift,
   buildAffectStyleGuidance,
@@ -34,14 +36,16 @@ import {
   type MemoryReflectionResult,
   type MessageAtmosphereAnalysis,
   type ModelAffectFeedback,
+  type ModelAffinityFeedback,
   type PersistedAffectState,
   type ReflectionMode,
   type WeightedReflectionMemory,
 } from './affect-math.js'
-import { evaluateMemoryReflection } from './affect-reflection.js'
+import { evaluateMemoryReflection, type ReflectionParticipantContext } from './affect-reflection.js'
 
 export {
   analyzeMessageAtmosphere,
+  applyDampedMetricDelta,
   applyHomeostaticDrift,
   buildAffectStyleGuidance,
   computeAffectFrequencyMultiplier,
@@ -57,6 +61,7 @@ export {
   type MemoryReflectionResult,
   type MessageAtmosphereAnalysis,
   type ModelAffectFeedback,
+  type ModelAffinityFeedback,
   type PersistedAffectState,
   type ReflectionMode,
 }
@@ -76,21 +81,49 @@ const VIEW_RECENT_REFLECTIONS_LIMIT = 3
 const MAX_VIBE_CHARS = 24
 
 const MODEL_FEEDBACK_DELTA_BOUNDS = {
-  groupMood: 18,
-  groupInterest: 22,
-  globalMood: 12,
-  globalInterest: 12,
+  groupMood: 14,
+  groupInterest: 16,
+  globalMood: 10,
+  globalInterest: 10,
 } as const
 
 const INTERACTION_EVENT_DELTAS = {
-  poke: { mood: 3.5, interest: 5.5 },
-  positive_reaction: { mood: 4.0, interest: 3.5 },
+  poke: { mood: 3.5, interest: 5.0 },
+  positive_reaction: { mood: 3.8, interest: 3.2 },
   negative_reaction: { mood: -3.5, interest: -2.0 },
   ignored_cold_revive: { mood: -4.5, interest: -7.5 },
   active_silent: { mood: 0, interest: -2.5 },
+  bot_spoken_satiation: { mood: 0, interest: -1.2 },
 } as const
 
 type InteractionEventKind = keyof typeof INTERACTION_EVENT_DELTAS
+
+function resolveAffinityAwareEventDelta(
+  kind: InteractionEventKind,
+  speakerAffinity?: number,
+): { mood: number; interest: number } {
+  const base = INTERACTION_EVENT_DELTAS[kind]
+  if (typeof speakerAffinity !== 'number' || !Number.isFinite(speakerAffinity)) {
+    return base
+  }
+  if (kind === 'poke') {
+    if (speakerAffinity >= 70) return { mood: 4.2, interest: 5.8 }
+    if (speakerAffinity >= 55) return { mood: 3.2, interest: 4.8 }
+    if (speakerAffinity >= 40) return { mood: 1.5, interest: 3.2 }
+    return { mood: -2.8, interest: -2.2 }
+  }
+  if (kind === 'positive_reaction') {
+    if (speakerAffinity >= 70) return { mood: 4.5, interest: 4.0 }
+    if (speakerAffinity < 35) return { mood: 1.2, interest: 0.8 }
+    return base
+  }
+  if (kind === 'negative_reaction') {
+    if (speakerAffinity >= 75) return { mood: -2.2, interest: -1.0 }
+    if (speakerAffinity < 35) return { mood: -4.8, interest: -3.2 }
+    return base
+  }
+  return base
+}
 
 /**
  * Manages global + per-group Mood & Speaking Interest, atmosphere perception,
@@ -463,8 +496,9 @@ export class AffectManager {
   }
 
   /**
-   * Passively senses the atmosphere & engagement of an incoming group message,
-   * smoothly updating that group's mood/interest and gently spilling over to global state.
+   * Passively senses the atmosphere & engagement of an incoming group or private message,
+   * smoothly updating that scope's mood/interest (modulated by speaker affinity) and gently
+   * spilling over to global state.
    */
   async observeGroupMessage(params: {
     scopeId: string
@@ -472,18 +506,27 @@ export class AffectManager {
     content: string
     mentionsPersona?: boolean
     personaKeywords?: string[]
+    isDirect?: boolean
+    speakerAffinity?: number
+    precomputedAnalysis?: MessageAtmosphereAnalysis
     nowMs?: number
   }): Promise<EffectiveAffectView> {
     const nowMs = params.nowMs ?? Date.now()
     const state = await this.ensureLoaded(nowMs)
-    if (!this.getConfig(params.scopeId).enabled) return this.buildViewSync(state, params.scopeId)
+    const scopeConfig = this.getConfig(params.scopeId)
+    if (!scopeConfig.enabled) return this.buildViewSync(state, params.scopeId)
 
     this.applyDriftToState(state, nowMs, params.scopeId)
     const groupState = this.getOrCreateGroupSync(state, params.scopeId, params.groupName, nowMs)
-    const analysis = analyzeMessageAtmosphere(params.content, {
-      mentionsPersona: params.mentionsPersona,
-      personaKeywords: params.personaKeywords,
-    })
+    const analysis =
+      params.precomputedAnalysis ??
+      analyzeMessageAtmosphere(params.content, {
+        mentionsPersona: params.mentionsPersona,
+        personaKeywords: params.personaKeywords,
+        isDirect: params.isDirect,
+        speakerAffinity: scopeConfig.affinityEnabled !== false ? params.speakerAffinity : undefined,
+        affinityMoodCoupling: scopeConfig.affinityMoodCoupling ?? 0.65,
+      })
 
     groupState.atmosphereScore = roundTo(
       clamp(
@@ -508,20 +551,28 @@ export class AffectManager {
     return this.buildViewSync(state, params.scopeId)
   }
 
-  /** Applies interactive event impact (e.g. poke, emoji reaction on bot's message, ignored cold revive). */
+  /**
+   * Applies interactive event impact (e.g. poke, emoji reaction on bot's message, ignored cold revive),
+   * modulated by the actor's current affinity when supplied.
+   */
   async recordInteractionEvent(params: {
     scopeId: string
     groupName?: string
     kind: InteractionEventKind
+    speakerAffinity?: number
     thought?: string
     nowMs?: number
   }): Promise<EffectiveAffectView> {
     const nowMs = params.nowMs ?? Date.now()
     const state = await this.ensureLoaded(nowMs)
-    if (!this.getConfig(params.scopeId).enabled) return this.buildViewSync(state, params.scopeId)
+    const scopeConfig = this.getConfig(params.scopeId)
+    if (!scopeConfig.enabled) return this.buildViewSync(state, params.scopeId)
 
     this.applyDriftToState(state, nowMs, params.scopeId)
-    const eventDelta = INTERACTION_EVENT_DELTAS[params.kind]
+    const eventDelta = resolveAffinityAwareEventDelta(
+      params.kind,
+      scopeConfig.affinityEnabled !== false ? params.speakerAffinity : undefined,
+    )
     this.applyDeltaSync(state, {
       scopeId: params.scopeId,
       groupName: params.groupName,
@@ -811,6 +862,23 @@ export class AffectManager {
     const startStateEpoch = this.stateEpoch
     const startScopeEpoch = this.scopeEpochs.get(targetScopeId) ?? 0
 
+    const participantContexts: ReflectionParticipantContext[] = []
+    const participantIds = [...new Set(selectedMemories.flatMap((item) => item.memory.participants))]
+    if (participantIds.length > 0 && scopeConfig.affinityEnabled !== false) {
+      const memState = await params.memory.getState(targetScopeId)
+      for (const userId of participantIds) {
+        const profile = memState.profiles[userId]
+        if (!profile) continue
+        const rel = buildMemberRelationshipView(profile, nowMs)
+        participantContexts.push({
+          userId,
+          displayName: profile.displayName || userId,
+          effectiveAffinity: rel.effectiveAffinity,
+          relationshipStage: rel.relationshipStage,
+        })
+      }
+    }
+
     const evaluation = await evaluateMemoryReflection({
       selectedMemories,
       currentView,
@@ -818,6 +886,7 @@ export class AffectManager {
       executor: this.executor,
       persona: params.persona,
       groupName: targetGroupName,
+      participants: participantContexts,
       onWarn: (message, error) =>
         error !== undefined ? this.logger?.warn?.(message, error) : this.logger?.warn?.(message),
     })
@@ -882,7 +951,13 @@ export class AffectManager {
   ) {
     const roundedGlobalMoodDelta = roundTo(params.globalMoodDelta, 1)
     const roundedGlobalInterestDelta = roundTo(params.globalInterestDelta, 1)
-    applyGlobalStateDeltas(state, roundedGlobalMoodDelta, roundedGlobalInterestDelta, params.nowMs)
+    const appliedGlobal = applyGlobalStateDeltas(
+      state,
+      roundedGlobalMoodDelta,
+      roundedGlobalInterestDelta,
+      params.nowMs,
+      { mood: this.config.baselineMood, interest: this.config.baselineInterest },
+    )
 
     if (params.thought?.trim()) {
       appendReflectionEntry(state, {
@@ -893,16 +968,16 @@ export class AffectManager {
         ...(params.memoryIds?.length ? { memoryIds: params.memoryIds } : {}),
         groupMoodDelta: 0,
         groupInterestDelta: 0,
-        globalMoodDelta: roundedGlobalMoodDelta,
-        globalInterestDelta: roundedGlobalInterestDelta,
+        globalMoodDelta: appliedGlobal.appliedGlobalMoodDelta,
+        globalInterestDelta: appliedGlobal.appliedGlobalInterestDelta,
       })
     }
 
     return {
       groupMoodDelta: 0,
       groupInterestDelta: 0,
-      globalMoodDelta: roundedGlobalMoodDelta,
-      globalInterestDelta: roundedGlobalInterestDelta,
+      globalMoodDelta: appliedGlobal.appliedGlobalMoodDelta,
+      globalInterestDelta: appliedGlobal.appliedGlobalInterestDelta,
     }
   }
 
@@ -922,33 +997,51 @@ export class AffectManager {
     },
   ) {
     const groupState = this.getOrCreateGroupSync(state, params.scopeId, params.groupName, params.nowMs)
-    const spilloverRatio = clamp(this.getConfig(params.scopeId).globalSpilloverRatio, 0, 1)
+    const scopeConfig = this.getConfig(params.scopeId)
+    const spilloverRatio = clamp(scopeConfig.globalSpilloverRatio, 0, 1)
 
-    const roundedGroupMoodDelta = roundTo(params.groupMoodDelta, 1)
-    const roundedGroupInterestDelta = roundTo(params.groupInterestDelta, 1)
+    const moodResult = applyDampedMetricDelta(
+      groupState.mood,
+      roundTo(params.groupMoodDelta, 1),
+      scopeConfig.baselineMood,
+    )
+    const interestResult = applyDampedMetricDelta(
+      groupState.interest,
+      roundTo(params.groupInterestDelta, 1),
+      scopeConfig.baselineInterest,
+    )
+
+    const appliedGroupMoodDelta = moodResult.appliedDelta
+    const appliedGroupInterestDelta = interestResult.appliedDelta
     const canSpillExplicitGlobal = spilloverRatio > 0
-    const roundedGlobalMoodDelta = roundTo(
+    const rawGlobalMoodDelta = roundTo(
       params.explicitGlobalMoodDelta !== undefined
         ? canSpillExplicitGlobal
           ? params.explicitGlobalMoodDelta
           : 0
-        : roundedGroupMoodDelta * spilloverRatio,
+        : appliedGroupMoodDelta * spilloverRatio,
       1,
     )
-    const roundedGlobalInterestDelta = roundTo(
+    const rawGlobalInterestDelta = roundTo(
       params.explicitGlobalInterestDelta !== undefined
         ? canSpillExplicitGlobal
           ? params.explicitGlobalInterestDelta
           : 0
-        : roundedGroupInterestDelta * spilloverRatio,
+        : appliedGroupInterestDelta * spilloverRatio,
       1,
     )
 
-    groupState.mood = roundTo(clamp(groupState.mood + roundedGroupMoodDelta, 0, 100), 1)
-    groupState.interest = roundTo(clamp(groupState.interest + roundedGroupInterestDelta, 0, 100), 1)
+    groupState.mood = moodResult.nextValue
+    groupState.interest = interestResult.nextValue
     groupState.updatedAt = params.nowMs
 
-    applyGlobalStateDeltas(state, roundedGlobalMoodDelta, roundedGlobalInterestDelta, params.nowMs)
+    const appliedGlobal = applyGlobalStateDeltas(
+      state,
+      rawGlobalMoodDelta,
+      rawGlobalInterestDelta,
+      params.nowMs,
+      { mood: this.config.baselineMood, interest: this.config.baselineInterest },
+    )
 
     if (params.thought?.trim()) {
       appendReflectionEntry(state, {
@@ -957,18 +1050,18 @@ export class AffectManager {
         scopeId: params.scopeId,
         thought: params.thought.trim().slice(0, MAX_REFLECTION_THOUGHT_CHARS),
         ...(params.memoryIds?.length ? { memoryIds: params.memoryIds } : {}),
-        groupMoodDelta: roundedGroupMoodDelta,
-        groupInterestDelta: roundedGroupInterestDelta,
-        globalMoodDelta: roundedGlobalMoodDelta,
-        globalInterestDelta: roundedGlobalInterestDelta,
+        groupMoodDelta: appliedGroupMoodDelta,
+        groupInterestDelta: appliedGroupInterestDelta,
+        globalMoodDelta: appliedGlobal.appliedGlobalMoodDelta,
+        globalInterestDelta: appliedGlobal.appliedGlobalInterestDelta,
       })
     }
 
     return {
-      groupMoodDelta: roundedGroupMoodDelta,
-      groupInterestDelta: roundedGroupInterestDelta,
-      globalMoodDelta: roundedGlobalMoodDelta,
-      globalInterestDelta: roundedGlobalInterestDelta,
+      groupMoodDelta: appliedGroupMoodDelta,
+      groupInterestDelta: appliedGroupInterestDelta,
+      globalMoodDelta: appliedGlobal.appliedGlobalMoodDelta,
+      globalInterestDelta: appliedGlobal.appliedGlobalInterestDelta,
     }
   }
 }

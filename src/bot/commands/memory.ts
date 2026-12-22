@@ -1,3 +1,7 @@
+import {
+  buildMemberRelationshipView,
+  formatRecentAffinityEvents,
+} from '../../memory/affinity.js'
 import type { MemoryClarity, MemoryNode } from '../../memory/types.js'
 import { resolveSessionUserId } from '../session-scope.js'
 import {
@@ -47,10 +51,10 @@ export async function handleGlobalMemoryOp(
       lines.push(
         `跨群熟人：${globalProfiles
           .slice(0, MAX_GLOBAL_PROFILES_DISPLAY)
-          .map(
-            (profile) =>
-              `QQ:${profile.userId}${profile.displayName && profile.displayName !== profile.userId ? `(${profile.displayName})` : ''}[熟悉度${Math.round(profile.familiarity)}]`,
-          )
+          .map((profile) => {
+            const rel = buildMemberRelationshipView(profile)
+            return `QQ:${profile.userId}${profile.displayName && profile.displayName !== profile.userId ? `(${profile.displayName})` : ''}[好感${rel.effectiveAffinity}·${rel.tier.shortLabel}/熟悉${Math.round(rel.effectiveFamiliarity)}]`
+          })
           .join('、')}`,
       )
     }
@@ -208,10 +212,15 @@ export async function handleMemoryCommand(context: CommandContext): Promise<stri
     const canonicalUserId = rawUserId ? resolveSessionUserId(rawUserId, runtime) : ''
     const profile = await memory.getMemberProfile(scopeId, canonicalUserId)
     if (!profile) return `暂无 QQ:${canonicalUserId} 的群友印象档案。`
+    const rel = buildMemberRelationshipView(profile)
+    const recentShifts = formatRecentAffinityEvents(profile.recentAffinityEvents, 3)
     return [
       `[群友印象：QQ:${profile.userId}]`,
       `- 用户昵称：${profile.userNick || '（未知）'} | 群昵称：${profile.groupNick || '（无）'}${profile.aliases.length > 0 ? ` | 曾用名：${profile.aliases.join('、')}` : ''}`,
-      `- 熟悉度：${profile.familiarity}/100 | 互动次数：${profile.interactionCount}`,
+      `- 关系阶段：${rel.relationshipStage} | 好感度：${rel.effectiveAffinity}/100（${rel.tier.label}） | 熟悉度：${Math.round(rel.effectiveFamiliarity)}/100（${rel.familiarityLabel}） | 互动：${profile.interactionCount} 次`,
+      `- 态度参考：${rel.attitudeGuidance}`,
+      ...(profile.relationshipNote ? [`- 关系备注：${profile.relationshipNote}`] : []),
+      ...(recentShifts.length > 0 ? [`- 近期好感变动：${recentShifts.join('；')}`] : []),
       `- 性格印象：${profile.traits.join('、') || '暂无'}`,
       `- 兴趣偏好：${profile.interests.join('、') || '暂无'}`,
       `- 已知信息：${profile.notableFacts.join('；') || '暂无'}`,

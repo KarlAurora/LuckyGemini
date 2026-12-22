@@ -1,3 +1,4 @@
+import { buildMemberRelationshipView } from '../../memory/affinity.js'
 import {
   GLOBAL_MEMORY_SCOPE,
   MEMORY_LIMITS,
@@ -53,18 +54,34 @@ async function handleGetMemories(url: URL, deps: LuckyGeminiWebUiDeps): Promise<
   if (!groupId) {
     return createJsonErrorResponse('groupId query parameter is required', 400)
   }
+  const nowMs = Date.now()
   const [stats, items, profiles, state] = await Promise.all([
-    deps.memory.getStats(groupId),
-    deps.memory.listMemories(groupId),
+    deps.memory.getStats(groupId, nowMs),
+    deps.memory.listMemories(groupId, nowMs),
     deps.memory.listMemberProfiles(groupId),
     deps.memory.getState(groupId),
   ])
+  const enrichedProfiles = profiles.map((profile) => {
+    const rel = buildMemberRelationshipView(profile, nowMs)
+    return {
+      ...profile,
+      affinity: rel.rawAffinity,
+      effectiveAffinity: rel.effectiveAffinity,
+      effectiveFamiliarity: rel.effectiveFamiliarity,
+      affinityTierId: rel.tier.id,
+      affinityTierLabel: rel.tier.label,
+      affinityShortLabel: rel.tier.shortLabel,
+      familiarityLabel: rel.familiarityLabel,
+      relationshipStage: rel.relationshipStage,
+      attitudeGuidance: rel.attitudeGuidance,
+    }
+  })
   return createJsonOkResponse({
     groupId,
     groupName: state.groupName,
     stats,
     groupCulture: state.groupCulture,
-    profiles,
+    profiles: enrichedProfiles,
     archivedMemories: [...state.archivedMemories].reverse(),
     memories: items.map((item) => ({
       id: item.memory.id,
@@ -230,6 +247,7 @@ const POST_MEMORY_ROUTES: Record<string, PostMemoryRouteHandler> = {
     const ids = extractRequiredGroupAndUserId(body)
     if (ids instanceof Response) return ids
     const familiarity = parseFiniteNumber(body.familiarity)
+    const affinity = parseFiniteNumber(body.affinity)
     const warmth = parseFiniteNumber(body.warmth)
     const interactionCount = parseFiniteNumber(body.interactionCount)
 
@@ -244,7 +262,8 @@ const POST_MEMORY_ROUTES: Record<string, PostMemoryRouteHandler> = {
         ? { notableFacts: parseStringList(body.notableFacts, 'newline') ?? [] }
         : {}),
       ...(familiarity !== undefined ? { familiarity } : {}),
-      ...(warmth !== undefined ? { warmth } : {}),
+      ...(affinity !== undefined ? { affinity } : warmth !== undefined ? { warmth } : {}),
+      ...(body.relationshipNote !== undefined ? { relationshipNote: String(body.relationshipNote) } : {}),
       ...(interactionCount !== undefined ? { interactionCount } : {}),
     })
     await deps.memory.flushGroup(ids.groupId)

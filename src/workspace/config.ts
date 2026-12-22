@@ -197,6 +197,7 @@ function buildStaticGroupOverride(item: StaticGroupEntry): GroupWorkspaceOverrid
 
   const affect = stripUndefined<Partial<AffectConfig>>({
     enabled: parseTriState(item.affectEnabled),
+    affinityEnabled: parseTriState(item.affinityEnabled),
     baselineMood: item.baselineMood >= 0 ? item.baselineMood : undefined,
     baselineInterest: item.baselineInterest >= 0 ? item.baselineInterest : undefined,
     frequencyImpactStrength:

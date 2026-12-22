@@ -673,14 +673,282 @@ function StickerLibrarySection({ ctx, reloadStatus }) {
     })
   );
 }
-function InteractionTab({ draft, patchDraft, schema, errors, reloadStatus }) {
+function MetricProgressBar({ label, value, color, badgeText, badgeTone = "neutral" }) {
+  const clamped = Math.max(0, Math.min(100, Number(value ?? 0)));
+  return h3(
+    "div",
+    { style: { display: "grid", gap: 4 } },
+    h3(
+      "div",
+      { style: ROW_BETWEEN_STYLE },
+      h3("span", { className: "text-xs text-theme-secondary" }, label),
+      h3(PillBadge, { label: badgeText ?? `${Math.round(clamped * 10) / 10}/100`, tone: badgeTone })
+    ),
+    h3(
+      "div",
+      { style: { height: 6, borderRadius: 999, background: COLORS.trackBg, overflow: "hidden" } },
+      h3("div", {
+        style: {
+          width: `${clamped}%`,
+          height: "100%",
+          background: color,
+          transition: "width 0.25s ease"
+        }
+      })
+    )
+  );
+}
+function LiveAffectSection({ ctx, status, reloadStatus }) {
+  const affect = status?.affect;
+  const [isBusy, setIsBusy] = useState3(false);
+  const [globalMoodInput, setGlobalMoodInput] = useState3("");
+  const [globalInterestInput, setGlobalInterestInput] = useState3("");
+  useEffect2(() => {
+    if (affect?.global) {
+      setGlobalMoodInput(String(Math.round(affect.global.mood ?? 55)));
+      setGlobalInterestInput(String(Math.round(affect.global.interest ?? 50)));
+    }
+  }, [affect?.global?.mood, affect?.global?.interest]);
+  if (!affect) return null;
+  const applyGlobalAffect = async () => {
+    const mood = Number(globalMoodInput);
+    const interest = Number(globalInterestInput);
+    if (!Number.isFinite(mood) && !Number.isFinite(interest)) return;
+    setIsBusy(true);
+    try {
+      await ctx.api("/api/luckygemini/affect/set", {
+        method: "POST",
+        body: {
+          targetGlobal: true,
+          ...Number.isFinite(mood) ? { mood } : {},
+          ...Number.isFinite(interest) ? { interest } : {}
+        }
+      });
+      ctx.toast("已更新全局心情与发言兴致", "success");
+      reloadStatus?.();
+    } catch (error) {
+      ctx.toast(getErrorMessage(error), "error");
+    } finally {
+      setIsBusy(false);
+    }
+  };
+  const triggerReflect = async (scopeId) => {
+    setIsBusy(true);
+    try {
+      const response = await ctx.api("/api/luckygemini/affect/reflect", {
+        method: "POST",
+        body: scopeId ? { scopeId } : {}
+      });
+      const thought = response?.result?.thought;
+      ctx.toast(thought ? `记忆回顾：${thought}` : "当前暂无可供回顾的长期记忆", thought ? "success" : "info");
+      reloadStatus?.();
+    } catch (error) {
+      ctx.toast(getErrorMessage(error), "error");
+    } finally {
+      setIsBusy(false);
+    }
+  };
+  const resetAffect = async (scopeId) => {
+    setIsBusy(true);
+    try {
+      await ctx.api("/api/luckygemini/affect/reset", {
+        method: "POST",
+        body: scopeId ? { scopeId } : {}
+      });
+      ctx.toast(scopeId ? `已重置 ${scopeId} 的心境为基准值` : "已重置全局及全部群聊心境为基准值", "success");
+      reloadStatus?.();
+    } catch (error) {
+      ctx.toast(getErrorMessage(error), "error");
+    } finally {
+      setIsBusy(false);
+    }
+  };
+  const groups = Array.isArray(affect.groups) ? affect.groups : [];
+  const reflections = Array.isArray(affect.recentReflections) ? affect.recentReflections.slice(0, 4) : [];
+  return h3(
+    "section",
+    { className: "rounded-xl border border-theme-divider", style: CARD_SECTION_STYLE },
+    h3(
+      "div",
+      { style: ROW_BETWEEN_STYLE },
+      h3(
+        "div",
+        null,
+        h3("h4", { className: "font-semibold text-theme", style: { margin: 0 } }, "实时心境、发言兴致与情绪刻度"),
+        h3(
+          "p",
+          { className: "text-xs text-theme-muted", style: { margin: "4px 0 0" } },
+          "统一 0–100 刻度（50 基准，带边缘阻尼防止打满；成员好感度可在「动态记忆库 -> 角色画像」查看与微调）。"
+        )
+      ),
+      h3(
+        "div",
+        { style: ROW_STYLE },
+        h3(
+          "button",
+          {
+            type: "button",
+            className: "btn-glass text-xs",
+            disabled: isBusy,
+            onClick: () => triggerReflect()
+          },
+          h3(Icon2, { name: "sparkles", size: 13 }),
+          "触发记忆回顾"
+        ),
+        h3(
+          "button",
+          {
+            type: "button",
+            className: "btn-glass text-xs",
+            disabled: isBusy,
+            onClick: () => resetAffect()
+          },
+          h3(Icon2, { name: "rotate-ccw", size: 13 }),
+          "重置全局基准"
+        )
+      )
+    ),
+    h3(
+      "div",
+      {
+        className: "rounded-xl bg-theme-item border border-theme-divider",
+        style: { padding: 12, display: "grid", gap: 10 }
+      },
+      h3(
+        "div",
+        { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12 } },
+        h3(MetricProgressBar, {
+          label: "全局心情 (Global Mood)",
+          value: affect.global?.mood ?? 55,
+          color: COLORS.green,
+          badgeText: `${affect.global?.mood ?? 55}/100 · ${affect.global?.vibe ?? "舒畅平和"}`,
+          badgeTone: "green"
+        }),
+        h3(MetricProgressBar, {
+          label: "全局发言兴致 (Global Interest)",
+          value: affect.global?.interest ?? 50,
+          color: COLORS.purple,
+          badgeText: `${affect.global?.interest ?? 50}/100`,
+          badgeTone: "purple"
+        })
+      ),
+      h3(
+        "div",
+        { style: { ...ROW_STYLE, flexWrap: "wrap" } },
+        h3(
+          "label",
+          { className: "text-xs text-theme-secondary", style: { display: "inline-flex", alignItems: "center", gap: 6 } },
+          "全局心情",
+          h3("input", {
+            type: "number",
+            min: 0,
+            max: 100,
+            value: globalMoodInput,
+            onChange: (event) => setGlobalMoodInput(event.target.value),
+            style: { ...INPUT_STYLE, width: 68, padding: "4px 8px" }
+          })
+        ),
+        h3(
+          "label",
+          { className: "text-xs text-theme-secondary", style: { display: "inline-flex", alignItems: "center", gap: 6 } },
+          "全局兴致",
+          h3("input", {
+            type: "number",
+            min: 0,
+            max: 100,
+            value: globalInterestInput,
+            onChange: (event) => setGlobalInterestInput(event.target.value),
+            style: { ...INPUT_STYLE, width: 68, padding: "4px 8px" }
+          })
+        ),
+        h3(
+          "button",
+          {
+            type: "button",
+            className: "btn-primary text-xs",
+            disabled: isBusy,
+            onClick: applyGlobalAffect
+          },
+          "应用全局数值"
+        )
+      )
+    ),
+    groups.length > 0 && h3(
+      "div",
+      { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 10 } },
+      ...groups.slice(0, 8).map(
+        (group) => h3(
+          "div",
+          {
+            key: group.scopeId,
+            className: "rounded-xl border border-theme-divider",
+            style: { padding: 12, display: "grid", gap: 8 }
+          },
+          h3(
+            "div",
+            { style: ROW_BETWEEN_STYLE },
+            h3(
+              "span",
+              { className: "text-xs font-semibold text-theme" },
+              group.groupName ? `${group.groupName} (${group.scopeId})` : group.scopeId
+            ),
+            h3(
+              "div",
+              { style: ROW_STYLE },
+              h3(PillBadge, { label: `倍率 ×${group.frequencyMultiplier}`, tone: "blue" }),
+              h3(
+                "button",
+                {
+                  type: "button",
+                  className: "btn-glass text-xs",
+                  style: { padding: "2px 6px" },
+                  disabled: isBusy,
+                  onClick: () => resetAffect(group.scopeId)
+                },
+                "重置"
+              )
+            )
+          ),
+          h3(MetricProgressBar, {
+            label: `综合心情（本群 ${group.groupMood} · 氛围 ${group.atmosphere}）`,
+            value: group.effectiveMood,
+            color: COLORS.green,
+            badgeText: `${group.effectiveMood} · ${group.moodLabel}`,
+            badgeTone: group.effectiveMood >= 65 ? "green" : group.effectiveMood < 35 ? "red" : "neutral"
+          }),
+          h3(MetricProgressBar, {
+            label: `综合兴致（本群 ${group.groupInterest}）`,
+            value: group.effectiveInterest,
+            color: COLORS.purple,
+            badgeText: `${group.effectiveInterest} · ${group.interestLabel}`,
+            badgeTone: group.effectiveInterest >= 65 ? "purple" : group.effectiveInterest < 35 ? "amber" : "neutral"
+          })
+        )
+      )
+    ),
+    reflections.length > 0 && h3(
+      "div",
+      { className: "text-xs text-theme-muted", style: { display: "grid", gap: 3 } },
+      h3("span", { className: "font-medium text-theme-secondary" }, "近期情绪波动与回忆日志："),
+      ...reflections.map(
+        (entry, idx) => h3(
+          "div",
+          { key: `ref-${entry.timestamp}-${idx}` },
+          `• [${formatShortTime(entry.timestamp)} · ${entry.source}] ${entry.thought}`
+        )
+      )
+    )
+  );
+}
+function InteractionTab({ draft, patchDraft, schema, errors, status, reloadStatus }) {
   const ctx = usePluginContext2();
   return h3(
     "div",
     { style: STACK_STYLE },
+    h3(LiveAffectSection, { ctx, status, reloadStatus }),
     h3(StickerLibrarySection, { ctx, reloadStatus }),
     h3(CollapsibleSchemaSection, {
-      title: "拟真水群双态（潜水/活跃）、动态心情与兴趣、分群工作区覆写与互动设置",
+      title: "拟真水群双态（潜水/活跃）、动态心情/兴致/好感、分群工作区覆写与互动设置",
       isDefaultOpen: true,
       schema,
       value: draft,
@@ -923,15 +1191,20 @@ var PROFILE_FAMILIARITY_MIN = 0;
 var PROFILE_FAMILIARITY_MAX = 100;
 var PROFILE_NEW_DEFAULT_FAMILIARITY = 20;
 var PROFILE_EDIT_DEFAULT_FAMILIARITY = 10;
-var PROFILE_WARMTH_MIN = -1;
-var PROFILE_WARMTH_MAX = 1;
-var PROFILE_WARMTH_STEP = 0.05;
-var PROFILE_DEFAULT_WARMTH = 0.1;
-var WARMTH_THRESHOLDS = {
-  close: 0.45,
-  friendly: 0.1,
-  distant: -0.3
-};
+var PROFILE_AFFINITY_MIN = 0;
+var PROFILE_AFFINITY_MAX = 100;
+var PROFILE_DEFAULT_AFFINITY = 50;
+var PROFILE_DEFAULT_WARMTH = 0;
+var AFFINITY_BADGE_TIERS = [
+  { min: 95, label: "灵魂羁绊", tone: "purple" },
+  { min: 85, label: "挚友·偏爱", tone: "purple" },
+  { min: 70, label: "亲近·熟络", tone: "green" },
+  { min: 55, label: "友善", tone: "blue" },
+  { min: 45, label: "中性", tone: "neutral" },
+  { min: 30, label: "微冷", tone: "amber" },
+  { min: 15, label: "戒备", tone: "red" },
+  { min: 0, label: "排斥", tone: "red" }
+];
 var MEMORY_TYPE_OPTIONS = [
   { value: "fact", label: "事实 (fact)" },
   { value: "episode", label: "片段 (episode)" },
@@ -958,13 +1231,24 @@ function getClarityTone(clarity) {
 function getClarityLabel(clarity) {
   return clarity === "vivid" ? "清晰" : clarity === "hazy" ? "模糊" : "沉睡";
 }
-function formatWarmthBadge(warmth) {
-  const numeric = Number(warmth ?? 0);
-  const signed = numeric > 0 ? `+${numeric.toFixed(2)}` : numeric.toFixed(2);
-  if (numeric >= WARMTH_THRESHOLDS.close) return { label: `亲近 ${signed}`, tone: "green" };
-  if (numeric >= WARMTH_THRESHOLDS.friendly) return { label: `友好 ${signed}`, tone: "blue" };
-  if (numeric <= WARMTH_THRESHOLDS.distant) return { label: `疏离 ${signed}`, tone: "red" };
-  return { label: `中性 ${signed}`, tone: "neutral" };
+function resolveUiProfileAffinity(profile) {
+  if (typeof profile?.effectiveAffinity === "number" && Number.isFinite(profile.effectiveAffinity)) {
+    return Math.round(profile.effectiveAffinity * 10) / 10;
+  }
+  if (typeof profile?.affinity === "number" && Number.isFinite(profile.affinity)) {
+    return Math.round(profile.affinity * 10) / 10;
+  }
+  const warmth = Number(profile?.warmth ?? 0);
+  return Math.max(0, Math.min(100, Math.round((50 + warmth * 50) * 10) / 10));
+}
+function formatAffinityBadge(affinity) {
+  const numeric = Math.max(0, Math.min(100, Number.isFinite(Number(affinity)) ? Number(affinity) : 50));
+  const tier = AFFINITY_BADGE_TIERS.find((item) => numeric >= item.min) ?? AFFINITY_BADGE_TIERS[AFFINITY_BADGE_TIERS.length - 1];
+  return {
+    label: `好感 ${Math.round(numeric * 10) / 10}/${PROFILE_AFFINITY_MAX} · ${tier.label}`,
+    shortTier: tier.label,
+    tone: tier.tone
+  };
 }
 function MemoryEditorForm({ draft, setDraft, isBusy, onSave, onCancel }) {
   return h5(
@@ -1116,7 +1400,7 @@ function MemoryEditorForm({ draft, setDraft, isBusy, onSave, onCancel }) {
   );
 }
 function ProfileEditorCard({ isNew, draft, setDraft, isBusy, onSave, onCancel }) {
-  const warmthInfo = formatWarmthBadge(draft.warmth);
+  const affinityInfo = formatAffinityBadge(draft.affinity);
   const canSave = Boolean(draft.userId.trim());
   return h5(
     "div",
@@ -1250,19 +1534,38 @@ function ProfileEditorCard({ isNew, draft, setDraft, isBusy, onSave, onCancel })
         h5(
           "div",
           { style: ROW_BETWEEN_STYLE },
-          h5("span", { className: "text-xs text-theme-muted" }, "关系亲密度 (-1.0 ~ +1.0)"),
-          h5(PillBadge, { label: warmthInfo.label, tone: warmthInfo.tone })
+          h5("span", { className: "text-xs text-theme-muted" }, `好感度 (${PROFILE_AFFINITY_MIN}–${PROFILE_AFFINITY_MAX}，50 为中性零点)`),
+          h5(PillBadge, { label: affinityInfo.label, tone: affinityInfo.tone })
         ),
         h5("input", {
           type: "range",
-          min: PROFILE_WARMTH_MIN,
-          max: PROFILE_WARMTH_MAX,
-          step: PROFILE_WARMTH_STEP,
-          value: Number(draft.warmth) || 0,
-          onChange: (event) => setDraft((currentDraft) => ({ ...currentDraft, warmth: Number(event.target.value) })),
+          min: PROFILE_AFFINITY_MIN,
+          max: PROFILE_AFFINITY_MAX,
+          step: 1,
+          value: Number(draft.affinity ?? PROFILE_DEFAULT_AFFINITY),
+          onChange: (event) => {
+            const nextAffinity = Number(event.target.value);
+            const nextWarmth = Math.round((nextAffinity - 50) / 50 * 100) / 100;
+            setDraft((currentDraft) => ({
+              ...currentDraft,
+              affinity: nextAffinity,
+              warmth: nextWarmth
+            }));
+          },
           style: { width: "100%" }
         })
       )
+    ),
+    h5(
+      FormField,
+      { label: "关系定位 / 印象备注（可选，会随好感一起注入提示词）" },
+      h5("input", {
+        type: "text",
+        value: draft.relationshipNote ?? "",
+        onChange: (event) => setDraft((currentDraft) => ({ ...currentDraft, relationshipNote: event.target.value })),
+        placeholder: "如：经常一起吐槽新番和游戏的熟络好友",
+        style: INPUT_STYLE
+      })
     ),
     h5(
       "div",
@@ -1959,7 +2262,9 @@ function MemberProfilesSubTab({
       interests: (profile.interests ?? []).join(", "),
       notableFacts: (profile.notableFacts ?? []).join("\n"),
       familiarity: Number(profile.familiarity ?? PROFILE_EDIT_DEFAULT_FAMILIARITY),
+      affinity: resolveUiProfileAffinity(profile),
       warmth: Number(profile.warmth ?? PROFILE_DEFAULT_WARMTH),
+      relationshipNote: profile.relationshipNote ?? "",
       interactionCount: String(profile.interactionCount ?? 0)
     });
   };
@@ -1978,7 +2283,8 @@ function MemberProfilesSubTab({
         interests: profileDraft.interests,
         notableFacts: profileDraft.notableFacts,
         familiarity: Number(profileDraft.familiarity),
-        warmth: Number(profileDraft.warmth),
+        affinity: Number(profileDraft.affinity ?? PROFILE_DEFAULT_AFFINITY),
+        relationshipNote: (profileDraft.relationshipNote ?? "").trim(),
         interactionCount: Number(profileDraft.interactionCount)
       },
       isNew ? "角色画像已创建" : "角色画像已更新",
@@ -2026,7 +2332,12 @@ function MemberProfilesSubTab({
           }
         });
       }
-      const warmth = formatWarmthBadge(profile.warmth);
+      const affinityScore = resolveUiProfileAffinity(profile);
+      const affinityBadge = formatAffinityBadge(affinityScore);
+      const effectiveFam = Math.round(
+        Number(profile.effectiveFamiliarity ?? profile.familiarity ?? 0)
+      );
+      const recentEvents = Array.isArray(profile.recentAffinityEvents) ? profile.recentAffinityEvents.slice(-3).reverse() : [];
       const profileLabel = profile.displayName || profile.groupNick || profile.userNick || profile.userId;
       return h6(
         "div",
@@ -2048,18 +2359,19 @@ function MemberProfilesSubTab({
           h6(
             "div",
             { style: ROW_STYLE },
+            h6(PillBadge, { label: affinityBadge.label, tone: affinityBadge.tone }),
             h6(PillBadge, {
-              label: `熟悉度 ${Math.round(profile.familiarity)}/${PROFILE_FAMILIARITY_MAX}`,
+              label: `熟悉 ${effectiveFam}/${PROFILE_FAMILIARITY_MAX}`,
               tone: "blue"
-            }),
-            h6(PillBadge, { label: warmth.label, tone: warmth.tone })
+            })
           )
         ),
         h6(
           "div",
           { className: "text-xs text-theme-muted" },
-          `用户昵称: ${profile.userNick || "（空）"} · 群昵称: ${profile.groupNick || "（空）"} · 互动 ${profile.interactionCount} 次${profile.updatedAt ? ` · 更新于 ${formatShortTime(profile.updatedAt)}` : ""}`
+          `${profile.relationshipStage ? `关系: ${profile.relationshipStage} · ` : ""}用户昵称: ${profile.userNick || "（空）"} · 群昵称: ${profile.groupNick || "（空）"} · 互动 ${profile.interactionCount} 次${profile.updatedAt ? ` · 更新于 ${formatShortTime(profile.updatedAt)}` : ""}`
         ),
+        profile.relationshipNote && h6("div", { className: "text-xs text-theme-secondary", style: { lineHeight: 1.5 } }, `关系备注：${profile.relationshipNote}`),
         profile.traits?.length > 0 && h6("div", { className: "text-xs text-theme-secondary", style: { lineHeight: 1.5 } }, `性格：${profile.traits.join("、")}`),
         profile.interests?.length > 0 && h6("div", { className: "text-xs text-theme-secondary", style: { lineHeight: 1.5 } }, `兴趣：${profile.interests.join("、")}`),
         profile.notableFacts?.length > 0 && h6(
@@ -2068,6 +2380,18 @@ function MemberProfilesSubTab({
           h6("span", null, "关键记录："),
           ...profile.notableFacts.map(
             (fact, index) => h6("div", { key: `${profile.userId}-f-${index}` }, `• ${fact}`)
+          )
+        ),
+        recentEvents.length > 0 && h6(
+          "div",
+          { className: "text-xs text-theme-muted", style: { display: "grid", gap: 2, lineHeight: 1.45 } },
+          h6("span", null, "近期好感变动："),
+          ...recentEvents.map(
+            (ev, index) => h6(
+              "div",
+              { key: `${profile.userId}-aff-${index}` },
+              `• ${ev.delta > 0 ? `+${ev.delta}` : ev.delta} -> ${ev.resultingAffinity}${ev.reason ? ` (${ev.reason})` : ""}`
+            )
           )
         ),
         !profile.traits?.length && !profile.interests?.length && !profile.notableFacts?.length && h6("div", { className: "text-xs text-theme-muted" }, "暂无性格/兴趣/事实印象，点击下方「编辑画像」补充。"),
@@ -2389,7 +2713,9 @@ function MemoryTab({ draft, patchDraft, schema, errors, reloadStatus }) {
       interests: "",
       notableFacts: "",
       familiarity: PROFILE_NEW_DEFAULT_FAMILIARITY,
+      affinity: PROFILE_DEFAULT_AFFINITY,
       warmth: PROFILE_DEFAULT_WARMTH,
+      relationshipNote: "",
       interactionCount: "0"
     });
   };
@@ -4099,6 +4425,7 @@ function DashboardOverviewCard() {
       capabilities.bilibiliParse && h10(PillBadge, { label: "B站视频解析", tone: "blue" }),
       capabilities.presenceMode && h10(PillBadge, { label: "拟真双态水群", tone: "blue" }),
       capabilities.affectMode && h10(PillBadge, { label: "动态心情兴趣", tone: "purple" }),
+      capabilities.affinityMode && h10(PillBadge, { label: "人际好感系统", tone: "green" }),
       capabilities.forwardMessages && h10(PillBadge, { label: "合并转发", tone: "purple" }),
       h10(PillBadge, { label: `世界书 ${status.lorebooks?.length ?? 0}`, tone: "neutral" }),
       h10(PillBadge, { label: `表情包 ${status.stickersCount ?? 0}`, tone: "neutral" })

@@ -35,6 +35,7 @@ export function handleHelpCommand(): string {
     '- lg ws [status|set <项> <值>|unset <项>|reset]：管理本群工作区独立活跃度/互动配置',
     '- lg mode [status|active|lurk|scan]：查看或切换当前群潜水/活跃水群状态，或手动触发窥屏扫描',
     '- lg mood [status|reflect|set <心情> <兴趣>|reset]：查看/调整当前群心情与兴趣，或触发离线记忆回顾',
+    '- lg affinity [rank|show [uid]|set <uid> <0-100>|add <uid> <±值>|reset <uid>]：查看/调整当前群成员好感度与关系阶段',
     '- lg persona [预设名|reset]：查看或切换当前群人设（持久化到群工作区）',
     '- lg style [风格名|reset]：查看或切换当前群语言风格（持久化到群工作区）',
     '- lg lore <list|mount|unmount|test> [参数]：管理本群世界书挂载与测试',

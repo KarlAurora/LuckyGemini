@@ -9,6 +9,7 @@ import {
   type BilibiliVideoCache,
 } from '../media/bilibili.js'
 import type { IncomingMediaRef, MediaStager } from '../media/staging.js'
+import { computeAffinitySocialWeights } from '../memory/affinity.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
 import type { UserIdentity, WorkingMessage } from '../memory/types.js'
 import type { PersonaConfig } from '../persona/types.js'
@@ -17,7 +18,11 @@ import { neutralizeActionTags } from '../utils/fs.js'
 import { BYTES_PER_MB, MS_PER_MINUTE } from '../utils/math.js'
 import { escapeRegExp, formatErrorMessage } from '../utils/text.js'
 import type { ResolvedWorkspaceConfig } from '../workspace/config.js'
-import type { AffectManager, MemoryReflectionResult } from './affect.js'
+import {
+  analyzeMessageAtmosphere,
+  type AffectManager,
+  type MemoryReflectionResult,
+} from './affect.js'
 import { observeBotSelfMessage } from './chat-delivery.js'
 import {
   buildMediaResolveFileId,
@@ -580,7 +585,26 @@ export class GroupChatHandler {
       if (!scopeCfg.chat.enabled || !scopeCfg.presence.enabled) continue
       if (this.affect && scopeCfg.affect.enabled) {
         const view = await this.affect.getEffectiveView(record.scopeId, nowMs)
-        affectMultipliers.set(record.scopeId, view.frequencyMultiplier)
+        let effectiveMultiplier = view.frequencyMultiplier
+        if (scopeCfg.affect.affinityEnabled !== false && (scopeCfg.affect.affinityMoodCoupling ?? 0.65) > 0) {
+          const recentMessages = await this.memory.getRecentWorkingMessages(record.scopeId, 4)
+          const recentHuman = [...recentMessages].reverse().find(
+            (msg) => !msg.isBot && nowMs - msg.timestamp <= scopeCfg.presence.lurkShortContextWindowMinutes * MS_PER_MINUTE,
+          )
+          if (recentHuman?.userId) {
+            const speakerAffinity = await this.memory.getEffectiveMemberAffinity(
+              record.scopeId,
+              recentHuman.userId,
+              nowMs,
+            )
+            const weights = computeAffinitySocialWeights(
+              speakerAffinity,
+              scopeCfg.affect.affinityMoodCoupling ?? 0.65,
+            )
+            effectiveMultiplier *= weights.lurkEagernessMultiplier
+          }
+        }
+        affectMultipliers.set(record.scopeId, effectiveMultiplier)
       }
     }
 
@@ -831,6 +855,13 @@ export class GroupChatHandler {
           : undefined
 
     const observedContent = buildObservedMessageContent(richContent, richContent.quoteAuthor)
+    const personaNames = getPersonaNames(scopeCfg.persona)
+    const quoteUserId = String(session.event.message?.quote?.user?.id ?? '').trim()
+    const isDirectInteraction =
+      Boolean(session.isDirect) ||
+      Boolean(session.stripped.atSelf) ||
+      Boolean(quoteUserId && quoteUserId === session.selfId) ||
+      personaNames.some((name) => matchesPersonaNameMention(observedContent, name))
 
     await this.memory.observeMessage(
       scopeId,
@@ -851,7 +882,7 @@ export class GroupChatHandler {
           ? { mentionedIdentities: richContent.mentionedIdentities }
           : {}),
       },
-      { groupName },
+      { groupName, isDirectInteraction },
     )
 
     return {
@@ -966,6 +997,8 @@ export class GroupChatHandler {
       session,
       scopeId,
       groupName,
+      canonicalUserId,
+      senderIdentity,
       speakerName,
       observedContent,
       messageTimestamp,
@@ -1124,6 +1157,8 @@ export class GroupChatHandler {
     session: Session
     scopeId: string
     groupName?: string
+    canonicalUserId: string
+    senderIdentity: UserIdentity
     speakerName: string
     observedContent: string
     messageTimestamp: number
@@ -1135,6 +1170,8 @@ export class GroupChatHandler {
       session,
       scopeId,
       groupName,
+      canonicalUserId,
+      senderIdentity,
       speakerName,
       observedContent,
       messageTimestamp,
@@ -1161,22 +1198,57 @@ export class GroupChatHandler {
       }
     }
 
-    if (!session.isDirect && this.affect && scopeCfg.affect.enabled) {
+    const isAffectActive = Boolean(this.affect && scopeCfg.affect.enabled)
+    const isAffinityActive = scopeCfg.affect.affinityEnabled !== false
+    if (isAffectActive || isAffinityActive) {
       const personaNames = getPersonaNames(scopeCfg.persona)
+      const quoteUserId = String(session.event.message?.quote?.user?.id ?? '').trim()
       const hasPersonaMention =
+        Boolean(session.isDirect) ||
         Boolean(session.stripped.atSelf) ||
+        Boolean(quoteUserId && quoteUserId === session.selfId) ||
         personaNames.some((name) => matchesPersonaNameMention(observedContent, name))
       try {
-        await this.affect.observeGroupMessage({
-          scopeId,
-          groupName,
-          content: observedContent,
+        const speakerAffinity = isAffinityActive
+          ? await this.memory.getEffectiveMemberAffinity(scopeId, canonicalUserId, messageTimestamp)
+          : undefined
+        const analysis = analyzeMessageAtmosphere(observedContent, {
           mentionsPersona: hasPersonaMention,
           personaKeywords: personaNames,
-          nowMs: messageTimestamp,
+          isDirect: Boolean(session.isDirect),
+          speakerAffinity,
+          affinityMoodCoupling: scopeCfg.affect.affinityMoodCoupling ?? 0.65,
         })
+        if (isAffectActive && this.affect) {
+          await this.affect.observeGroupMessage({
+            scopeId,
+            groupName,
+            content: observedContent,
+            mentionsPersona: hasPersonaMention,
+            personaKeywords: personaNames,
+            isDirect: Boolean(session.isDirect),
+            speakerAffinity,
+            precomputedAnalysis: analysis,
+            nowMs: messageTimestamp,
+          })
+        }
+        if (isAffinityActive && analysis.passiveAffinityDelta !== 0) {
+          await this.memory.adjustMemberAffinity({
+            groupId: scopeId,
+            userId: canonicalUserId,
+            displayName: speakerName,
+            userNick: senderIdentity.userNick,
+            groupNick: senderIdentity.groupNick,
+            delta: analysis.passiveAffinityDelta,
+            source: 'chat',
+            reason: analysis.passiveAffinityReason,
+            gainMultiplier: scopeCfg.affect.affinityGainMultiplier,
+            lossMultiplier: scopeCfg.affect.affinityLossMultiplier,
+            nowMs: messageTimestamp,
+          })
+        }
       } catch (error) {
-        this.ctx.logger('lucky-gemini').warn(`Failed updating affect state for ${scopeId}:`, error)
+        this.ctx.logger('lucky-gemini').warn(`Failed updating affect/affinity state for ${scopeId}:`, error)
       }
     }
 

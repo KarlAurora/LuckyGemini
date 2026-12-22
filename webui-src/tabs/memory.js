@@ -23,15 +23,17 @@ import {
   MEMORY_TYPE_LABEL,
   MEMORY_TYPE_OPTIONS,
   NEW_PROFILE_SENTINEL,
+  PROFILE_DEFAULT_AFFINITY,
   PROFILE_DEFAULT_WARMTH,
   PROFILE_EDIT_DEFAULT_FAMILIARITY,
   PROFILE_FAMILIARITY_MAX,
   PROFILE_NEW_DEFAULT_FAMILIARITY,
   MemoryEditorForm,
   ProfileEditorCard,
-  formatWarmthBadge,
+  formatAffinityBadge,
   getClarityLabel,
   getClarityTone,
+  resolveUiProfileAffinity,
 } from './memory-forms.js'
 
 function useMemoryWorkspace(ctx, reloadStatus) {
@@ -767,7 +769,9 @@ function MemberProfilesSubTab({
       interests: (profile.interests ?? []).join(', '),
       notableFacts: (profile.notableFacts ?? []).join('\n'),
       familiarity: Number(profile.familiarity ?? PROFILE_EDIT_DEFAULT_FAMILIARITY),
+      affinity: resolveUiProfileAffinity(profile),
       warmth: Number(profile.warmth ?? PROFILE_DEFAULT_WARMTH),
+      relationshipNote: profile.relationshipNote ?? '',
       interactionCount: String(profile.interactionCount ?? 0),
     })
   }
@@ -787,7 +791,8 @@ function MemberProfilesSubTab({
         interests: profileDraft.interests,
         notableFacts: profileDraft.notableFacts,
         familiarity: Number(profileDraft.familiarity),
-        warmth: Number(profileDraft.warmth),
+        affinity: Number(profileDraft.affinity ?? PROFILE_DEFAULT_AFFINITY),
+        relationshipNote: (profileDraft.relationshipNote ?? '').trim(),
         interactionCount: Number(profileDraft.interactionCount),
       },
       isNew ? '角色画像已创建' : '角色画像已更新',
@@ -842,7 +847,14 @@ function MemberProfilesSubTab({
           },
         })
       }
-      const warmth = formatWarmthBadge(profile.warmth)
+      const affinityScore = resolveUiProfileAffinity(profile)
+      const affinityBadge = formatAffinityBadge(affinityScore)
+      const effectiveFam = Math.round(
+        Number(profile.effectiveFamiliarity ?? profile.familiarity ?? 0),
+      )
+      const recentEvents = Array.isArray(profile.recentAffinityEvents)
+        ? profile.recentAffinityEvents.slice(-3).reverse()
+        : []
       const profileLabel =
         profile.displayName || profile.groupNick || profile.userNick || profile.userId
       return h(
@@ -868,18 +880,20 @@ function MemberProfilesSubTab({
           h(
             'div',
             { style: ROW_STYLE },
+            h(PillBadge, { label: affinityBadge.label, tone: affinityBadge.tone }),
             h(PillBadge, {
-              label: `熟悉度 ${Math.round(profile.familiarity)}/${PROFILE_FAMILIARITY_MAX}`,
+              label: `熟悉 ${effectiveFam}/${PROFILE_FAMILIARITY_MAX}`,
               tone: 'blue',
             }),
-            h(PillBadge, { label: warmth.label, tone: warmth.tone }),
           ),
         ),
         h(
           'div',
           { className: 'text-xs text-theme-muted' },
-          `用户昵称: ${profile.userNick || '（空）'} · 群昵称: ${profile.groupNick || '（空）'} · 互动 ${profile.interactionCount} 次${profile.updatedAt ? ` · 更新于 ${formatShortTime(profile.updatedAt)}` : ''}`,
+          `${profile.relationshipStage ? `关系: ${profile.relationshipStage} · ` : ''}用户昵称: ${profile.userNick || '（空）'} · 群昵称: ${profile.groupNick || '（空）'} · 互动 ${profile.interactionCount} 次${profile.updatedAt ? ` · 更新于 ${formatShortTime(profile.updatedAt)}` : ''}`,
         ),
+        profile.relationshipNote &&
+          h('div', { className: 'text-xs text-theme-secondary', style: { lineHeight: 1.5 } }, `关系备注：${profile.relationshipNote}`),
         profile.traits?.length > 0 &&
           h('div', { className: 'text-xs text-theme-secondary', style: { lineHeight: 1.5 } }, `性格：${profile.traits.join('、')}`),
         profile.interests?.length > 0 &&
@@ -891,6 +905,19 @@ function MemberProfilesSubTab({
             h('span', null, '关键记录：'),
             ...profile.notableFacts.map((fact, index) =>
               h('div', { key: `${profile.userId}-f-${index}` }, `• ${fact}`),
+            ),
+          ),
+        recentEvents.length > 0 &&
+          h(
+            'div',
+            { className: 'text-xs text-theme-muted', style: { display: 'grid', gap: 2, lineHeight: 1.45 } },
+            h('span', null, '近期好感变动：'),
+            ...recentEvents.map((ev, index) =>
+              h(
+                'div',
+                { key: `${profile.userId}-aff-${index}` },
+                `• ${ev.delta > 0 ? `+${ev.delta}` : ev.delta} -> ${ev.resultingAffinity}${ev.reason ? ` (${ev.reason})` : ''}`,
+              ),
             ),
           ),
         !profile.traits?.length &&
@@ -1237,7 +1264,9 @@ export function MemoryTab({ draft, patchDraft, schema, errors, reloadStatus }) {
       interests: '',
       notableFacts: '',
       familiarity: PROFILE_NEW_DEFAULT_FAMILIARITY,
+      affinity: PROFILE_DEFAULT_AFFINITY,
       warmth: PROFILE_DEFAULT_WARMTH,
+      relationshipNote: '',
       interactionCount: '0',
     })
   }

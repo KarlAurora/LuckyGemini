@@ -1,8 +1,22 @@
 import { mkdir, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { atomicWriteFile, isSafeObjectKey, readJsonFileSafely } from '../utils/fs.js'
-import { clamp } from '../utils/math.js'
-import { GLOBAL_MEMORY_SCOPE, type GroupMemoryState, type MemberProfile, type MemoryNode } from './types.js'
+import { clamp, roundTo } from '../utils/math.js'
+import {
+  affinityToWarmth,
+  DEFAULT_PROFILE_AFFINITY,
+  MAX_AFFINITY_REASON_CHARS,
+  MAX_RECENT_AFFINITY_EVENTS,
+  MAX_RELATIONSHIP_NOTE_CHARS,
+  warmthToAffinity,
+} from './affinity.js'
+import {
+  GLOBAL_MEMORY_SCOPE,
+  type AffinityEventEntry,
+  type GroupMemoryState,
+  type MemberProfile,
+  type MemoryNode,
+} from './types.js'
 
 const DEFAULT_STORE_DEBOUNCE_MS = 1500
 const PASSIVE_STORE_DEBOUNCE_MS = 10_000
@@ -138,9 +152,151 @@ function migrateAndSanitizeMemoryNodes(memories: unknown[], nowMs = Date.now()):
   return { sanitized, wasMigrated }
 }
 
+const VALID_AFFINITY_EVENT_SOURCES = new Set<AffinityEventEntry['source']>([
+  'chat',
+  'model',
+  'consolidation',
+  'event',
+  'manual',
+])
+
+function sanitizeMemberProfile(
+  key: string,
+  rawProfile: Record<string, unknown>,
+  nowMs: number,
+): { profile: MemberProfile; wasMigrated: boolean } {
+  let wasMigrated = false
+  const profile = rawProfile as unknown as MemberProfile
+
+  if (typeof profile.userId !== 'string' || !profile.userId.trim()) {
+    profile.userId = key
+    wasMigrated = true
+  }
+  if (typeof profile.displayName !== 'string' || !profile.displayName.trim()) {
+    profile.displayName = profile.groupNick || profile.userNick || profile.userId
+    wasMigrated = true
+  }
+  if (!Array.isArray(profile.aliases)) {
+    profile.aliases = []
+    wasMigrated = true
+  }
+  if (!Array.isArray(profile.traits)) {
+    profile.traits = []
+    wasMigrated = true
+  }
+  if (!Array.isArray(profile.interests)) {
+    profile.interests = []
+    wasMigrated = true
+  }
+  if (!Array.isArray(profile.notableFacts)) {
+    profile.notableFacts = []
+    wasMigrated = true
+  }
+  if (!Number.isFinite(profile.familiarity)) {
+    profile.familiarity = 0
+    wasMigrated = true
+  } else {
+    const clampedFam = roundTo(clamp(profile.familiarity, 0, 100), 1)
+    if (clampedFam !== profile.familiarity) {
+      profile.familiarity = clampedFam
+      wasMigrated = true
+    }
+  }
+
+  const hasValidAffinity = typeof profile.affinity === 'number' && Number.isFinite(profile.affinity)
+  const hasValidWarmth = typeof profile.warmth === 'number' && Number.isFinite(profile.warmth)
+  if (hasValidAffinity) {
+    const clampedAff = roundTo(clamp(profile.affinity!, 0, 100), 1)
+    const syncedWarmth = affinityToWarmth(clampedAff)
+    if (clampedAff !== profile.affinity || !hasValidWarmth || Math.abs(profile.warmth - syncedWarmth) > 0.02) {
+      profile.affinity = clampedAff
+      profile.warmth = syncedWarmth
+      wasMigrated = true
+    }
+  } else if (hasValidWarmth) {
+    const clampedWarmth = roundTo(clamp(profile.warmth, -1, 1), 2)
+    profile.warmth = clampedWarmth
+    profile.affinity = warmthToAffinity(clampedWarmth)
+    wasMigrated = true
+  } else {
+    profile.affinity = DEFAULT_PROFILE_AFFINITY
+    profile.warmth = affinityToWarmth(DEFAULT_PROFILE_AFFINITY)
+    wasMigrated = true
+  }
+
+  if (typeof profile.relationshipNote === 'string') {
+    const trimmed = profile.relationshipNote.trim().slice(0, MAX_RELATIONSHIP_NOTE_CHARS)
+    if (!trimmed) {
+      delete profile.relationshipNote
+      wasMigrated = true
+    } else if (trimmed !== profile.relationshipNote) {
+      profile.relationshipNote = trimmed
+      wasMigrated = true
+    }
+  } else if (profile.relationshipNote !== undefined) {
+    delete profile.relationshipNote
+    wasMigrated = true
+  }
+
+  if (Array.isArray(profile.recentAffinityEvents)) {
+    const cleanedEvents: AffinityEventEntry[] = []
+    for (const rawEvent of profile.recentAffinityEvents) {
+      if (!rawEvent || typeof rawEvent !== 'object') {
+        wasMigrated = true
+        continue
+      }
+      const ev = rawEvent as unknown as Record<string, unknown>
+      if (
+        typeof ev.timestamp !== 'number' ||
+        !Number.isFinite(ev.timestamp) ||
+        typeof ev.delta !== 'number' ||
+        !Number.isFinite(ev.delta) ||
+        typeof ev.resultingAffinity !== 'number' ||
+        !Number.isFinite(ev.resultingAffinity)
+      ) {
+        wasMigrated = true
+        continue
+      }
+      const source = VALID_AFFINITY_EVENT_SOURCES.has(ev.source as AffinityEventEntry['source'])
+        ? (ev.source as AffinityEventEntry['source'])
+        : 'chat'
+      cleanedEvents.push({
+        timestamp: ev.timestamp,
+        delta: roundTo(ev.delta, 1),
+        resultingAffinity: roundTo(clamp(ev.resultingAffinity, 0, 100), 1),
+        source,
+        ...(typeof ev.reason === 'string' && ev.reason.trim()
+          ? { reason: ev.reason.trim().slice(0, MAX_AFFINITY_REASON_CHARS) }
+          : {}),
+      })
+    }
+    const capped = cleanedEvents.slice(-MAX_RECENT_AFFINITY_EVENTS)
+    if (capped.length !== profile.recentAffinityEvents.length) wasMigrated = true
+    profile.recentAffinityEvents = capped
+  } else if (profile.recentAffinityEvents !== undefined) {
+    delete profile.recentAffinityEvents
+    wasMigrated = true
+  }
+
+  if (!Number.isFinite(profile.interactionCount) || profile.interactionCount < 0) {
+    profile.interactionCount = 0
+    wasMigrated = true
+  }
+  if (!Number.isFinite(profile.lastSeenAt)) {
+    profile.lastSeenAt = nowMs
+    wasMigrated = true
+  }
+  if (!Number.isFinite(profile.updatedAt)) {
+    profile.updatedAt = profile.lastSeenAt
+    wasMigrated = true
+  }
+
+  return { profile, wasMigrated }
+}
+
 /**
  * Validates and normalizes an untrusted/persisted `GroupMemoryState` object (e.g. from disk or a backup bundle),
- * ensuring required containers exist and numeric forgetting fields are finite.
+ * ensuring required containers exist and numeric forgetting/affinity fields are finite.
  */
 export function sanitizeGroupMemoryState(
   raw: unknown,
@@ -174,11 +330,17 @@ export function sanitizeGroupMemoryState(
   } else {
     const cleanProfiles: Record<string, MemberProfile> = {}
     for (const [key, value] of Object.entries(cloned.profiles)) {
-      if (!isSafeObjectKey(key) || !value || typeof value !== 'object') {
+      if (!isSafeObjectKey(key) || !value || typeof value !== 'object' || Array.isArray(value)) {
         wasMigrated = true
         continue
       }
-      cleanProfiles[key] = value
+      const sanitizedProfile = sanitizeMemberProfile(
+        key,
+        value as unknown as Record<string, unknown>,
+        nowMs,
+      )
+      cleanProfiles[key] = sanitizedProfile.profile
+      if (sanitizedProfile.wasMigrated) wasMigrated = true
     }
     cloned.profiles = cleanProfiles
   }

@@ -252,6 +252,7 @@ function DashboardOverviewCard() {
       capabilities.bilibiliParse && h(PillBadge, { label: 'B站视频解析', tone: 'blue' }),
       capabilities.presenceMode && h(PillBadge, { label: '拟真双态水群', tone: 'blue' }),
       capabilities.affectMode && h(PillBadge, { label: '动态心情兴趣', tone: 'purple' }),
+      capabilities.affinityMode && h(PillBadge, { label: '人际好感系统', tone: 'green' }),
       capabilities.forwardMessages && h(PillBadge, { label: '合并转发', tone: 'purple' }),
       h(PillBadge, { label: `世界书 ${status.lorebooks?.length ?? 0}`, tone: 'neutral' }),
       h(PillBadge, { label: `表情包 ${status.stickersCount ?? 0}`, tone: 'neutral' }),

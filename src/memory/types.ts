@@ -136,6 +136,26 @@ export interface ArchivedMemory {
   recallCount: number
 }
 
+/** Discrete semantic tier derived from a member's 0..100 affinity score. */
+export type AffinityTierId =
+  | 'hostile'
+  | 'guarded'
+  | 'cool'
+  | 'neutral'
+  | 'friendly'
+  | 'close'
+  | 'confidant'
+  | 'devoted'
+
+/** Recorded single affinity change event for continuity and diagnostics. */
+export interface AffinityEventEntry {
+  timestamp: number
+  delta: number
+  resultingAffinity: number
+  source: 'chat' | 'model' | 'consolidation' | 'event' | 'manual'
+  reason?: string
+}
+
 /** Per-member relationship and personality impression indexed by immutable QQ `userId`. */
 export interface MemberProfile {
   /** Primary immutable identifier: QQ号 / canonical userId */
@@ -151,10 +171,20 @@ export interface MemberProfile {
   traits: string[]
   interests: string[]
   notableFacts: string[]
-  /** 0..100 familiarity score */
+  /** 0..100 familiarity score (depth of acquaintance, orthogonal to liking) */
   familiarity: number
-  /** -1..+1 relationship warmth */
+  /** -1..+1 legacy compatibility warmth mirror synchronized with `(affinity - 50) / 50` */
   warmth: number
+  /** 0..100 primary affinity score (50 = neutral, >50 positive bond, <50 guarded/hostile) */
+  affinity?: number
+  /** Optional concise summary of the current relationship impression */
+  relationshipNote?: string
+  /** Timestamp of the last familiarity increment (guards against message-spam inflation) */
+  lastFamiliarityTouchAt?: number
+  /** Timestamp of the most recent meaningful affinity shift (anti-spam damping) */
+  lastAffinityChangeAt?: number
+  /** Bounded recent affinity change log (most recent last) */
+  recentAffinityEvents?: AffinityEventEntry[]
   lastSeenAt: number
   interactionCount: number
   updatedAt: number

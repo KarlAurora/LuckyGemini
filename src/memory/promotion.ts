@@ -2,6 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { dedupeByKey } from '../utils/collections.js'
 import { neutralizeActionTags } from '../utils/fs.js'
 import { MS_PER_HOUR, roundTo } from '../utils/math.js'
+import {
+  affinityToWarmth,
+  MAX_RECENT_AFFINITY_EVENTS,
+  resolveProfileAffinity,
+} from './affinity.js'
 import { computeTokenOverlapSimilarity } from './retriever.js'
 import {
   GLOBAL_MEMORY_SCOPE,
@@ -15,8 +20,9 @@ import {
 
 const LONG_AGE_STABILITY_MULTIPLIER = 1.5
 const PROFILE_PROMOTION_MIN_DETAILS = 2
-const PROFILE_PROMOTION_WARMTH_THRESHOLD = 0.45
+const PROFILE_PROMOTION_AFFINITY_DEVIATION = 22
 const PROFILE_SYNC_FAMILIARITY_DELTA = 5
+const PROFILE_SYNC_AFFINITY_DELTA = 4
 const EXISTING_GLOBAL_STABILITY_BOOST = 1.2
 const NEW_GLOBAL_STABILITY_BOOST = 1.35
 const SUMMARY_REPLACE_LENGTH_RATIO = 0.85
@@ -183,9 +189,10 @@ export function isProfileEligibleForGlobalPromotion(
     return false
   }
   const detailCount = profile.traits.length + profile.interests.length + profile.notableFacts.length
+  const affinityDeviation = Math.abs(resolveProfileAffinity(profile) - 50)
   return (
     detailCount >= PROFILE_PROMOTION_MIN_DETAILS ||
-    Math.abs(profile.warmth) >= PROFILE_PROMOTION_WARMTH_THRESHOLD
+    affinityDeviation >= PROFILE_PROMOTION_AFFINITY_DEVIATION
   )
 }
 
@@ -267,14 +274,20 @@ export function promoteProfileToGlobalState(
   globalState: GroupMemoryState,
   nowMs: number,
 ): MemberProfile {
+  const sourceAffinity = resolveProfileAffinity(sourceProfile)
   const existing = globalState.profiles[sourceProfile.userId]
   if (!existing) {
     const clonedProfile: MemberProfile = {
       ...sourceProfile,
+      affinity: sourceAffinity,
+      warmth: affinityToWarmth(sourceAffinity),
       aliases: [...sourceProfile.aliases],
       traits: [...sourceProfile.traits],
       interests: [...sourceProfile.interests],
       notableFacts: [...sourceProfile.notableFacts],
+      ...(sourceProfile.recentAffinityEvents
+        ? { recentAffinityEvents: sourceProfile.recentAffinityEvents.map((e) => ({ ...e })) }
+        : {}),
       updatedAt: nowMs,
     }
     globalState.profiles[sourceProfile.userId] = clonedProfile
@@ -303,7 +316,22 @@ export function promoteProfileToGlobalState(
     notableFacts: sourceProfile.notableFacts,
   })
   existing.familiarity = Math.max(existing.familiarity, sourceProfile.familiarity)
-  existing.warmth = roundTo((existing.warmth + sourceProfile.warmth) / 2, 2)
+  const blendedAffinity = roundTo((resolveProfileAffinity(existing) + sourceAffinity) / 2, 1)
+  existing.affinity = blendedAffinity
+  existing.warmth = affinityToWarmth(blendedAffinity)
+  if (sourceProfile.relationshipNote && (!existing.relationshipNote || sourceProfile.updatedAt >= existing.updatedAt)) {
+    existing.relationshipNote = sourceProfile.relationshipNote
+  }
+  if (sourceProfile.recentAffinityEvents?.length) {
+    const combined = [
+      ...(existing.recentAffinityEvents ?? []),
+      ...sourceProfile.recentAffinityEvents,
+    ].sort((a, b) => a.timestamp - b.timestamp)
+    existing.recentAffinityEvents = dedupeByKey(
+      combined,
+      (event) => `${event.timestamp}|${event.delta}|${event.reason ?? ''}`,
+    ).slice(-MAX_RECENT_AFFINITY_EVENTS)
+  }
   existing.interactionCount = Math.max(existing.interactionCount, sourceProfile.interactionCount)
   existing.lastSeenAt = Math.max(existing.lastSeenAt, sourceProfile.lastSeenAt)
   existing.updatedAt = nowMs
@@ -351,7 +379,9 @@ export function evaluateGroupPromotionsOnState(params: {
     const needsSync =
       !existingGlobal ||
       profile.updatedAt > existingGlobal.updatedAt ||
-      profile.familiarity > existingGlobal.familiarity + PROFILE_SYNC_FAMILIARITY_DELTA
+      profile.familiarity > existingGlobal.familiarity + PROFILE_SYNC_FAMILIARITY_DELTA ||
+      Math.abs(resolveProfileAffinity(profile) - resolveProfileAffinity(existingGlobal)) >=
+        PROFILE_SYNC_AFFINITY_DELTA
     if (!needsSync) continue
 
     promoteProfileToGlobalState(profile, globalState, nowMs)

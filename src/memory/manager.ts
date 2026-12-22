@@ -5,8 +5,22 @@ import {
   extractWorkingMessageIdentity,
   getPreferredDisplayName,
 } from '../bot/identity.js'
-import { isSafeObjectKey } from '../utils/fs.js'
+import { isSafeObjectKey, neutralizeActionTags } from '../utils/fs.js'
 import { clamp, MS_PER_HOUR, MS_PER_MINUTE, roundTo } from '../utils/math.js'
+import {
+  affinityToWarmth,
+  applyAffinityDeltaToProfile,
+  buildMemberRelationshipView,
+  computeEffectiveAffinity,
+  computeFamiliarityIncrement,
+  DEFAULT_PROFILE_AFFINITY,
+  MAX_AFFINITY,
+  MAX_RELATIONSHIP_NOTE_CHARS,
+  MIN_AFFINITY,
+  resolveProfileAffinity,
+  warmthToAffinity,
+  type MemberRelationshipView,
+} from './affinity.js'
 import {
   extractMemoriesFromConversation,
   type ExtractedMemoryDraft,
@@ -50,6 +64,7 @@ import {
   GLOBAL_MEMORY_SCOPE,
   MEMORY_LIMITS,
   VALID_MEMORY_TYPES,
+  type AffinityEventEntry,
   type ForgettingSweepReport,
   type GroupMemoryState,
   type MemberProfile,
@@ -77,8 +92,7 @@ const MAX_STABILITY_HOURS = 24 * 365
 const MIN_STABILITY_HOURS = 6
 const DEFAULT_TOUCH_FAMILIARITY = 5
 const DEFAULT_PROFILE_FAMILIARITY = 10
-const MIN_FAMILIARITY_GAIN = 0.25
-const FAMILIARITY_GROWTH_RATE = 0.03
+const FLEDGLING_LOCAL_INTERACTION_THRESHOLD = 3
 const DEFAULT_MANUAL_IMPORTANCE = 8
 const DEFAULT_GLOBAL_IMPORTANCE = 9
 const DEFAULT_RESTORED_IMPORTANCE = 7
@@ -215,7 +229,12 @@ export class GroupMemoryManager {
   async observeMessage(
     groupId: string,
     message: Omit<WorkingMessage, 'id'> & { id?: string },
-    options: { groupName?: string; autoConsolidate?: boolean; nowMs?: number } = {},
+    options: {
+      groupName?: string
+      autoConsolidate?: boolean
+      isDirectInteraction?: boolean
+      nowMs?: number
+    } = {},
   ): Promise<{ triggeredConsolidation: boolean }> {
     const trimmedContent = message.content.trim()
     if (!trimmedContent) return { triggeredConsolidation: false }
@@ -247,7 +266,10 @@ export class GroupMemoryManager {
 
     if (!entry.isBot && identity.userId) {
       state.unconsolidatedCount++
-      this.touchMemberProfile(state, identity, entry.userName, nowMs)
+      this.touchMemberProfile(state, identity, entry.userName, nowMs, {
+        contentLength: trimmedContent.length,
+        isDirectInteraction: Boolean(options.isDirectInteraction || groupId.startsWith('direct:')),
+      })
     }
 
     this.store.markDirty(groupId, 'passive')
@@ -272,6 +294,7 @@ export class GroupMemoryManager {
     identity: { userId: string; userNick: string; groupNick: string },
     fallbackDisplayName: string,
     nowMs: number,
+    options: { contentLength?: number; isDirectInteraction?: boolean } = {},
   ): void {
     const userId = identity.userId
     if (!isSafeObjectKey(userId)) return
@@ -327,9 +350,15 @@ export class GroupMemoryManager {
     }
 
     const effective = computeEffectiveFamiliarity(profile.familiarity, profile.lastSeenAt, nowMs)
-    // Logarithmic familiarity growth: quick initial bonding, saturates cleanly toward 100
-    const gain = Math.max(MIN_FAMILIARITY_GAIN, (100 - effective) * FAMILIARITY_GROWTH_RATE)
+    const gain = computeFamiliarityIncrement({
+      effectiveFamiliarity: effective,
+      lastTouchAt: profile.lastFamiliarityTouchAt ?? profile.lastSeenAt,
+      nowMs,
+      contentLength: options.contentLength ?? 12,
+      isDirectInteraction: options.isDirectInteraction,
+    })
     profile.familiarity = Math.min(100, roundTo(effective + gain, 1))
+    profile.lastFamiliarityTouchAt = nowMs
     profile.interactionCount++
     profile.lastSeenAt = nowMs
     profile.updatedAt = nowMs
@@ -416,10 +445,13 @@ export class GroupMemoryManager {
       (item) => !isDuplicateOfLocal(item),
     )
     const globalHazy = globalRecalled.hazy.filter((item) => !isDuplicateOfLocal(item))
-    const localProfileIds = new Set(localResult.profiles.map((profile) => profile.userId))
-    const globalProfiles = globalRecalled.profiles.filter(
-      (profile) => !localProfileIds.has(profile.userId),
-    )
+    const localProfileById = new Map(localResult.profiles.map((profile) => [profile.userId, profile]))
+    // Surface global acquaintance profiles both when absent locally AND when the local profile
+    // is still fledgling (<= 3 interactions) so close friends are still recognized in new groups.
+    const globalProfiles = globalRecalled.profiles.filter((profile) => {
+      const localProfile = localProfileById.get(profile.userId)
+      return !localProfile || localProfile.interactionCount <= FLEDGLING_LOCAL_INTERACTION_THRESHOLD
+    })
 
     if (params.reinforce !== false) {
       const globalRecalledIds = new Set<string>([
@@ -659,8 +691,26 @@ export class GroupMemoryManager {
         interests: update.addInterests,
         notableFacts: update.addFacts,
       })
-      if (typeof update.warmthDelta === 'number' && update.warmthDelta !== 0) {
-        profile.warmth = clamp(roundTo(profile.warmth + update.warmthDelta, 2), -1, 1)
+      const rawAffinityDelta =
+        typeof update.affinityDelta === 'number' && Number.isFinite(update.affinityDelta) && update.affinityDelta !== 0
+          ? update.affinityDelta
+          : typeof update.warmthDelta === 'number' && Number.isFinite(update.warmthDelta) && update.warmthDelta !== 0
+            ? roundTo(update.warmthDelta * 50, 1)
+            : 0
+      if (rawAffinityDelta !== 0) {
+        applyAffinityDeltaToProfile({
+          profile,
+          rawDelta: rawAffinityDelta,
+          source: 'consolidation',
+          reason: update.affinityReason || '近期互动印象更新',
+          nowMs,
+        })
+      }
+      if (update.relationshipNote?.trim()) {
+        profile.relationshipNote = neutralizeActionTags(update.relationshipNote.trim()).slice(
+          0,
+          MAX_RELATIONSHIP_NOTE_CHARS,
+        )
       }
       profile.updatedAt = nowMs
       profilesUpdated++
@@ -1252,11 +1302,181 @@ export class GroupMemoryManager {
     return Object.hasOwn(state.profiles, userId) ? state.profiles[userId] : undefined
   }
 
-  /** Lists all member profiles in `groupId` sorted by familiarity and recency. */
+  /**
+   * Computes a read-only effective affinity score (`0..100`) for `userId` in `groupId`,
+   * falling back to promoted global acquaintance impressions when the user is new to `groupId`.
+   */
+  async getEffectiveMemberAffinity(
+    groupId: string,
+    userId: string,
+    nowMs = Date.now(),
+  ): Promise<number> {
+    if (!userId || !isSafeObjectKey(userId)) return DEFAULT_PROFILE_AFFINITY
+    const state = await this.store.load(groupId)
+    const localProfile = Object.hasOwn(state.profiles, userId) ? state.profiles[userId] : undefined
+    if (localProfile && localProfile.interactionCount > FLEDGLING_LOCAL_INTERACTION_THRESHOLD) {
+      return computeEffectiveAffinity(resolveProfileAffinity(localProfile), localProfile.lastSeenAt, nowMs)
+    }
+
+    const globalState = groupId !== GLOBAL_MEMORY_SCOPE ? await this.store.loadGlobal() : undefined
+    const globalProfile =
+      globalState && Object.hasOwn(globalState.profiles, userId)
+        ? globalState.profiles[userId]
+        : undefined
+
+    if (localProfile && globalProfile) {
+      const localAff = computeEffectiveAffinity(
+        resolveProfileAffinity(localProfile),
+        localProfile.lastSeenAt,
+        nowMs,
+      )
+      const globalAff = computeEffectiveAffinity(
+        resolveProfileAffinity(globalProfile),
+        globalProfile.lastSeenAt,
+        nowMs,
+      )
+      return roundTo(localAff * 0.4 + globalAff * 0.6, 1)
+    }
+    if (localProfile) {
+      return computeEffectiveAffinity(resolveProfileAffinity(localProfile), localProfile.lastSeenAt, nowMs)
+    }
+    if (globalProfile) {
+      return computeEffectiveAffinity(resolveProfileAffinity(globalProfile), globalProfile.lastSeenAt, nowMs)
+    }
+    return DEFAULT_PROFILE_AFFINITY
+  }
+
+  /** Builds a complete time-decayed relationship view for `userId` in `groupId`. */
+  async getMemberRelationshipView(
+    groupId: string,
+    userId: string,
+    nowMs = Date.now(),
+  ): Promise<MemberRelationshipView | undefined> {
+    const profile = await this.getMemberProfile(groupId, userId)
+    if (!profile) return undefined
+    return buildMemberRelationshipView(profile, nowMs)
+  }
+
+  /**
+   * Adjusts a member's affinity in `groupId` using non-linear damping, anti-spam cooldowns,
+   * synchronized legacy `warmth`, and bounded change history.
+   */
+  async adjustMemberAffinity(params: {
+    groupId: string
+    userId: string
+    displayName?: string
+    userNick?: string
+    groupNick?: string
+    delta: number
+    source: AffinityEventEntry['source']
+    reason?: string
+    gainMultiplier?: number
+    lossMultiplier?: number
+    bypassDamping?: boolean
+    nowMs?: number
+  }): Promise<{
+    profile: MemberProfile
+    appliedDelta: number
+    previousAffinity: number
+    nextAffinity: number
+    wasSuppressed: boolean
+  }> {
+    const trimmedUserId = params.userId.trim()
+    if (!trimmedUserId || !isSafeObjectKey(trimmedUserId)) {
+      throw new Error('Invalid userId')
+    }
+    const nowMs = params.nowMs ?? Date.now()
+    const state = await this.store.load(params.groupId)
+    let profile = Object.hasOwn(state.profiles, trimmedUserId)
+      ? state.profiles[trimmedUserId]
+      : undefined
+    if (!profile) {
+      profile = createDefaultMemberProfile({
+        userId: trimmedUserId,
+        displayName: params.displayName?.trim() || params.groupNick?.trim() || params.userNick?.trim() || trimmedUserId,
+        userNick: params.userNick?.trim() || undefined,
+        groupNick: params.groupNick?.trim() || undefined,
+        familiarity: DEFAULT_TOUCH_FAMILIARITY,
+        interactionCount: 0,
+        nowMs,
+      })
+      state.profiles[trimmedUserId] = profile
+    }
+
+    const result = applyAffinityDeltaToProfile({
+      profile,
+      rawDelta: params.delta,
+      source: params.source,
+      reason: params.reason,
+      nowMs,
+      gainMultiplier: params.gainMultiplier,
+      lossMultiplier: params.lossMultiplier,
+      bypassDamping: params.bypassDamping,
+    })
+
+    if (!result.wasSuppressed && result.appliedDelta !== 0) {
+      this.store.markDirty(params.groupId, params.source === 'chat' ? 'passive' : 'immediate')
+    }
+
+    return { profile, ...result }
+  }
+
+  /** Directly sets a member's affinity (`0..100`) with synchronized `warmth` and manual audit trail. */
+  async setMemberAffinity(params: {
+    groupId: string
+    userId: string
+    affinity: number
+    reason?: string
+    displayName?: string
+    nowMs?: number
+  }): Promise<MemberProfile> {
+    const trimmedUserId = params.userId.trim()
+    if (!trimmedUserId || !isSafeObjectKey(trimmedUserId)) {
+      throw new Error('Invalid userId')
+    }
+    const nowMs = params.nowMs ?? Date.now()
+    const targetAffinity = roundTo(clamp(params.affinity, MIN_AFFINITY, MAX_AFFINITY), 1)
+    const state = await this.store.load(params.groupId)
+    let profile = Object.hasOwn(state.profiles, trimmedUserId)
+      ? state.profiles[trimmedUserId]
+      : undefined
+    if (!profile) {
+      profile = createDefaultMemberProfile({
+        userId: trimmedUserId,
+        displayName: params.displayName?.trim() || trimmedUserId,
+        familiarity: DEFAULT_PROFILE_FAMILIARITY,
+        affinity: DEFAULT_PROFILE_AFFINITY,
+        interactionCount: 0,
+        nowMs,
+      })
+      state.profiles[trimmedUserId] = profile
+    }
+
+    const previous = resolveProfileAffinity(profile)
+    const delta = roundTo(targetAffinity - previous, 1)
+    applyAffinityDeltaToProfile({
+      profile,
+      rawDelta: delta,
+      source: 'manual',
+      reason: params.reason || `手动调整至 ${targetAffinity}`,
+      nowMs,
+      bypassDamping: true,
+    })
+    profile.affinity = targetAffinity
+    profile.warmth = affinityToWarmth(targetAffinity)
+    profile.updatedAt = nowMs
+    this.store.markDirty(params.groupId)
+    return profile
+  }
+
+  /** Lists all member profiles in `groupId` sorted by affinity, familiarity, and recency. */
   async listMemberProfiles(groupId: string): Promise<MemberProfile[]> {
     const state = await this.store.load(groupId)
     return Object.values(state.profiles).sort(
-      (a, b) => b.familiarity - a.familiarity || b.lastSeenAt - a.lastSeenAt,
+      (a, b) =>
+        resolveProfileAffinity(b) - resolveProfileAffinity(a) ||
+        b.familiarity - a.familiarity ||
+        b.lastSeenAt - a.lastSeenAt,
     )
   }
 
@@ -1273,7 +1493,9 @@ export class GroupMemoryManager {
       interests?: string[]
       notableFacts?: string[]
       familiarity?: number
+      affinity?: number
       warmth?: number
+      relationshipNote?: string
       interactionCount?: number
     },
     nowMs = Date.now(),
@@ -1331,8 +1553,20 @@ export class GroupMemoryManager {
     if (typeof patch.familiarity === 'number' && Number.isFinite(patch.familiarity)) {
       profile.familiarity = clamp(roundTo(patch.familiarity, 1), 0, 100)
     }
-    if (typeof patch.warmth === 'number' && Number.isFinite(patch.warmth)) {
+    if (typeof patch.affinity === 'number' && Number.isFinite(patch.affinity)) {
+      profile.affinity = clamp(roundTo(patch.affinity, 1), MIN_AFFINITY, MAX_AFFINITY)
+      profile.warmth = affinityToWarmth(profile.affinity)
+    } else if (typeof patch.warmth === 'number' && Number.isFinite(patch.warmth)) {
       profile.warmth = clamp(roundTo(patch.warmth, 2), -1, 1)
+      profile.affinity = warmthToAffinity(profile.warmth)
+    }
+    if (patch.relationshipNote !== undefined) {
+      const trimmed = neutralizeActionTags(patch.relationshipNote.trim()).slice(
+        0,
+        MAX_RELATIONSHIP_NOTE_CHARS,
+      )
+      if (trimmed) profile.relationshipNote = trimmed
+      else delete profile.relationshipNote
     }
     if (typeof patch.interactionCount === 'number' && Number.isFinite(patch.interactionCount)) {
       profile.interactionCount = Math.max(0, Math.round(patch.interactionCount))

@@ -64,7 +64,7 @@ export async function handleMoodCommand({ deps, scopeId, argText }: CommandConte
     `- 综合有效值：心情 ${view.effectiveMood}/100 (${view.moodLabel}) | 发言兴趣 ${view.effectiveInterest}/100 (${view.interestLabel})`,
     `- 本群状态：心情 ${view.groupMood}/100 | 兴趣 ${view.groupInterest}/100 | 感知氛围：${view.atmosphere}`,
     `- 全局心境：心情 ${view.globalMood}/100 (${view.globalVibe}) | 兴致 ${view.globalInterest}/100`,
-    `- 频率调制倍率：×${view.frequencyMultiplier}（情绪强度系数 ${effectiveAffectConfig.frequencyImpactStrength}）`,
+    `- 频率调制倍率：×${view.frequencyMultiplier}（情绪强度系数 ${effectiveAffectConfig.frequencyImpactStrength} | 好感系统：${effectiveAffectConfig.affinityEnabled !== false ? `开·联动 ${effectiveAffectConfig.affinityMoodCoupling ?? 0.65}` : '关'}）`,
     `- 动态风格倾向：${view.styleGuidance}`,
   ]
   if (view.recentReflections.length > 0) {

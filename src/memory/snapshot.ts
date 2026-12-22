@@ -1,4 +1,10 @@
 import { neutralizeActionTags } from '../utils/fs.js'
+import {
+  affinityToWarmth,
+  DEFAULT_PROFILE_AFFINITY,
+  DEFAULT_PROFILE_WARMTH,
+  warmthToAffinity,
+} from './affinity.js'
 import { computeRetrievability } from './forgetting.js'
 import { MemoryStore, sanitizeGroupMemoryState } from './store.js'
 import {
@@ -15,7 +21,6 @@ const CAPACITY_RETRIEVABILITY_WEIGHT = 0.65
 const CAPACITY_IMPORTANCE_WEIGHT = 0.35
 const IMPORTANCE_SCALE = 10
 const MIN_CAPACITY_FLOOR = 10
-const DEFAULT_PROFILE_WARMTH = 0.1
 
 /** Neutralizes action tags and truncates memory text to `maxChars`. */
 export function clampMemoryText(text: string, maxChars: number): string {
@@ -24,16 +29,31 @@ export function clampMemoryText(text: string, maxChars: number): string {
   return `${trimmed.slice(0, maxChars - 3)}...`
 }
 
-/** Creates an initialized member profile record with default familiarity & warmth. */
+/** Creates an initialized member profile record with synchronized familiarity, affinity, and warmth. */
 export function createDefaultMemberProfile(params: {
   userId: string
   displayName: string
   userNick?: string
   groupNick?: string
   familiarity: number
+  affinity?: number
+  warmth?: number
   interactionCount: number
   nowMs: number
 }): MemberProfile {
+  const affinity =
+    typeof params.affinity === 'number' && Number.isFinite(params.affinity)
+      ? params.affinity
+      : typeof params.warmth === 'number' && Number.isFinite(params.warmth)
+        ? warmthToAffinity(params.warmth)
+        : DEFAULT_PROFILE_AFFINITY
+  const warmth =
+    typeof params.warmth === 'number' && Number.isFinite(params.warmth) && params.affinity === undefined
+      ? params.warmth
+      : affinity === DEFAULT_PROFILE_AFFINITY
+        ? DEFAULT_PROFILE_WARMTH
+        : affinityToWarmth(affinity)
+
   return {
     userId: params.userId,
     displayName: params.displayName,
@@ -44,7 +64,9 @@ export function createDefaultMemberProfile(params: {
     interests: [],
     notableFacts: [],
     familiarity: params.familiarity,
-    warmth: DEFAULT_PROFILE_WARMTH,
+    affinity,
+    warmth,
+    lastFamiliarityTouchAt: params.nowMs,
     lastSeenAt: params.nowMs,
     interactionCount: params.interactionCount,
     updatedAt: params.nowMs,

@@ -27,16 +27,30 @@ export const PROFILE_FAMILIARITY_MIN = 0
 export const PROFILE_FAMILIARITY_MAX = 100
 export const PROFILE_NEW_DEFAULT_FAMILIARITY = 20
 export const PROFILE_EDIT_DEFAULT_FAMILIARITY = 10
+export const PROFILE_AFFINITY_MIN = 0
+export const PROFILE_AFFINITY_MAX = 100
+export const PROFILE_DEFAULT_AFFINITY = 50
 export const PROFILE_WARMTH_MIN = -1
 export const PROFILE_WARMTH_MAX = 1
 export const PROFILE_WARMTH_STEP = 0.05
-export const PROFILE_DEFAULT_WARMTH = 0.1
+export const PROFILE_DEFAULT_WARMTH = 0
 
 const WARMTH_THRESHOLDS = {
   close: 0.45,
   friendly: 0.1,
   distant: -0.3,
 }
+
+const AFFINITY_BADGE_TIERS = [
+  { min: 95, label: '灵魂羁绊', tone: 'purple' },
+  { min: 85, label: '挚友·偏爱', tone: 'purple' },
+  { min: 70, label: '亲近·熟络', tone: 'green' },
+  { min: 55, label: '友善', tone: 'blue' },
+  { min: 45, label: '中性', tone: 'neutral' },
+  { min: 30, label: '微冷', tone: 'amber' },
+  { min: 15, label: '戒备', tone: 'red' },
+  { min: 0, label: '排斥', tone: 'red' },
+]
 
 export const MEMORY_TYPE_OPTIONS = [
   { value: 'fact', label: '事实 (fact)' },
@@ -67,6 +81,29 @@ export function getClarityTone(clarity) {
 
 export function getClarityLabel(clarity) {
   return clarity === 'vivid' ? '清晰' : clarity === 'hazy' ? '模糊' : '沉睡'
+}
+
+/** Resolves a profile's unified 0..100 affinity score from `affinity` or legacy `warmth`. */
+export function resolveUiProfileAffinity(profile) {
+  if (typeof profile?.effectiveAffinity === 'number' && Number.isFinite(profile.effectiveAffinity)) {
+    return Math.round(profile.effectiveAffinity * 10) / 10
+  }
+  if (typeof profile?.affinity === 'number' && Number.isFinite(profile.affinity)) {
+    return Math.round(profile.affinity * 10) / 10
+  }
+  const warmth = Number(profile?.warmth ?? 0)
+  return Math.max(0, Math.min(100, Math.round((50 + warmth * 50) * 10) / 10))
+}
+
+/** Maps a unified 0..100 affinity score to its display badge label and tone. */
+export function formatAffinityBadge(affinity) {
+  const numeric = Math.max(0, Math.min(100, Number.isFinite(Number(affinity)) ? Number(affinity) : 50))
+  const tier = AFFINITY_BADGE_TIERS.find((item) => numeric >= item.min) ?? AFFINITY_BADGE_TIERS[AFFINITY_BADGE_TIERS.length - 1]
+  return {
+    label: `好感 ${Math.round(numeric * 10) / 10}/${PROFILE_AFFINITY_MAX} · ${tier.label}`,
+    shortTier: tier.label,
+    tone: tier.tone,
+  }
 }
 
 /** Maps a member warmth score (`-1..+1`) to its display badge label and color tone. */
@@ -241,7 +278,7 @@ export function MemoryEditorForm({ draft, setDraft, isBusy, onSave, onCancel }) 
 
 /** Inline card form for creating or editing a member character profile. */
 export function ProfileEditorCard({ isNew, draft, setDraft, isBusy, onSave, onCancel }) {
-  const warmthInfo = formatWarmthBadge(draft.warmth)
+  const affinityInfo = formatAffinityBadge(draft.affinity)
   const canSave = Boolean(draft.userId.trim())
 
   return h(
@@ -384,20 +421,39 @@ export function ProfileEditorCard({ isNew, draft, setDraft, isBusy, onSave, onCa
         h(
           'div',
           { style: ROW_BETWEEN_STYLE },
-          h('span', { className: 'text-xs text-theme-muted' }, '关系亲密度 (-1.0 ~ +1.0)'),
-          h(PillBadge, { label: warmthInfo.label, tone: warmthInfo.tone }),
+          h('span', { className: 'text-xs text-theme-muted' }, `好感度 (${PROFILE_AFFINITY_MIN}–${PROFILE_AFFINITY_MAX}，50 为中性零点)`),
+          h(PillBadge, { label: affinityInfo.label, tone: affinityInfo.tone }),
         ),
         h('input', {
           type: 'range',
-          min: PROFILE_WARMTH_MIN,
-          max: PROFILE_WARMTH_MAX,
-          step: PROFILE_WARMTH_STEP,
-          value: Number(draft.warmth) || 0,
-          onChange: (event) =>
-            setDraft((currentDraft) => ({ ...currentDraft, warmth: Number(event.target.value) })),
+          min: PROFILE_AFFINITY_MIN,
+          max: PROFILE_AFFINITY_MAX,
+          step: 1,
+          value: Number(draft.affinity ?? PROFILE_DEFAULT_AFFINITY),
+          onChange: (event) => {
+            const nextAffinity = Number(event.target.value)
+            const nextWarmth = Math.round(((nextAffinity - 50) / 50) * 100) / 100
+            setDraft((currentDraft) => ({
+              ...currentDraft,
+              affinity: nextAffinity,
+              warmth: nextWarmth,
+            }))
+          },
           style: { width: '100%' },
         }),
       ),
+    ),
+    h(
+      FormField,
+      { label: '关系定位 / 印象备注（可选，会随好感一起注入提示词）' },
+      h('input', {
+        type: 'text',
+        value: draft.relationshipNote ?? '',
+        onChange: (event) =>
+          setDraft((currentDraft) => ({ ...currentDraft, relationshipNote: event.target.value })),
+        placeholder: '如：经常一起吐槽新番和游戏的熟络好友',
+        style: INPUT_STYLE,
+      }),
     ),
     h(
       'div',

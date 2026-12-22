@@ -1,3 +1,4 @@
+import { handleAffinityCommand } from './commands/affinity.js'
 import {
   handleBackupCommand,
   handleBilibiliAllCommand,
@@ -79,6 +80,13 @@ const COMMAND_SPECS: readonly GuardedCommandSpec[] = [
     config: { authority: 'admin' },
     aliases: ['lg mood', 'lg affect', 'lg interest'],
     handler: handleMoodCommand,
+  },
+  {
+    def: 'lg.affinity [arg:text]',
+    description: '查看或调整当前群成员好感度与关系阶段',
+    config: { authority: 'admin' },
+    aliases: ['lg affinity', 'lg favor', 'lg bond', 'lg 好感'],
+    handler: handleAffinityCommand,
   },
   {
     def: 'lg.persona [arg:text]',

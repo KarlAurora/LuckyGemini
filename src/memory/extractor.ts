@@ -7,8 +7,14 @@ import {
   getPreferredDisplayName,
   stripUserIdPrefix,
 } from '../bot/identity.js'
-import { clamp, parseFiniteNumberOr } from '../utils/math.js'
+import { clamp, parseFiniteNumberOr, roundTo } from '../utils/math.js'
 import { extractFirstJsonObject } from '../utils/text.js'
+import {
+  AFFINITY_DELTA_BOUNDS,
+  buildMemberRelationshipView,
+  MAX_AFFINITY_REASON_CHARS,
+  MAX_RELATIONSHIP_NOTE_CHARS,
+} from './affinity.js'
 import { createHazyGist } from './forgetting.js'
 import {
   MEMORY_TYPES,
@@ -70,6 +76,8 @@ const NEGATIVE_PREFERENCE_REGEX = /讨厌|不喜欢/
 const PLAN_REGEX = /(?:明天|后天|周末|下周|今晚|待会儿|准备|打算|约定)([^。！？\n]{3,36})/
 const FACT_REGEX = /(?:以后叫我|我其实是|我现在在|我最近在|我买了个?|我养了)([^，。！？\n]{2,30})/
 const REMEMBER_REGEX = /(?:记住|别忘了|帮我记一下)[：:\s]*(.{3,80})/
+const HEURISTIC_WARM_SIGNAL_REGEX = /谢谢|感谢|辛苦啦|辛苦了|喜欢你|爱你|贴贴|抱抱|帮大忙|太暖了|真棒/
+const HEURISTIC_HOSTILE_SIGNAL_REGEX = /滚开|滚蛋|傻逼|弱智|智障|闭嘴|真恶心|讨厌你|人工智障/
 const JSON_FENCE_REGEX = /```(?:json)?\s*([\s\S]*?)```/i
 
 /** Candidate memory node extracted from recent conversation before persistence. */
@@ -98,6 +106,13 @@ export interface ExtractedProfileUpdate {
   addTraits?: string[]
   addInterests?: string[]
   addFacts?: string[]
+  /** Preferred 0..100 scale affinity delta (`-10..+8`) */
+  affinityDelta?: number
+  /** Concise reason explaining why affinity changed */
+  affinityReason?: string
+  /** Optional 1-line summary of the bot's relationship impression of this member */
+  relationshipNote?: string
+  /** Legacy `-0.3..+0.3` warmth delta (auto-converted when `affinityDelta` is absent) */
   warmthDelta?: number
 }
 
@@ -151,6 +166,18 @@ export const EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
           addTraits: { type: 'array', items: { type: 'string' } },
           addInterests: { type: 'array', items: { type: 'string' } },
           addFacts: { type: 'array', items: { type: 'string' } },
+          affinityDelta: {
+            type: 'number',
+            description: '本段对话对该成员好感度的增减（0~100体系下建议范围 -10~+8，普通日常填 0，友善互动 +1~+3，真诚暖心/帮大忙 +4~+6，失礼冒犯 -2~-6，严重辱骂 -7~-10）',
+          },
+          affinityReason: {
+            type: 'string',
+            description: '好感度变化的简短原因（仅在 affinityDelta != 0 时填写，<=40字）',
+          },
+          relationshipNote: {
+            type: 'string',
+            description: '可选：一句话概括当前与该成员的关系定位/印象（仅在关系明显演进时更新）',
+          },
           warmthDelta: { type: 'number' },
         },
         required: ['userId'],
@@ -201,6 +228,7 @@ function buildExtractionPrompt(params: {
   const existingProfileLines = Object.values(params.profiles)
     .slice(0, PROMPT_MAX_EXISTING_PROFILES)
     .map((profile) => {
+      const relationship = buildMemberRelationshipView(profile)
       const nickParts: string[] = []
       if (profile.userNick) nickParts.push(`用户昵称:${profile.userNick}`)
       if (profile.groupNick) nickParts.push(`群昵称:${profile.groupNick}`)
@@ -208,7 +236,10 @@ function buildExtractionPrompt(params: {
         nickParts.push(`昵称:${profile.displayName}`)
       }
       if (profile.aliases.length > 0) nickParts.push(`曾用名:${profile.aliases.join('、')}`)
+      const relationSummary = `关系:${relationship.relationshipStage}(好感${relationship.effectiveAffinity}/100|熟悉${Math.round(relationship.effectiveFamiliarity)}/100)`
       const info = [
+        relationSummary,
+        profile.relationshipNote ? `备注:${profile.relationshipNote}` : '',
         profile.traits.length > 0 ? `性格:${profile.traits.join('、')}` : '',
         profile.interests.length > 0 ? `兴趣:${profile.interests.join('、')}` : '',
         profile.notableFacts.length > 0
@@ -221,7 +252,7 @@ function buildExtractionPrompt(params: {
     })
 
   return [
-    '你是一个拟真群聊记忆整理器。请从下面这段 QQ 群聊记录中，像人类一样提炼“真正值得记住”的信息。',
+    '你是一个拟真群聊记忆与人际好感整理器。请从下面这段 QQ 群聊记录中，像人类一样提炼“真正值得记住”的信息与成员关系变化。',
     '规则：',
     '1. 忽略无意义水群（如“哈哈哈”“？？”“在吗”），只提取有长期或中期价值的事件、群友偏好、事实、群梗、约定、关系变化。',
     '2. **核心身份标识规则（防止改名丢失记忆）**：',
@@ -230,9 +261,13 @@ function buildExtractionPrompt(params: {
     '3. 每条记忆给出 summary（清晰记忆）和 gist（如果过几天快忘了时的模糊印象，简短口语化）。',
     '4. importance 为 1~10（日常小事 2~4，个人偏好/约定 5~7，重大事件/爆笑群梗 8~10）。',
     '5. emotionalValence (-1~1) 表示情绪正负，emotionalArousal (0~1) 表示情绪强烈程度。',
-    '6. 如果某条新事实推翻或更新了已有记忆，在 supersedesMemoryId 中填写被覆盖的已有记忆 ID。',
-    '7. 不同群聊的记忆严格隔离，默认只存于当前群工作区（promoteToGlobal 为 false）。仅当你判断某条记忆「跨群也非常有必要长期记住」（如核心熟人的长期身份、重要人生大事、极其重要的跨群约定）时，才将 promoteToGlobal 设为 true；普通日常、单群梗、闲聊琐事严禁提升到全局。',
-    '8. 仅输出符合 JSON Schema 的纯 JSON 对象，不要附加解释文字。',
+    '6. **好感度评估（`profileUpdates[].affinityDelta`，0~100 体系，50 为中性零点）**：',
+    '   - 好感需要日积月累，无明显情感互动的普通群聊请填 `0`；绝不要仅因对方发言多就给高分。',
+    '   - 仅当某成员对 Bot 表现出明显友善/默契/帮忙（+1~+3，极暖心深聊 +4~+6），或表现出明显失礼/阴阳怪气/敌意（-2~-5，严重辱骂或背刺 -6~-10）时，才填写非零 `affinityDelta` 与简短 `affinityReason`。',
+    '   - 如有关系阶段明显进展，可附带简短 `relationshipNote`（<=30字）。',
+    '7. 如果某条新事实推翻或更新了已有记忆，在 supersedesMemoryId 中填写被覆盖的已有记忆 ID。',
+    '8. 不同群聊的记忆严格隔离，默认只存于当前群工作区（promoteToGlobal 为 false）。仅当你判断某条记忆「跨群也非常有必要长期记住」（如核心熟人的长期身份、重要人生大事、极其重要的跨群约定）时，才将 promoteToGlobal 设为 true；普通日常、单群梗、闲聊琐事严禁提升到全局。',
+    '9. 仅输出符合 JSON Schema 的纯 JSON 对象，不要附加解释文字。',
     '',
     existingProfileLines.length > 0
       ? '【现有角色画像参考（以 QQ号 为唯一标识）】\n' + existingProfileLines.join('\n')
@@ -435,6 +470,25 @@ function sanitizeProfileUpdates(
       -MAX_WARMTH_DELTA,
       MAX_WARMTH_DELTA,
     )
+    const rawAffinityDelta = parseFiniteNumberOr(rawProfile.affinityDelta, Number.NaN)
+    const affinityDelta = Number.isFinite(rawAffinityDelta)
+      ? roundTo(
+          clamp(
+            rawAffinityDelta,
+            AFFINITY_DELTA_BOUNDS.consolidationNegative,
+            AFFINITY_DELTA_BOUNDS.consolidationPositive,
+          ),
+          1,
+        )
+      : undefined
+    const affinityReason =
+      typeof rawProfile.affinityReason === 'string' && rawProfile.affinityReason.trim()
+        ? rawProfile.affinityReason.trim().slice(0, MAX_AFFINITY_REASON_CHARS)
+        : undefined
+    const relationshipNote =
+      typeof rawProfile.relationshipNote === 'string' && rawProfile.relationshipNote.trim()
+        ? rawProfile.relationshipNote.trim().slice(0, MAX_RELATIONSHIP_NOTE_CHARS)
+        : undefined
 
     const existing = mergedProfiles.get(userId)
     if (existing) {
@@ -442,6 +496,18 @@ function sanitizeProfileUpdates(
       existing.addInterests!.push(...addInterests)
       existing.addFacts!.push(...addFacts)
       existing.warmthDelta = clamp(existing.warmthDelta! + warmthDelta, -MAX_WARMTH_DELTA, MAX_WARMTH_DELTA)
+      if (affinityDelta !== undefined) {
+        existing.affinityDelta = roundTo(
+          clamp(
+            (existing.affinityDelta ?? 0) + affinityDelta,
+            AFFINITY_DELTA_BOUNDS.consolidationNegative,
+            AFFINITY_DELTA_BOUNDS.consolidationPositive,
+          ),
+          1,
+        )
+      }
+      if (affinityReason) existing.affinityReason = affinityReason
+      if (relationshipNote) existing.relationshipNote = relationshipNote
       continue
     }
 
@@ -457,6 +523,9 @@ function sanitizeProfileUpdates(
       addTraits,
       addInterests,
       addFacts,
+      ...(affinityDelta !== undefined ? { affinityDelta } : {}),
+      ...(affinityReason ? { affinityReason } : {}),
+      ...(relationshipNote ? { relationshipNote } : {}),
       warmthDelta,
     })
   }
@@ -638,12 +707,22 @@ function extractMemoriesHeuristically(messages: WorkingMessage[]): Consolidation
   for (const message of userMessages) {
     const identity = extractWorkingMessageIdentity(message)
     if (!identity.userId) continue
+    const trimmedText = message.content.trim()
     const ctx: HeuristicMessageContext = {
-      text: message.content.trim(),
+      text: trimmedText,
       identity,
       subject: formatMemorySubjectByQq(identity),
       displayName: getPreferredDisplayName(identity, identity.userId),
       getProfile,
+    }
+    if (HEURISTIC_HOSTILE_SIGNAL_REGEX.test(trimmedText)) {
+      const profile = getProfile(identity)
+      profile.affinityDelta = clamp((profile.affinityDelta ?? 0) - 2.5, -6, 4)
+      profile.affinityReason = '群聊中言语不客气'
+    } else if (HEURISTIC_WARM_SIGNAL_REGEX.test(trimmedText)) {
+      const profile = getProfile(identity)
+      profile.affinityDelta = clamp((profile.affinityDelta ?? 0) + 1.2, -6, 4)
+      profile.affinityReason = '群聊中友善暖心互动'
     }
     for (const extractor of HEURISTIC_EXTRACTORS) {
       const draft = extractor(ctx)
