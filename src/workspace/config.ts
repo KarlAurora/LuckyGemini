@@ -42,6 +42,10 @@ export interface GroupMemoryOverride {
   forgettingRateMultiplier?: number
   maxRecalledMemories?: number
   globalPromotionEnabled?: boolean
+  globalRecallEnabled?: boolean
+  globalPrivacyGuardEnabled?: boolean
+  allowDirectAutoPromotion?: boolean
+  strictGlobalParticipantIsolation?: boolean
 }
 
 /** Sparse per-group workspace override stored in config or persisted runtime JSON. */
@@ -218,6 +222,7 @@ function buildStaticGroupOverride(item: StaticGroupEntry): GroupWorkspaceOverrid
 
   const memory = stripUndefined<GroupMemoryOverride>({
     globalPromotionEnabled: parseTriState(item.globalPromotionEnabled),
+    globalRecallEnabled: parseTriState(item.globalRecallEnabled),
   })
 
   const override: GroupWorkspaceOverride = {

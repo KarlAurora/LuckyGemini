@@ -7,6 +7,12 @@ import {
   MAX_RECENT_AFFINITY_EVENTS,
   resolveProfileAffinity,
 } from './affinity.js'
+import {
+  assessMemoryNodeForGlobal,
+  AUTO_GLOBAL_PROMOTABLE_TYPES,
+  isProfileSnippetSafeForGlobal,
+  type GlobalPrivacyAssessment,
+} from './privacy-guard.js'
 import { computeTokenOverlapSimilarity } from './retriever.js'
 import {
   GLOBAL_MEMORY_SCOPE,
@@ -19,6 +25,7 @@ import {
 } from './types.js'
 
 const LONG_AGE_STABILITY_MULTIPLIER = 1.5
+const LONG_AGE_FALLBACK_MULTIPLIER = 2.0
 const PROFILE_PROMOTION_MIN_DETAILS = 2
 const PROFILE_PROMOTION_AFFINITY_DEVIATION = 22
 const PROFILE_SYNC_FAMILIARITY_DELTA = 5
@@ -26,6 +33,108 @@ const PROFILE_SYNC_AFFINITY_DELTA = 4
 const EXISTING_GLOBAL_STABILITY_BOOST = 1.2
 const NEW_GLOBAL_STABILITY_BOOST = 1.35
 const SUMMARY_REPLACE_LENGTH_RATIO = 0.85
+const DIRECT_SCOPE_PREFIX = 'direct:'
+
+/** Sanitized view of a member profile safe to persist into the cross-group Global Memory Workspace. */
+export interface SanitizedGlobalProfileData {
+  displayName: string
+  userNick?: string
+  aliases: string[]
+  traits: string[]
+  interests: string[]
+  notableFacts: string[]
+  relationshipNote?: string
+  recentAffinityEvents?: MemberProfile['recentAffinityEvents']
+}
+
+/** Single flagged finding returned by `auditGlobalWorkspaceState`. */
+export interface GlobalMemoryAuditItem {
+  memoryId: string
+  summary: string
+  type: MemoryNode['type']
+  sourceGroupId?: string
+  promotionReason?: PromotionReason
+  isPinned: boolean
+  assessment: GlobalPrivacyAssessment
+}
+
+/** Single profile issue returned by `auditGlobalWorkspaceState`. */
+export interface GlobalProfileAuditItem {
+  userId: string
+  displayName: string
+  hasGroupNick: boolean
+  unsafeFacts: string[]
+  unsafeTraits: string[]
+  unsafeInterests: string[]
+  unsafeRelationshipNote: boolean
+}
+
+/** Comprehensive privacy & workspace-boundary audit report for `__global__`. */
+export interface GlobalWorkspaceAuditReport {
+  totalMemories: number
+  totalProfiles: number
+  privacyRiskMemories: GlobalMemoryAuditItem[]
+  scopeRiskMemories: GlobalMemoryAuditItem[]
+  profileIssues: GlobalProfileAuditItem[]
+}
+
+/**
+ * Strips group-specific card names (`groupNick`) and privacy/group-scoped snippets
+ * before copying or exposing a member profile inside the Global Memory Workspace.
+ */
+export function sanitizeProfileForGlobalWorkspace(
+  sourceProfile: MemberProfile,
+  enforcePrivacyGuard = true,
+): SanitizedGlobalProfileData {
+  const groupNickLower = sourceProfile.groupNick?.trim().toLowerCase()
+  const filterSnippet = (text: string): boolean => {
+    const trimmed = text.trim()
+    if (!trimmed) return false
+    if (!enforcePrivacyGuard) return true
+    return isProfileSnippetSafeForGlobal(trimmed)
+  }
+
+  // Prefer cross-group QQ userNick over group-local groupNick when choosing global displayName
+  let safeDisplayName = sourceProfile.displayName
+  if (
+    groupNickLower &&
+    safeDisplayName.trim().toLowerCase() === groupNickLower &&
+    sourceProfile.userNick?.trim()
+  ) {
+    safeDisplayName = sourceProfile.userNick.trim()
+  }
+  if (!safeDisplayName.trim() || (enforcePrivacyGuard && !isProfileSnippetSafeForGlobal(safeDisplayName))) {
+    safeDisplayName = sourceProfile.userNick?.trim() || sourceProfile.userId
+  }
+
+  const aliases = sourceProfile.aliases.filter((alias) => {
+    const trimmed = alias.trim()
+    if (!trimmed) return false
+    if (groupNickLower && trimmed.toLowerCase() === groupNickLower) return false
+    return filterSnippet(trimmed)
+  })
+  const traits = sourceProfile.traits.filter(filterSnippet)
+  const interests = sourceProfile.interests.filter(filterSnippet)
+  const notableFacts = sourceProfile.notableFacts.filter(filterSnippet)
+  const relationshipNote =
+    sourceProfile.relationshipNote && filterSnippet(sourceProfile.relationshipNote)
+      ? sourceProfile.relationshipNote.trim()
+      : undefined
+  const recentAffinityEvents = sourceProfile.recentAffinityEvents
+    ?.filter((event) => !event.reason || filterSnippet(event.reason))
+    .map((event) => ({ ...event }))
+
+  return {
+    displayName: safeDisplayName,
+    ...(sourceProfile.userNick?.trim() ? { userNick: sourceProfile.userNick.trim() } : {}),
+    aliases,
+    traits,
+    interests,
+    notableFacts,
+    ...(relationshipNote ? { relationshipNote } : {}),
+    ...(recentAffinityEvents && recentAffinityEvents.length > 0 ? { recentAffinityEvents } : {}),
+  }
+}
 
 /**
  * Trims, neutralizes action tags, case-insensitively deduplicates, and caps a list of strings.
@@ -140,21 +249,34 @@ export function mergeMemoryMetadata(
 
 /**
  * Evaluates whether a group-scoped memory has proven to be a long-term, deeply intense impression
- * worthy of ascending into the global memory workspace.
+ * worthy of ascending into the global memory workspace — strictly enforcing age, durability,
+ * memory-type eligibility, private-DM isolation, and privacy/scope leakage checks.
  */
 export function isEligibleForLongTermPromotion(
   node: MemoryNode,
   nowMs: number,
   config: MemorySystemConfig,
+  sourceGroupId?: string,
 ): boolean {
+  const effectiveSourceGroup = sourceGroupId ?? node.sourceGroupId ?? node.groupId
   if (
     !config.globalPromotionEnabled ||
     node.supersededBy ||
     node.promotedToGlobalId ||
     node.scope === 'global' ||
     node.allowGlobalPromotion === false ||
-    (node.type === 'inside_joke' && node.allowGlobalPromotion !== true) ||
+    node.type === 'inside_joke' ||
+    node.type === 'reflection' ||
+    (!AUTO_GLOBAL_PROMOTABLE_TYPES.has(node.type) && node.allowGlobalPromotion !== true) ||
     node.importance < config.promotionMinImportance
+  ) {
+    return false
+  }
+
+  if (
+    !config.allowDirectAutoPromotion &&
+    effectiveSourceGroup &&
+    effectiveSourceGroup.startsWith(DIRECT_SCOPE_PREFIX)
   ) {
     return false
   }
@@ -162,15 +284,30 @@ export function isEligibleForLongTermPromotion(
   const intensity = Math.max(node.emotionalArousal, Math.abs(node.emotionalValence))
   if (intensity < config.promotionMinEmotionalIntensity) return false
 
+  // Age gate is strictly mandatory so hot single-evening bursts can never bypass沉淀时长
   const ageHours = Math.max(0, (nowMs - node.createdAt) / MS_PER_HOUR)
-  const hasLongRecalls = node.recallCount >= config.promotionMinRecalls
-  const hasLongAge = ageHours >= config.promotionMinAgeHours
-  const hasStrongStability = node.stabilityHours >= config.promotionMinStabilityHours
+  if (ageHours < config.promotionMinAgeHours) return false
 
-  return (
-    (hasLongRecalls && (hasLongAge || hasStrongStability)) ||
-    (hasLongAge && node.stabilityHours >= config.promotionMinStabilityHours * LONG_AGE_STABILITY_MULTIPLIER)
-  )
+  const hasLongRecalls = node.recallCount >= config.promotionMinRecalls
+  const hasStrongStability = node.stabilityHours >= config.promotionMinStabilityHours
+  const meetsLongTermProof =
+    (hasLongRecalls && hasStrongStability) ||
+    (ageHours >= config.promotionMinAgeHours * LONG_AGE_FALLBACK_MULTIPLIER &&
+      node.stabilityHours >= config.promotionMinStabilityHours * LONG_AGE_STABILITY_MULTIPLIER &&
+      node.recallCount >= Math.max(2, config.promotionMinRecalls - 1))
+
+  if (!meetsLongTermProof) return false
+
+  if (config.globalPrivacyGuardEnabled !== false) {
+    const assessment = assessMemoryNodeForGlobal(node, {
+      sourceGroupIdOverride: effectiveSourceGroup,
+      allowDirectSource: Boolean(config.allowDirectAutoPromotion),
+      isManual: false,
+    })
+    if (!assessment.allowedForAuto) return false
+  }
+
+  return true
 }
 
 /**
@@ -180,6 +317,7 @@ export function isEligibleForLongTermPromotion(
 export function isProfileEligibleForGlobalPromotion(
   profile: MemberProfile,
   config: MemorySystemConfig,
+  sourceGroupId?: string,
 ): boolean {
   if (
     !config.globalPromotionEnabled ||
@@ -188,7 +326,19 @@ export function isProfileEligibleForGlobalPromotion(
   ) {
     return false
   }
-  const detailCount = profile.traits.length + profile.interests.length + profile.notableFacts.length
+  if (
+    !config.allowDirectAutoPromotion &&
+    sourceGroupId &&
+    sourceGroupId.startsWith(DIRECT_SCOPE_PREFIX)
+  ) {
+    return false
+  }
+  const sanitized = sanitizeProfileForGlobalWorkspace(
+    profile,
+    config.globalPrivacyGuardEnabled !== false,
+  )
+  const detailCount =
+    sanitized.traits.length + sanitized.interests.length + sanitized.notableFacts.length
   const affinityDeviation = Math.abs(resolveProfileAffinity(profile) - 50)
   return (
     detailCount >= PROFILE_PROMOTION_MIN_DETAILS ||
@@ -266,28 +416,36 @@ export function promoteNodeToGlobalState(params: {
 }
 
 /**
- * Promotes or merges a group `MemberProfile` into `globalState`, archiving any replaced
- * nicknames into `aliases` before updating active identity fields.
+ * Promotes or merges a group `MemberProfile` into `globalState`, stripping group-local
+ * `groupNick` cards and privacy/group-scoped snippets to prevent cross-group leakage.
  */
 export function promoteProfileToGlobalState(
   sourceProfile: MemberProfile,
   globalState: GroupMemoryState,
   nowMs: number,
+  enforcePrivacyGuard = true,
 ): MemberProfile {
   const sourceAffinity = resolveProfileAffinity(sourceProfile)
+  const safe = sanitizeProfileForGlobalWorkspace(sourceProfile, enforcePrivacyGuard)
   const existing = globalState.profiles[sourceProfile.userId]
   if (!existing) {
     const clonedProfile: MemberProfile = {
-      ...sourceProfile,
+      userId: sourceProfile.userId,
+      displayName: safe.displayName,
+      ...(safe.userNick ? { userNick: safe.userNick } : {}),
+      // Omit `groupNick` when privacy guard is enabled so Group A's card never leaks to Group B.
+      ...(!enforcePrivacyGuard && sourceProfile.groupNick ? { groupNick: sourceProfile.groupNick } : {}),
+      aliases: [...safe.aliases],
+      traits: [...safe.traits],
+      interests: [...safe.interests],
+      notableFacts: [...safe.notableFacts],
+      familiarity: sourceProfile.familiarity,
       affinity: sourceAffinity,
       warmth: affinityToWarmth(sourceAffinity),
-      aliases: [...sourceProfile.aliases],
-      traits: [...sourceProfile.traits],
-      interests: [...sourceProfile.interests],
-      notableFacts: [...sourceProfile.notableFacts],
-      ...(sourceProfile.recentAffinityEvents
-        ? { recentAffinityEvents: sourceProfile.recentAffinityEvents.map((e) => ({ ...e })) }
-        : {}),
+      ...(safe.relationshipNote ? { relationshipNote: safe.relationshipNote } : {}),
+      ...(safe.recentAffinityEvents ? { recentAffinityEvents: safe.recentAffinityEvents } : {}),
+      lastSeenAt: sourceProfile.lastSeenAt,
+      interactionCount: sourceProfile.interactionCount,
       updatedAt: nowMs,
     }
     globalState.profiles[sourceProfile.userId] = clonedProfile
@@ -296,36 +454,44 @@ export function promoteProfileToGlobalState(
 
   const previousGroupNick = existing.groupNick
   const previousUserNick = existing.userNick
-  existing.displayName = sourceProfile.displayName || existing.displayName
-  if (sourceProfile.userNick) existing.userNick = sourceProfile.userNick
-  if (sourceProfile.groupNick) existing.groupNick = sourceProfile.groupNick
+  existing.displayName = safe.displayName || existing.displayName
+  if (safe.userNick) existing.userNick = safe.userNick
+  if (enforcePrivacyGuard) {
+    // Clear any legacy groupNick that may have been copied into __global__ by older versions
+    if (existing.groupNick) delete existing.groupNick
+  } else if (sourceProfile.groupNick) {
+    existing.groupNick = sourceProfile.groupNick
+  }
 
   const candidateAliases = [
-    ...sourceProfile.aliases,
-    ...(previousGroupNick && sourceProfile.groupNick && previousGroupNick !== sourceProfile.groupNick
+    ...safe.aliases,
+    ...(!enforcePrivacyGuard &&
+    previousGroupNick &&
+    sourceProfile.groupNick &&
+    previousGroupNick !== sourceProfile.groupNick
       ? [previousGroupNick]
       : []),
-    ...(previousUserNick && sourceProfile.userNick && previousUserNick !== sourceProfile.userNick
+    ...(previousUserNick && safe.userNick && previousUserNick !== safe.userNick
       ? [previousUserNick]
       : []),
   ]
   mergeMemberProfileCollections(existing, {
     candidateAliases,
-    traits: sourceProfile.traits,
-    interests: sourceProfile.interests,
-    notableFacts: sourceProfile.notableFacts,
+    traits: safe.traits,
+    interests: safe.interests,
+    notableFacts: safe.notableFacts,
   })
   existing.familiarity = Math.max(existing.familiarity, sourceProfile.familiarity)
   const blendedAffinity = roundTo((resolveProfileAffinity(existing) + sourceAffinity) / 2, 1)
   existing.affinity = blendedAffinity
   existing.warmth = affinityToWarmth(blendedAffinity)
-  if (sourceProfile.relationshipNote && (!existing.relationshipNote || sourceProfile.updatedAt >= existing.updatedAt)) {
-    existing.relationshipNote = sourceProfile.relationshipNote
+  if (safe.relationshipNote && (!existing.relationshipNote || sourceProfile.updatedAt >= existing.updatedAt)) {
+    existing.relationshipNote = safe.relationshipNote
   }
-  if (sourceProfile.recentAffinityEvents?.length) {
+  if (safe.recentAffinityEvents?.length) {
     const combined = [
       ...(existing.recentAffinityEvents ?? []),
-      ...sourceProfile.recentAffinityEvents,
+      ...safe.recentAffinityEvents,
     ].sort((a, b) => a.timestamp - b.timestamp)
     existing.recentAffinityEvents = dedupeByKey(
       combined,
@@ -356,12 +522,26 @@ export function evaluateGroupPromotionsOnState(params: {
   didTouchGlobal: boolean
 } {
   const { sourceGroupId, sourceState, globalState, config, nowMs } = params
+  if (
+    !config.globalPromotionEnabled ||
+    (!config.allowDirectAutoPromotion && sourceGroupId.startsWith(DIRECT_SCOPE_PREFIX))
+  ) {
+    return {
+      memoriesPromoted: 0,
+      profilesPromoted: 0,
+      hasCreatedGlobalMemory: false,
+      didTouchSource: false,
+      didTouchGlobal: false,
+    }
+  }
+
+  const enforcePrivacy = config.globalPrivacyGuardEnabled !== false
   let memoriesPromoted = 0
   let profilesPromoted = 0
   let hasCreatedGlobalMemory = false
 
   for (const node of sourceState.memories) {
-    if (!isEligibleForLongTermPromotion(node, nowMs, config)) continue
+    if (!isEligibleForLongTermPromotion(node, nowMs, config, sourceGroupId)) continue
     const outcome = promoteNodeToGlobalState({
       sourceGroupId,
       sourceNode: node,
@@ -374,7 +554,7 @@ export function evaluateGroupPromotionsOnState(params: {
   }
 
   for (const profile of Object.values(sourceState.profiles)) {
-    if (!isProfileEligibleForGlobalPromotion(profile, config)) continue
+    if (!isProfileEligibleForGlobalPromotion(profile, config, sourceGroupId)) continue
     const existingGlobal = globalState.profiles[profile.userId]
     const needsSync =
       !existingGlobal ||
@@ -384,7 +564,7 @@ export function evaluateGroupPromotionsOnState(params: {
         PROFILE_SYNC_AFFINITY_DELTA
     if (!needsSync) continue
 
-    promoteProfileToGlobalState(profile, globalState, nowMs)
+    promoteProfileToGlobalState(profile, globalState, nowMs, enforcePrivacy)
     profilesPromoted++
   }
 
@@ -394,5 +574,82 @@ export function evaluateGroupPromotionsOnState(params: {
     hasCreatedGlobalMemory,
     didTouchSource: memoriesPromoted > 0,
     didTouchGlobal: memoriesPromoted > 0 || profilesPromoted > 0,
+  }
+}
+
+/**
+ * Audits all active memories and member profiles inside `__global__` to uncover
+ * privacy risks, DM leaks, group-bound chatter, or un-sanitized group cards.
+ */
+export function auditGlobalWorkspaceState(
+  globalState: GroupMemoryState,
+  config: Readonly<MemorySystemConfig>,
+): GlobalWorkspaceAuditReport {
+  const privacyRiskMemories: GlobalMemoryAuditItem[] = []
+  const scopeRiskMemories: GlobalMemoryAuditItem[] = []
+  const profileIssues: GlobalProfileAuditItem[] = []
+
+  for (const node of globalState.memories) {
+    if (node.supersededBy) continue
+    const assessment = assessMemoryNodeForGlobal(node, {
+      allowDirectSource: Boolean(config.allowDirectAutoPromotion),
+      isManual: node.promotionReason === 'manual',
+    })
+    if (assessment.severity === 'block_privacy') {
+      privacyRiskMemories.push({
+        memoryId: node.id,
+        summary: node.summary,
+        type: node.type,
+        sourceGroupId: node.sourceGroupId,
+        promotionReason: node.promotionReason,
+        isPinned: node.isPinned,
+        assessment,
+      })
+    } else if (assessment.severity === 'block_scope') {
+      scopeRiskMemories.push({
+        memoryId: node.id,
+        summary: node.summary,
+        type: node.type,
+        sourceGroupId: node.sourceGroupId,
+        promotionReason: node.promotionReason,
+        isPinned: node.isPinned,
+        assessment,
+      })
+    }
+  }
+
+  for (const profile of Object.values(globalState.profiles)) {
+    const hasGroupNick = Boolean(profile.groupNick?.trim())
+    const unsafeFacts = profile.notableFacts.filter((fact) => !isProfileSnippetSafeForGlobal(fact))
+    const unsafeTraits = profile.traits.filter((trait) => !isProfileSnippetSafeForGlobal(trait))
+    const unsafeInterests = profile.interests.filter((interest) => !isProfileSnippetSafeForGlobal(interest))
+    const unsafeRelationshipNote = Boolean(
+      profile.relationshipNote && !isProfileSnippetSafeForGlobal(profile.relationshipNote),
+    )
+    if (
+      hasGroupNick ||
+      unsafeFacts.length > 0 ||
+      unsafeTraits.length > 0 ||
+      unsafeInterests.length > 0 ||
+      unsafeRelationshipNote
+    ) {
+      profileIssues.push({
+        userId: profile.userId,
+        displayName: profile.displayName,
+        hasGroupNick,
+        unsafeFacts,
+        unsafeTraits,
+        unsafeInterests,
+        unsafeRelationshipNote,
+      })
+    }
+  }
+
+  return {
+    totalMemories: globalState.memories.filter((memory) => !memory.supersededBy).length,
+    totalProfiles: Object.keys(globalState.profiles).length,
+    privacyRiskMemories,
+    scopeRiskMemories,
+    profileIssues,
   }
 }

@@ -357,36 +357,67 @@ describe('LuckyGemini LG-3 Refactor & Bugfix Regressions', () => {
     expect(workspaces.getOverride('group:595858270')).toBeUndefined()
   })
 
-  it('6. GroupMemoryManager.promoteProfileToGlobal archives previous groupNick into aliases', async () => {
+  it('6. GroupMemoryManager.promoteProfileToGlobal strips groupNick under privacy guard and archives superseded nicknames into aliases', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'lg-prof-alias-'))
     cleanupDirs.push(dir)
 
-    const memory = new GroupMemoryManager({
+    // With default privacy guard ON: groupNick is isolated per group and superseded userNick is archived
+    const safeMemory = new GroupMemoryManager({
       dataDir: dir,
       flushDebounceMs: 0,
       config: { extractionMode: 'heuristic' },
     })
 
-    // Initial promotion from Group A with groupNick "老群名片"
-    await memory.upsertMemberProfile('group:A', '10086', {
+    await safeMemory.upsertMemberProfile('group:A', '10086', {
+      userNick: '旧昵称',
+      groupNick: 'A群专属名片',
+      displayName: 'A群专属名片',
+      familiarity: 80,
+      interactionCount: 30,
+    })
+    const safeFirst = await safeMemory.promoteProfileToGlobal('group:A', '10086')
+    expect(safeFirst?.groupNick).toBeUndefined()
+    expect(safeFirst?.displayName).toBe('旧昵称')
+
+    await safeMemory.upsertMemberProfile('group:B', '10086', {
+      userNick: '新昵称',
+      groupNick: 'B群专属名片',
+      displayName: 'B群专属名片',
+      familiarity: 85,
+      interactionCount: 35,
+    })
+    const safeSecond = await safeMemory.promoteProfileToGlobal('group:B', '10086')
+    expect(safeSecond?.groupNick).toBeUndefined()
+    expect(safeSecond?.userNick).toBe('新昵称')
+    expect(safeSecond?.aliases).toContain('旧昵称')
+
+    // With privacy guard explicitly OFF: legacy groupNick archiving into aliases still works
+    const legacyDir = await mkdtemp(join(tmpdir(), 'lg-prof-alias-legacy-'))
+    cleanupDirs.push(legacyDir)
+    const legacyMemory = new GroupMemoryManager({
+      dataDir: legacyDir,
+      flushDebounceMs: 0,
+      config: { extractionMode: 'heuristic', globalPrivacyGuardEnabled: false },
+    })
+
+    await legacyMemory.upsertMemberProfile('group:A', '10086', {
       userNick: '星辰',
       groupNick: '老群名片',
       displayName: '老群名片',
       familiarity: 80,
       interactionCount: 30,
     })
-    const first = await memory.promoteProfileToGlobal('group:A', '10086')
+    const first = await legacyMemory.promoteProfileToGlobal('group:A', '10086')
     expect(first?.groupNick).toBe('老群名片')
 
-    // Subsequent promotion from Group B with new groupNick "新群名片" must archive "老群名片" in aliases
-    await memory.upsertMemberProfile('group:B', '10086', {
+    await legacyMemory.upsertMemberProfile('group:B', '10086', {
       userNick: '星辰',
       groupNick: '新群名片',
       displayName: '新群名片',
       familiarity: 85,
       interactionCount: 35,
     })
-    const second = await memory.promoteProfileToGlobal('group:B', '10086')
+    const second = await legacyMemory.promoteProfileToGlobal('group:B', '10086')
     expect(second?.groupNick).toBe('新群名片')
     expect(second?.aliases).toContain('老群名片')
   })

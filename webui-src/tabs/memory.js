@@ -184,6 +184,7 @@ function WorkspaceHeaderBar({
   groupId,
   setGroupId,
   stats,
+  globalAudit,
   isBusy,
   confirmKey,
   setConfirmKey,
@@ -389,6 +390,72 @@ function WorkspaceHeaderBar({
         h(PillBadge, { label: `已遗忘归档 ${stats.archived}`, tone: 'neutral' }),
         h(PillBadge, { label: `角色画像 ${stats.profiles}`, tone: 'blue' }),
         h(PillBadge, { label: `群内氛围 ${stats.cultureNotes}`, tone: 'purple' }),
+      ),
+
+    groupId === GLOBAL_SCOPE_ID &&
+      globalAudit &&
+      globalAudit.privacyRiskCount + globalAudit.scopeRiskCount + globalAudit.profileIssueCount > 0 &&
+      h(
+        'div',
+        {
+          className: 'rounded-xl bg-theme-item border border-theme-divider',
+          style: { padding: 12, display: 'grid', gap: 8 },
+        },
+        h(
+          'div',
+          { style: ROW_BETWEEN_STYLE },
+          h(
+            'div',
+            { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 } },
+            h('span', { className: 'text-xs font-semibold text-theme' }, '全局记忆隐私与隔离体检'),
+            globalAudit.privacyRiskCount > 0 &&
+              h(PillBadge, { label: `高危隐私/私聊来源 ${globalAudit.privacyRiskCount}`, tone: 'red' }),
+            globalAudit.scopeRiskCount > 0 &&
+              h(PillBadge, { label: `单群不当晋升 ${globalAudit.scopeRiskCount}`, tone: 'amber' }),
+            globalAudit.profileIssueCount > 0 &&
+              h(PillBadge, { label: `画像待清洗 ${globalAudit.profileIssueCount}`, tone: 'purple' }),
+          ),
+          h(
+            'div',
+            { style: ROW_STYLE },
+            h(ConfirmActionButton, {
+              actionKey: 'global:prune:privacy',
+              confirmKey,
+              setConfirmKey,
+              label: '清理隐私与清洗画像',
+              confirmLabel: '确认清理高危项',
+              icon: 'shield-alert',
+              isBusy,
+              isDanger: false,
+              onConfirm: () =>
+                submitGroupAction(
+                  '/api/luckygemini/memories/global/prune',
+                  { includeScopeRisks: false, sanitizeProfiles: true },
+                  '已归档高危隐私全局记忆并清洗画像',
+                ),
+            }),
+            h(ConfirmActionButton, {
+              actionKey: 'global:prune:all',
+              confirmKey,
+              setConfirmKey,
+              label: '清理隐私+单群不当项',
+              confirmLabel: '确认全部清理',
+              icon: 'trash-2',
+              isBusy,
+              onConfirm: () =>
+                submitGroupAction(
+                  '/api/luckygemini/memories/global/prune',
+                  { includeScopeRisks: true, sanitizeProfiles: true },
+                  '已归档全部隐私与单群不当全局记忆并清洗画像',
+                ),
+            }),
+          ),
+        ),
+        h(
+          'div',
+          { className: 'text-xs text-theme-muted' },
+          '清理会将风险条目移至全局归档区（不会影响原群工作区，📌 永久固定项默认保留），并自动移除全局画像中的单群名片与敏感记录。',
+        ),
       ),
 
     groupId &&
@@ -600,6 +667,11 @@ function ActiveMemoriesSubTab({
                   memory.promotedToGlobalId &&
                     memory.scope !== 'global' &&
                     h(PillBadge, { label: '已升至全局', tone: 'purple' }),
+                  memory.privacyRisk?.severity === 'block_privacy' &&
+                    h(PillBadge, { label: '🔒 隐私风险', tone: 'red' }),
+                  memory.privacyRisk?.severity === 'block_scope' &&
+                    memory.scope === 'global' &&
+                    h(PillBadge, { label: '🏷️ 单群语境', tone: 'amber' }),
                   h(PillBadge, {
                     label: `${getClarityLabel(memory.clarity)} ${percent}%`,
                     tone: getClarityTone(memory.clarity),
@@ -621,21 +693,37 @@ function ActiveMemoriesSubTab({
                   { style: ROW_STYLE },
                   groupId !== GLOBAL_SCOPE_ID &&
                     !memory.promotedToGlobalId &&
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'btn-glass text-xs',
-                        disabled: isBusy,
-                        onClick: () =>
-                          submitGroupAction(
-                            '/api/luckygemini/memories/promote',
-                            { memoryId: memory.id },
-                            '已上升至全局记忆工作区',
-                          ),
-                      },
-                      '升至全局',
-                    ),
+                    (memory.privacyRisk?.severity === 'block_privacy'
+                      ? h(ConfirmActionButton, {
+                          actionKey: `promote:${memory.id}`,
+                          confirmKey,
+                          setConfirmKey,
+                          label: '含隐私·慎升全局',
+                          confirmLabel: '确认强制升至全局',
+                          icon: 'shield-alert',
+                          isBusy,
+                          onConfirm: () =>
+                            submitGroupAction(
+                              '/api/luckygemini/memories/promote',
+                              { memoryId: memory.id, force: true },
+                              '已强制上升至全局记忆工作区',
+                            ),
+                        })
+                      : h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'btn-glass text-xs',
+                            disabled: isBusy,
+                            onClick: () =>
+                              submitGroupAction(
+                                '/api/luckygemini/memories/promote',
+                                { memoryId: memory.id },
+                                '已上升至全局记忆工作区',
+                              ),
+                          },
+                          '升至全局',
+                        )),
                   h(
                     'button',
                     {
@@ -694,6 +782,18 @@ function ActiveMemoriesSubTab({
               h('div', { className: 'text-sm text-theme', style: { lineHeight: 1.55 } }, memory.summary),
               memory.gist &&
                 h('div', { className: 'text-xs text-theme-muted' }, `模糊印象：${memory.gist}`),
+              memory.privacyRisk &&
+                (memory.scope === 'global' || memory.privacyRisk.severity === 'block_privacy') &&
+                h(
+                  'div',
+                  {
+                    className: 'text-xs',
+                    style: {
+                      color: memory.privacyRisk.severity === 'block_privacy' ? COLORS.red : COLORS.amber,
+                    },
+                  },
+                  `跨群风险提示：${(memory.privacyRisk.labels ?? memory.privacyRisk.reasons ?? []).join('、')}`,
+                ),
               ((memory.entities?.length ?? 0) > 0 ||
                 (memory.participants?.length ?? 0) > 0 ||
                 (memory.participantNames?.length ?? 0) > 0) &&
@@ -1284,6 +1384,7 @@ export function MemoryTab({ draft, patchDraft, schema, errors, reloadStatus }) {
       groupId: workspace.groupId,
       setGroupId: workspace.setGroupId,
       stats: workspace.groupMemoryData?.stats,
+      globalAudit: workspace.groupMemoryData?.globalAudit,
       isBusy: workspace.isBusy,
       confirmKey: workspace.confirmKey,
       setConfirmKey: workspace.setConfirmKey,

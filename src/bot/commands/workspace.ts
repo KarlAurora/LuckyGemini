@@ -233,6 +233,32 @@ const WORKSPACE_SETTING_SPECS: readonly WorkspaceSettingSpec[] = [
       return enabled !== undefined ? { memory: { globalPromotionEnabled: enabled } } : undefined
     },
   },
+  {
+    aliases: ['global_recall'],
+    section: 'memory',
+    field: 'globalRecallEnabled',
+    helpLabel: 'global_recall(on|off)',
+    parsePatch: (raw) => {
+      const enabled = parseBooleanFlag(raw)
+      return enabled !== undefined ? { memory: { globalRecallEnabled: enabled } } : undefined
+    },
+  },
+  {
+    aliases: ['isolate', 'sandbox'],
+    section: 'memory',
+    helpLabel: 'isolate(on|off 一键完全隔离全局记忆)',
+    parsePatch: (raw) => {
+      const isolated = parseBooleanFlag(raw)
+      return isolated !== undefined
+        ? {
+            memory: {
+              globalPromotionEnabled: !isolated,
+              globalRecallEnabled: !isolated,
+            },
+          }
+        : undefined
+    },
+  },
   { aliases: ['persona'], section: 'persona', helpLabel: 'persona(仅支持 unset)' },
   { aliases: ['style'], section: 'style', helpLabel: 'style(仅支持 unset)' },
 ]
@@ -389,7 +415,7 @@ export async function handleWorkspaceCommand({ deps, scopeId, argText }: Command
     `- 双态活跃度：${resolved.presence.enabled ? '开启' : '关闭'}${formatOverrideTag('presence.enabled')} | 基础窥屏概率 ${(resolved.presence.lurkBaseScanProbability * 100).toFixed(0)}%${formatOverrideTag('presence.lurkBaseScanProbability')} | 周期 ${resolved.presence.lurkTickIntervalSec}s${formatOverrideTag('presence.lurkTickIntervalSec')} | 作息 ${resolved.presence.circadianProfile}${formatOverrideTag('presence.circadianProfile')}`,
     `- 活跃退出/防抖：冷群超时 ${resolved.presence.activeIdleTimeoutMinutes} 分钟${formatOverrideTag('presence.activeIdleTimeoutMinutes')} | 聚合防抖 ${resolved.presence.activeDebounceMs}ms${formatOverrideTag('presence.activeDebounceMs')} | 冷群暖场 ${resolved.presence.lurkColdGroupThresholdMinutes} 分钟${formatOverrideTag('presence.lurkColdGroupThresholdMinutes')}`,
     `- 心境与兴趣：${resolved.affect.enabled ? '开启' : '关闭'}${formatOverrideTag('affect.enabled')} | 频率调制强度 ×${resolved.affect.frequencyImpactStrength}${formatOverrideTag('affect.frequencyImpactStrength')} | 全局影响权重 ${resolved.affect.globalInfluenceWeight}`,
-    `- 互动与记忆：贴表情 ${resolved.chat.allowModelReactions ? '开' : '关'} | 表情包 ${resolved.chat.allowModelStickers ? '开' : '关'} | 全局记忆晋升 ${resolved.memory.globalPromotionEnabled ? '开' : '关'}${formatOverrideTag('memory.globalPromotionEnabled')}`,
-    '用法：lg ws <status|list|set <prob|tick|profile|idle|cold|presence|affect|chat|...> <值>|unset <项>|reset>',
+    `- 互动与记忆：贴表情 ${resolved.chat.allowModelReactions ? '开' : '关'} | 表情包 ${resolved.chat.allowModelStickers ? '开' : '关'} | 全局晋升 ${resolved.memory.globalPromotionEnabled ? '开' : '关'}${formatOverrideTag('memory.globalPromotionEnabled')} | 全局召回 ${resolved.memory.globalRecallEnabled !== false ? '开' : '关'}${formatOverrideTag('memory.globalRecallEnabled')}${!resolved.memory.globalPromotionEnabled && resolved.memory.globalRecallEnabled === false ? ' [完全沙盒隔离]' : ''}`,
+    '用法：lg ws <status|list|set <prob|tick|profile|idle|cold|presence|affect|affinity|chat|global_promote|global_recall|isolate|...> <值>|unset <项>|reset>',
   ].join('\n')
 }

@@ -1,5 +1,9 @@
 import { buildMemberRelationshipView } from '../../memory/affinity.js'
 import {
+  assessMemoryNodeForGlobal,
+  formatPrivacyCategoryLabels,
+} from '../../memory/privacy-guard.js'
+import {
   GLOBAL_MEMORY_SCOPE,
   MEMORY_LIMITS,
   VALID_MEMORY_TYPES,
@@ -55,11 +59,14 @@ async function handleGetMemories(url: URL, deps: LuckyGeminiWebUiDeps): Promise<
     return createJsonErrorResponse('groupId query parameter is required', 400)
   }
   const nowMs = Date.now()
-  const [stats, items, profiles, state] = await Promise.all([
+  const isGlobalScope = groupId === GLOBAL_MEMORY_SCOPE
+  const memCfg = deps.memory.getConfig(groupId)
+  const [stats, items, profiles, state, globalAudit] = await Promise.all([
     deps.memory.getStats(groupId, nowMs),
     deps.memory.listMemories(groupId, nowMs),
     deps.memory.listMemberProfiles(groupId),
     deps.memory.getState(groupId),
+    isGlobalScope ? deps.memory.auditGlobalMemories() : Promise.resolve(undefined),
   ])
   const enrichedProfiles = profiles.map((profile) => {
     const rel = buildMemberRelationshipView(profile, nowMs)
@@ -83,27 +90,51 @@ async function handleGetMemories(url: URL, deps: LuckyGeminiWebUiDeps): Promise<
     groupCulture: state.groupCulture,
     profiles: enrichedProfiles,
     archivedMemories: [...state.archivedMemories].reverse(),
-    memories: items.map((item) => ({
-      id: item.memory.id,
-      type: item.memory.type,
-      summary: item.memory.summary,
-      gist: item.memory.gist,
-      entities: item.memory.entities,
-      participants: item.memory.participants,
-      participantNames: item.memory.participantNames,
-      clarity: item.clarity,
-      retrievability: roundTo(item.retrievability, 3),
-      stabilityHours: roundTo(item.memory.stabilityHours, 1),
-      importance: item.memory.importance,
-      recallCount: item.memory.recallCount,
-      isPinned: item.memory.isPinned,
-      scope: item.memory.scope ?? (groupId === GLOBAL_MEMORY_SCOPE ? 'global' : 'group'),
-      sourceGroupId: item.memory.sourceGroupId,
-      promotionReason: item.memory.promotionReason,
-      promotedToGlobalId: item.memory.promotedToGlobalId,
-      createdAt: item.memory.createdAt,
-      lastRecalledAt: item.memory.lastRecalledAt,
-    })),
+    ...(globalAudit
+      ? {
+          globalAudit: {
+            privacyRiskCount: globalAudit.privacyRiskMemories.length,
+            scopeRiskCount: globalAudit.scopeRiskMemories.length,
+            profileIssueCount: globalAudit.profileIssues.length,
+          },
+        }
+      : {}),
+    memories: items.map((item) => {
+      const privacyAssessment = assessMemoryNodeForGlobal(item.memory, {
+        allowDirectSource: Boolean(memCfg.allowDirectAutoPromotion),
+        isManual: isGlobalScope && item.memory.promotionReason === 'manual',
+      })
+      return {
+        id: item.memory.id,
+        type: item.memory.type,
+        summary: item.memory.summary,
+        gist: item.memory.gist,
+        entities: item.memory.entities,
+        participants: item.memory.participants,
+        participantNames: item.memory.participantNames,
+        clarity: item.clarity,
+        retrievability: roundTo(item.retrievability, 3),
+        stabilityHours: roundTo(item.memory.stabilityHours, 1),
+        importance: item.memory.importance,
+        recallCount: item.memory.recallCount,
+        isPinned: item.memory.isPinned,
+        scope: item.memory.scope ?? (isGlobalScope ? 'global' : 'group'),
+        sourceGroupId: item.memory.sourceGroupId,
+        promotionReason: item.memory.promotionReason,
+        promotedToGlobalId: item.memory.promotedToGlobalId,
+        privacyRisk:
+          privacyAssessment.severity === 'allow'
+            ? null
+            : {
+                severity: privacyAssessment.severity,
+                categories: privacyAssessment.categories,
+                labels: formatPrivacyCategoryLabels(privacyAssessment.categories),
+                reasons: privacyAssessment.reasons,
+              },
+        createdAt: item.memory.createdAt,
+        lastRecalledAt: item.memory.lastRecalledAt,
+      }
+    }),
   })
 }
 
@@ -130,6 +161,28 @@ async function handleAddMemory(body: JsonRecord, deps: LuckyGeminiWebUiDeps): Pr
     (parsedImportance < MIN_IMPORTANCE || parsedImportance > MAX_IMPORTANCE)
   ) {
     return createJsonErrorResponse(`importance 必须在 ${MIN_IMPORTANCE} 到 ${MAX_IMPORTANCE} 之间`, 400)
+  }
+  if (groupId === GLOBAL_MEMORY_SCOPE && !body.force) {
+    const memCfg = deps.memory.getConfig(groupId)
+    if (memCfg.globalPrivacyGuardEnabled !== false) {
+      const safety = assessMemoryNodeForGlobal(
+        {
+          summary,
+          gist: gist ?? '',
+          entities: parseStringList(body.entities) ?? [],
+          type: rawType as MemoryType,
+          groupId,
+        },
+        { allowDirectSource: true, isManual: true },
+      )
+      if (!safety.allowedForManualWithoutForce) {
+        const labels = formatPrivacyCategoryLabels(safety.categories).join('、')
+        return createJsonErrorResponse(
+          `已拦截写入全局记忆（隐私保护：${labels}）。请脱敏后再写入，或携带 force=true 强制写入。`,
+          422,
+        )
+      }
+    }
   }
   const node = await deps.memory.addManualMemory({
     groupId,
@@ -182,12 +235,49 @@ const POST_MEMORY_ROUTES: Record<string, PostMemoryRouteHandler> = {
   '/api/luckygemini/memories/promote': async (body, deps) => {
     const ids = extractRequiredGroupAndMemoryId(body)
     if (ids instanceof Response) return ids
-    const promoted = await deps.memory.promoteMemoryToGlobal(ids.groupId, ids.memoryId, 'manual')
-    if (!promoted) {
+    const result = await deps.memory.promoteMemoryToGlobalChecked(
+      ids.groupId,
+      ids.memoryId,
+      'manual',
+      Date.now(),
+      { force: Boolean(body.force) },
+    )
+    if (!result.ok) {
+      if (result.reason === 'blocked_privacy' && result.assessment) {
+        const labels = formatPrivacyCategoryLabels(result.assessment.categories).join('、')
+        return Response.json(
+          {
+            success: false,
+            error: `已拦截晋升全局记忆（隐私保护：${labels}）。请脱敏后重试，或勾选强制晋升。`,
+            blockedByPrivacy: true,
+            assessment: {
+              ...result.assessment,
+              labels: formatPrivacyCategoryLabels(result.assessment.categories),
+            },
+          },
+          { status: 422 },
+        )
+      }
       return createJsonErrorResponse('未找到指定群记忆或不可晋升', 404)
     }
     await deps.memory.flushAll()
-    return createJsonOkResponse({ memory: promoted })
+    return createJsonOkResponse({ memory: result.node })
+  },
+  '/api/luckygemini/memories/global/audit': async (_body, deps) => {
+    const report = await deps.memory.auditGlobalMemories()
+    return createJsonOkResponse({ report })
+  },
+  '/api/luckygemini/memories/global/prune': async (body, deps) => {
+    const outcome = await deps.memory.pruneUnsafeGlobalMemories({
+      includeScopeRisks: Boolean(body.includeScopeRisks),
+      includePinned: Boolean(body.includePinned),
+      sanitizeProfiles: body.sanitizeProfiles !== false,
+    })
+    await deps.memory.flushAll()
+    return createJsonOkResponse({
+      archivedMemories: outcome.archivedMemories,
+      sanitizedProfiles: outcome.sanitizedProfiles,
+    })
   },
   '/api/luckygemini/memories/add': handleAddMemory,
   '/api/luckygemini/memories/update': handleUpdateMemory,

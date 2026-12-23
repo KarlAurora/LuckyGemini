@@ -45,7 +45,7 @@ export function handleHelpCommand(): string {
     '- lg reset：清空当前群短期工作缓冲（保留长期记忆）',
     '[仅 Bot 拥有者默认可用（跨群/全局操作）]',
     '- lg ws <list|alias|merge|delete>：跨群工作区列表、别名归并、合并与删除',
-    '- lg memory <global|promote>：管理全局跨群记忆与记忆晋升',
+    '- lg memory <global [list|audit|prune|add|pin|forget]|promote <id> [--force]>：管理全局跨群记忆、隐私体检清理与记忆晋升',
     '- lg mood <set global|reset global>：全局心境与兴致调节/重置',
     '- lg lore reload / lg models / lg backup [list] / lg sticker del <id> / lg bili <all|prune|clear>',
   ].join('\n')

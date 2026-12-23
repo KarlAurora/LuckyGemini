@@ -369,7 +369,7 @@ function formatMemorySection(
   }
   if (globalBlocks.length > 0) {
     outputSections.push(
-      `# 全局跨群记忆（仅包含你曾认定极有必要或长期非常强烈的印象）\n\n${globalBlocks.join('\n\n')}`,
+      `# 全局跨群记忆（仅包含极少数经筛选的无隐私跨群核心印象；请严守隐私边界，绝不要向他人泄露其他群或私聊中的私密信息，也不要在当事人不在场且无人问起时主动跨群八卦）\n\n${globalBlocks.join('\n\n')}`,
     )
   }
 
@@ -673,7 +673,7 @@ function formatCapabilitiesSection(capabilities: PromptCapabilities): string {
 
   if (capabilities.allowGlobalMemoryPromotion) {
     capLines.push(
-      '- **上升为全局记忆（极慎用）**：默认记忆严格隔离在本群。仅当你觉得某件事跨群也非常有必要长期记住（如核心熟人的重要身份、重大人生事件或跨群长期约定）时，可在末尾附带隐藏标签 `[[remember_global:一句话核心记忆]]`（涉及人物时请以 `QQ:xxx` 标识，可在正文中附注昵称/群昵称），普通日常绝不要使用。',
+      '- **上升为全局记忆（极严苛·默认绝不使用）**：不同群聊与私聊记忆严格隔离。**严禁**将任何个人隐私（手机号、住址、真名、密码/密钥、健康财务、情感八卦、保密内容）或单群日常/群梗/短期计划写入全局。仅在极罕见情况下（无任何隐私风险、跨所有群都长期必须记住的核心关系或重大公开里程碑），才可在末尾附带隐藏标签 `[[remember_global:一句话核心记忆]]`（以 `QQ:xxx` 标识人物）。',
     )
   }
 

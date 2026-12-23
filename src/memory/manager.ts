@@ -35,6 +35,13 @@ import {
   reinforceMemoryOnRecall,
 } from './forgetting.js'
 import {
+  assessGlobalPromotionSafety,
+  assessMemoryNodeForGlobal,
+  AUTO_GLOBAL_PROMOTABLE_TYPES,
+  type GlobalPrivacyAssessment,
+} from './privacy-guard.js'
+import {
+  auditGlobalWorkspaceState,
   cleanStringList,
   evaluateGroupPromotionsOnState,
   isEligibleForLongTermPromotion,
@@ -44,6 +51,8 @@ import {
   mergeUniqueCaseInsensitive,
   promoteNodeToGlobalState,
   promoteProfileToGlobalState,
+  sanitizeProfileForGlobalWorkspace,
+  type GlobalWorkspaceAuditReport,
 } from './promotion.js'
 import {
   computeTokenSetOverlap,
@@ -79,12 +88,22 @@ import {
 } from './types.js'
 import { mergeGroupWorkspaceStates } from './workspace-merge.js'
 
-export { isEligibleForLongTermPromotion, isProfileEligibleForGlobalPromotion }
+export {
+  assessGlobalPromotionSafety,
+  assessMemoryNodeForGlobal,
+  auditGlobalWorkspaceState,
+  isEligibleForLongTermPromotion,
+  isProfileEligibleForGlobalPromotion,
+}
+export type { GlobalPrivacyAssessment, GlobalWorkspaceAuditReport }
 
 const DEFAULT_FLUSH_DEBOUNCE_MS = 1500
 const CONSOLIDATE_DUPLICATE_SIMILARITY = 0.62
 const CONSOLIDATE_MERGE_STABILITY_BOOST = 1.25
-const AI_PROMOTE_MIN_IMPORTANCE = 7
+const DEFAULT_AI_PROMOTE_MIN_IMPORTANCE = 9
+const MAX_AI_PROMOTIONS_PER_CONSOLIDATION = 1
+const MIN_EXPLICIT_PARTICIPANT_MENTION_CHARS = 2
+const DIRECT_SCOPE_PREFIX = 'direct:'
 const MAX_ENTITY_RELATED_LINKS = 4
 const GLOBAL_RECALL_BUDGET_RATIO = 0.45
 const MIN_GLOBAL_RECALL_BUDGET = 200
@@ -136,16 +155,21 @@ export const DEFAULT_MEMORY_CONFIG: MemorySystemConfig = {
   memoryPromptCharBudget: 1200,
   sweepIntervalMinutes: 30,
   globalPromotionEnabled: true,
+  globalRecallEnabled: true,
+  globalPrivacyGuardEnabled: true,
+  allowDirectAutoPromotion: false,
+  strictGlobalParticipantIsolation: true,
+  aiPromotionMinImportance: DEFAULT_AI_PROMOTE_MIN_IMPORTANCE,
   allowInstantModelGlobalWrite: false,
   maxGlobalMemories: 120,
-  maxRecalledGlobalMemories: 4,
-  promotionMinImportance: 8,
-  promotionMinEmotionalIntensity: 0.65,
-  promotionMinRecalls: 3,
-  promotionMinAgeHours: 72,
-  promotionMinStabilityHours: 240,
-  promotionMinFamiliarity: 75,
-  promotionMinInteractions: 25,
+  maxRecalledGlobalMemories: 3,
+  promotionMinImportance: 9,
+  promotionMinEmotionalIntensity: 0.75,
+  promotionMinRecalls: 4,
+  promotionMinAgeHours: 96,
+  promotionMinStabilityHours: 300,
+  promotionMinFamiliarity: 80,
+  promotionMinInteractions: 35,
 }
 
 function findRelatedMemoryIds(
@@ -379,6 +403,76 @@ export class GroupMemoryManager {
     return true
   }
 
+  private isGlobalMemoryAllowedInWorkspace(params: {
+    memory: MemoryNode
+    targetGroupId: string
+    activeUserSet: ReadonlySet<string>
+    localMemberSet: ReadonlySet<string>
+    normalizedQuery: string
+    globalProfiles: Record<string, MemberProfile>
+    cfg: Readonly<MemorySystemConfig>
+  }): boolean {
+    const { memory, targetGroupId, activeUserSet, localMemberSet, normalizedQuery, globalProfiles, cfg } = params
+    const isFromOtherWorkspace = Boolean(memory.sourceGroupId && memory.sourceGroupId !== targetGroupId)
+
+    // Defense-in-depth privacy check: even if legacy global.json contains sensitive/DM data from another scope,
+    // never leak it across workspaces when privacy guard is enabled.
+    if (cfg.globalPrivacyGuardEnabled !== false && isFromOtherWorkspace) {
+      const assessment = assessMemoryNodeForGlobal(memory, {
+        allowDirectSource: Boolean(cfg.allowDirectAutoPromotion),
+        isManual: memory.promotionReason === 'manual',
+      })
+      if (assessment.severity === 'block_privacy') {
+        return false
+      }
+    }
+
+    // Participant-scoped isolation: memories about specific people from another workspace should only
+    // surface when at least one participant is speaking, belongs to this workspace, or is explicitly asked about.
+    if (
+      cfg.strictGlobalParticipantIsolation !== false &&
+      memory.participants.length > 0 &&
+      memory.sourceGroupId !== targetGroupId
+    ) {
+      for (const userId of memory.participants) {
+        if (activeUserSet.has(userId) || localMemberSet.has(userId)) {
+          return true
+        }
+        if (
+          userId.length >= MIN_EXPLICIT_PARTICIPANT_MENTION_CHARS &&
+          normalizedQuery.includes(userId.toLowerCase())
+        ) {
+          return true
+        }
+        const globalProfile = globalProfiles[userId]
+        const candidateNames = [
+          globalProfile?.displayName,
+          globalProfile?.userNick,
+          ...(globalProfile?.aliases ?? []),
+        ]
+        if (
+          candidateNames.some(
+            (name) =>
+              Boolean(name) &&
+              name!.trim().length >= MIN_EXPLICIT_PARTICIPANT_MENTION_CHARS &&
+              normalizedQuery.includes(name!.trim().toLowerCase()),
+          )
+        ) {
+          return true
+        }
+      }
+      for (const name of memory.participantNames) {
+        const trimmed = name.trim().toLowerCase()
+        if (trimmed.length >= MIN_EXPLICIT_PARTICIPANT_MENTION_CHARS && normalizedQuery.includes(trimmed)) {
+          return true
+        }
+      }
+      return false
+    }
+
+    return true
+  }
+
   private async recallGlobalForContext(
     params: {
       groupId: string
@@ -386,6 +480,7 @@ export class GroupMemoryManager {
       activeUserIds: string[]
       reinforce?: boolean
     },
+    localState: GroupMemoryState,
     localResult: MemoryRecallResult,
     cfg: Readonly<MemorySystemConfig>,
     nowMs: number,
@@ -394,10 +489,29 @@ export class GroupMemoryManager {
     globalHazy: RecalledMemoryItem[]
     globalProfiles: MemberProfile[]
   }> {
+    if (cfg.globalRecallEnabled === false || cfg.maxRecalledGlobalMemories <= 0) {
+      return { globalVivid: [], globalHazy: [], globalProfiles: [] }
+    }
+
     const globalState = await this.store.loadGlobal()
     if (globalState.memories.length === 0 && Object.keys(globalState.profiles).length === 0) {
       return { globalVivid: [], globalHazy: [], globalProfiles: [] }
     }
+
+    const activeUserSet = new Set(params.activeUserIds)
+    const localMemberSet = new Set(Object.keys(localState.profiles))
+    const normalizedQuery = params.queryText.toLowerCase().trim()
+    const eligibleGlobalMemories = globalState.memories.filter((memory) =>
+      this.isGlobalMemoryAllowedInWorkspace({
+        memory,
+        targetGroupId: params.groupId,
+        activeUserSet,
+        localMemberSet,
+        normalizedQuery,
+        globalProfiles: globalState.profiles,
+        cfg,
+      }),
+    )
 
     const globalCfg: MemorySystemConfig = {
       ...cfg,
@@ -409,7 +523,7 @@ export class GroupMemoryManager {
     }
 
     const globalRecalled = retrieveGroupMemories({
-      state: globalState,
+      state: { ...globalState, memories: eligibleGlobalMemories },
       queryText: params.queryText,
       activeUserIds: params.activeUserIds,
       config: globalCfg,
@@ -446,12 +560,31 @@ export class GroupMemoryManager {
     )
     const globalHazy = globalRecalled.hazy.filter((item) => !isDuplicateOfLocal(item))
     const localProfileById = new Map(localResult.profiles.map((profile) => [profile.userId, profile]))
+    const enforcePrivacy = cfg.globalPrivacyGuardEnabled !== false
     // Surface global acquaintance profiles both when absent locally AND when the local profile
-    // is still fledgling (<= 3 interactions) so close friends are still recognized in new groups.
-    const globalProfiles = globalRecalled.profiles.filter((profile) => {
-      const localProfile = localProfileById.get(profile.userId)
-      return !localProfile || localProfile.interactionCount <= FLEDGLING_LOCAL_INTERACTION_THRESHOLD
-    })
+    // is still fledgling (<= 3 interactions) so close friends are still recognized in new groups,
+    // while stripping group-local cards and any legacy unsafe snippets on the fly.
+    const globalProfiles = globalRecalled.profiles
+      .filter((profile) => {
+        const localProfile = localProfileById.get(profile.userId)
+        return !localProfile || localProfile.interactionCount <= FLEDGLING_LOCAL_INTERACTION_THRESHOLD
+      })
+      .map((profile) => {
+        if (!enforcePrivacy) return profile
+        const safe = sanitizeProfileForGlobalWorkspace(profile, true)
+        return {
+          ...profile,
+          displayName: safe.displayName,
+          ...(safe.userNick ? { userNick: safe.userNick } : { userNick: undefined }),
+          groupNick: undefined,
+          aliases: safe.aliases,
+          traits: safe.traits,
+          interests: safe.interests,
+          notableFacts: safe.notableFacts,
+          relationshipNote: safe.relationshipNote,
+          recentAffinityEvents: safe.recentAffinityEvents,
+        }
+      })
 
     if (params.reinforce !== false) {
       const globalRecalledIds = new Set<string>([
@@ -525,7 +658,11 @@ export class GroupMemoryManager {
       }
     }
 
-    if (params.includeGlobal === false || params.groupId === GLOBAL_MEMORY_SCOPE) {
+    if (
+      params.includeGlobal === false ||
+      cfg.globalRecallEnabled === false ||
+      params.groupId === GLOBAL_MEMORY_SCOPE
+    ) {
       return {
         ...localResult,
         globalVivid: [],
@@ -534,7 +671,7 @@ export class GroupMemoryManager {
       }
     }
 
-    const globalSection = await this.recallGlobalForContext(params, localResult, cfg, nowMs)
+    const globalSection = await this.recallGlobalForContext(params, state, localResult, cfg, nowMs)
     return { ...localResult, ...globalSection }
   }
 
@@ -554,7 +691,10 @@ export class GroupMemoryManager {
     let merged = 0
     let superseded = 0
     const newlyCreatedIds: string[] = []
-    const aiPromoteCandidateIds: string[] = []
+    const aiPromoteCandidates: Array<{ id: string; score: number }> = []
+    const aiMinImportance = cfg.aiPromotionMinImportance ?? DEFAULT_AI_PROMOTE_MIN_IMPORTANCE
+    const isDirectBlocked = !cfg.allowDirectAutoPromotion && groupId.startsWith(DIRECT_SCOPE_PREFIX)
+    const enforcePrivacy = cfg.globalPrivacyGuardEnabled !== false
 
     for (const draft of drafts) {
       const boundedSummary = clampMemoryText(draft.summary, MEMORY_LIMITS.maxSummaryChars)
@@ -604,12 +744,31 @@ export class GroupMemoryManager {
         superseded++
       }
 
+      const safetyAssessment =
+        enforcePrivacy && groupId !== GLOBAL_MEMORY_SCOPE
+          ? assessGlobalPromotionSafety({
+              summary: boundedSummary,
+              gist: boundedGist,
+              entities: draft.entities,
+              type: draft.type,
+              sourceGroupId: groupId,
+              allowDirectSource: Boolean(cfg.allowDirectAutoPromotion),
+              isManual: false,
+            })
+          : undefined
+
+      const isSafeForAutoGlobal = !safetyAssessment || safetyAssessment.allowedForAuto
+      const effectiveAllowGlobal =
+        !isSafeForAutoGlobal || isDirectBlocked
+          ? false
+          : draft.promoteToGlobal
+
       const relatedIds = findRelatedMemoryIds(state.memories, draft.entities, id)
       const node: MemoryNode = {
         id,
         groupId,
         scope: groupId === GLOBAL_MEMORY_SCOPE ? 'global' : 'group',
-        ...(draft.promoteToGlobal !== undefined ? { allowGlobalPromotion: draft.promoteToGlobal } : {}),
+        ...(effectiveAllowGlobal !== undefined ? { allowGlobalPromotion: effectiveAllowGlobal } : {}),
         type: draft.type,
         summary: boundedSummary,
         gist: boundedGist ?? createHazyGist(boundedSummary, draft.entities, draft.participantNames),
@@ -633,8 +792,17 @@ export class GroupMemoryManager {
       }
       state.memories.push(node)
       newlyCreatedIds.push(id)
-      if (draft.promoteToGlobal && draft.importance >= AI_PROMOTE_MIN_IMPORTANCE) {
-        aiPromoteCandidateIds.push(id)
+      if (
+        draft.promoteToGlobal &&
+        !isDirectBlocked &&
+        isSafeForAutoGlobal &&
+        AUTO_GLOBAL_PROMOTABLE_TYPES.has(draft.type) &&
+        draft.importance >= aiMinImportance
+      ) {
+        aiPromoteCandidates.push({
+          id,
+          score: draft.importance * 10 + draft.emotionalArousal + Math.abs(draft.emotionalValence),
+        })
       }
       added++
     }
@@ -655,6 +823,11 @@ export class GroupMemoryManager {
         )
       }
     }
+
+    const aiPromoteCandidateIds = aiPromoteCandidates
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_AI_PROMOTIONS_PER_CONSOLIDATION)
+      .map((entry) => entry.id)
 
     return { added, merged, superseded, aiPromoteCandidateIds }
   }
@@ -766,6 +939,7 @@ export class GroupMemoryManager {
         mode: options.forceMode ?? cfg.extractionMode,
         executor: this.executor,
         model: cfg.extractionModel,
+        scopeId: groupId,
         messages: freshMessages,
         existingMemories: state.memories.filter((memory) => !memory.supersededBy),
         profiles: state.profiles,
@@ -876,21 +1050,49 @@ export class GroupMemoryManager {
   }
 
   /**
-   * Promotes a specific memory node from a group workspace into the Global Memory Workspace.
-   * Deduplicates against existing global memories and marks provenance cleanly.
+   * Promotes a specific memory node from a group workspace into the Global Memory Workspace
+   * with full privacy & workspace-boundary screening, returning a structured outcome.
    */
-  async promoteMemoryToGlobal(
+  async promoteMemoryToGlobalChecked(
     sourceGroupId: string,
     memoryId: string,
     reason: PromotionReason = 'manual',
     nowMs = Date.now(),
-  ): Promise<MemoryNode | undefined> {
-    if (sourceGroupId === GLOBAL_MEMORY_SCOPE) return undefined
+    options: { force?: boolean } = {},
+  ): Promise<
+    | { ok: true; node: MemoryNode; assessment: GlobalPrivacyAssessment }
+    | { ok: false; reason: 'not_found' | 'blocked_privacy' | 'blocked_scope'; assessment?: GlobalPrivacyAssessment }
+  > {
+    if (sourceGroupId === GLOBAL_MEMORY_SCOPE) {
+      return { ok: false, reason: 'not_found' }
+    }
     const sourceState = await this.store.load(sourceGroupId)
     const sourceNode = sourceState.memories.find(
       (memory) => memory.id === memoryId && !memory.supersededBy,
     )
-    if (!sourceNode) return undefined
+    if (!sourceNode) return { ok: false, reason: 'not_found' }
+
+    const cfg = this.getConfig(sourceGroupId)
+    const isManual = reason === 'manual'
+    const assessment = assessMemoryNodeForGlobal(sourceNode, {
+      sourceGroupIdOverride: sourceGroupId,
+      allowDirectSource: Boolean(cfg.allowDirectAutoPromotion),
+      isManual,
+    })
+
+    if (cfg.globalPrivacyGuardEnabled !== false && !options.force) {
+      if (isManual) {
+        if (!assessment.allowedForManualWithoutForce) {
+          return { ok: false, reason: 'blocked_privacy', assessment }
+        }
+      } else if (!assessment.allowedForAuto) {
+        return {
+          ok: false,
+          reason: assessment.severity === 'block_privacy' ? 'blocked_privacy' : 'blocked_scope',
+          assessment,
+        }
+      }
+    }
 
     const globalState = await this.store.loadGlobal()
     const { promotedNode, wasCreated } = promoteNodeToGlobalState({
@@ -904,11 +1106,27 @@ export class GroupMemoryManager {
     if (wasCreated) this.enforceCapacity(globalState, nowMs)
     this.store.markDirty(sourceGroupId)
     this.store.markDirty(GLOBAL_MEMORY_SCOPE)
-    return promotedNode
+    return { ok: true, node: promotedNode, assessment }
   }
 
   /**
-   * Promotes a deeply familiar group member's core impression into the Global Memory Workspace.
+   * Promotes a specific memory node from a group workspace into the Global Memory Workspace.
+   * Deduplicates against existing global memories, applies privacy screening, and marks provenance cleanly.
+   */
+  async promoteMemoryToGlobal(
+    sourceGroupId: string,
+    memoryId: string,
+    reason: PromotionReason = 'manual',
+    nowMs = Date.now(),
+    options: { force?: boolean } = {},
+  ): Promise<MemoryNode | undefined> {
+    const result = await this.promoteMemoryToGlobalChecked(sourceGroupId, memoryId, reason, nowMs, options)
+    return result.ok ? result.node : undefined
+  }
+
+  /**
+   * Promotes a deeply familiar group member's core impression into the Global Memory Workspace,
+   * stripping group-local cards (`groupNick`) and privacy/group-bound facts.
    */
   async promoteProfileToGlobal(
     sourceGroupId: string,
@@ -920,10 +1138,109 @@ export class GroupMemoryManager {
     const sourceProfile = sourceState.profiles[userId]
     if (!sourceProfile) return undefined
 
+    const cfg = this.getConfig(sourceGroupId)
     const globalState = await this.store.loadGlobal()
-    const promoted = promoteProfileToGlobalState(sourceProfile, globalState, nowMs)
+    const promoted = promoteProfileToGlobalState(
+      sourceProfile,
+      globalState,
+      nowMs,
+      cfg.globalPrivacyGuardEnabled !== false,
+    )
     this.store.markDirty(GLOBAL_MEMORY_SCOPE)
     return promoted
+  }
+
+  /**
+   * Audits all memories and profiles currently stored inside `__global__` for privacy risks,
+   * DM leaks, single-group chatter, or un-sanitized group card names.
+   */
+  async auditGlobalMemories(): Promise<GlobalWorkspaceAuditReport> {
+    const globalState = await this.store.loadGlobal()
+    return auditGlobalWorkspaceState(globalState, this.config)
+  }
+
+  /**
+   * Archives unsafe memories out of `__global__` and sanitizes global member profiles
+   * (removing `groupNick` and privacy/group-scoped snippets) to remediate historical leakage.
+   */
+  async pruneUnsafeGlobalMemories(
+    options: {
+      includeScopeRisks?: boolean
+      includePinned?: boolean
+      sanitizeProfiles?: boolean
+      nowMs?: number
+    } = {},
+  ): Promise<{
+    archivedMemories: number
+    sanitizedProfiles: number
+    reportBefore: GlobalWorkspaceAuditReport
+  }> {
+    const nowMs = options.nowMs ?? Date.now()
+    const globalState = await this.store.loadGlobal()
+    const reportBefore = auditGlobalWorkspaceState(globalState, this.config)
+
+    const idsToArchive = new Set<string>()
+    for (const item of reportBefore.privacyRiskMemories) {
+      if (!item.isPinned || options.includePinned) {
+        idsToArchive.add(item.memoryId)
+      }
+    }
+    if (options.includeScopeRisks) {
+      for (const item of reportBefore.scopeRiskMemories) {
+        if (!item.isPinned || options.includePinned) {
+          idsToArchive.add(item.memoryId)
+        }
+      }
+    }
+
+    let archivedMemories = 0
+    if (idsToArchive.size > 0) {
+      const removedNodes: MemoryNode[] = []
+      const keptNodes: MemoryNode[] = []
+      for (const node of globalState.memories) {
+        if (idsToArchive.has(node.id)) {
+          removedNodes.push(node)
+        } else {
+          keptNodes.push(node)
+        }
+      }
+      globalState.memories = keptNodes
+      for (const removed of removedNodes) {
+        this.removeDanglingMemoryLinks(globalState.memories, removed.id)
+      }
+      archiveMemoryNodes(globalState, removedNodes, nowMs)
+      archivedMemories = removedNodes.length
+    }
+
+    let sanitizedProfiles = 0
+    if (options.sanitizeProfiles !== false) {
+      const issueUserIds = new Set(reportBefore.profileIssues.map((issue) => issue.userId))
+      for (const userId of issueUserIds) {
+        const profile = globalState.profiles[userId]
+        if (!profile) continue
+        const safe = sanitizeProfileForGlobalWorkspace(profile, true)
+        profile.displayName = safe.displayName
+        if (safe.userNick) profile.userNick = safe.userNick
+        else delete profile.userNick
+        delete profile.groupNick
+        profile.aliases = safe.aliases
+        profile.traits = safe.traits
+        profile.interests = safe.interests
+        profile.notableFacts = safe.notableFacts
+        if (safe.relationshipNote) profile.relationshipNote = safe.relationshipNote
+        else delete profile.relationshipNote
+        if (safe.recentAffinityEvents) profile.recentAffinityEvents = safe.recentAffinityEvents
+        else delete profile.recentAffinityEvents
+        profile.updatedAt = nowMs
+        sanitizedProfiles++
+      }
+    }
+
+    if (archivedMemories > 0 || sanitizedProfiles > 0) {
+      this.store.markDirty(GLOBAL_MEMORY_SCOPE)
+    }
+
+    return { archivedMemories, sanitizedProfiles, reportBefore }
   }
 
   /**
@@ -1040,6 +1357,7 @@ export class GroupMemoryManager {
     type?: MemoryType
     importance?: number
     isPinned?: boolean
+    allowGlobalPromotion?: boolean
     participants?: string[]
     participantNames?: string[]
     entities?: string[]
@@ -1066,6 +1384,9 @@ export class GroupMemoryManager {
       id: `mem_${randomUUID().slice(0, 8)}`,
       groupId: params.groupId,
       scope: params.groupId === GLOBAL_MEMORY_SCOPE ? 'global' : 'group',
+      ...(params.allowGlobalPromotion !== undefined
+        ? { allowGlobalPromotion: params.allowGlobalPromotion }
+        : {}),
       type,
       summary,
       gist: customGist || createHazyGist(summary, entities, participantNames),
@@ -1312,10 +1633,16 @@ export class GroupMemoryManager {
     nowMs = Date.now(),
   ): Promise<number> {
     if (!userId || !isSafeObjectKey(userId)) return DEFAULT_PROFILE_AFFINITY
+    const cfg = this.getConfig(groupId)
     const state = await this.store.load(groupId)
     const localProfile = Object.hasOwn(state.profiles, userId) ? state.profiles[userId] : undefined
-    if (localProfile && localProfile.interactionCount > FLEDGLING_LOCAL_INTERACTION_THRESHOLD) {
-      return computeEffectiveAffinity(resolveProfileAffinity(localProfile), localProfile.lastSeenAt, nowMs)
+    if (
+      (localProfile && localProfile.interactionCount > FLEDGLING_LOCAL_INTERACTION_THRESHOLD) ||
+      cfg.globalRecallEnabled === false
+    ) {
+      return localProfile
+        ? computeEffectiveAffinity(resolveProfileAffinity(localProfile), localProfile.lastSeenAt, nowMs)
+        : DEFAULT_PROFILE_AFFINITY
     }
 
     const globalState = groupId !== GLOBAL_MEMORY_SCOPE ? await this.store.loadGlobal() : undefined

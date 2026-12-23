@@ -2,6 +2,10 @@ import {
   buildMemberRelationshipView,
   formatRecentAffinityEvents,
 } from '../../memory/affinity.js'
+import {
+  assessGlobalPromotionSafety,
+  formatPrivacyCategoryLabels,
+} from '../../memory/privacy-guard.js'
 import type { MemoryClarity, MemoryNode } from '../../memory/types.js'
 import { resolveSessionUserId } from '../session-scope.js'
 import {
@@ -61,10 +65,74 @@ export async function handleGlobalMemoryOp(
     return lines.join('\n')
   }
 
+  if (operation === 'audit' || operation === 'check') {
+    const report = await memory.auditGlobalMemories()
+    const totalIssues =
+      report.privacyRiskMemories.length +
+      report.scopeRiskMemories.length +
+      report.profileIssues.length
+    if (totalIssues === 0) {
+      return `[全局记忆隐私与隔离体检] 共检查 ${report.totalMemories} 条记忆、${report.totalProfiles} 份画像，未发现隐私风险或单群串台问题。`
+    }
+    const lines = [
+      `[全局记忆隐私与隔离体检] 总计 ${report.totalMemories} 条记忆 / ${report.totalProfiles} 份画像`,
+      `- 高危隐私/私聊来源风险：${report.privacyRiskMemories.length} 条`,
+      `- 单群语境/短期琐事不当晋升：${report.scopeRiskMemories.length} 条`,
+      `- 全局画像需清洗（含群昵称或敏感记录）：${report.profileIssues.length} 份`,
+    ]
+    for (const item of report.privacyRiskMemories.slice(0, 5)) {
+      const labels = formatPrivacyCategoryLabels(item.assessment.categories).join('、')
+      lines.push(`  [隐私] ${item.memoryId}${item.isPinned ? '📌' : ''} (${labels})：${item.summary.slice(0, 48)}`)
+    }
+    for (const item of report.scopeRiskMemories.slice(0, 5)) {
+      const labels = formatPrivacyCategoryLabels(item.assessment.categories).join('、')
+      lines.push(`  [单群] ${item.memoryId}${item.isPinned ? '📌' : ''} (${labels})：${item.summary.slice(0, 48)}`)
+    }
+    for (const issue of report.profileIssues.slice(0, 4)) {
+      const detailParts: string[] = []
+      if (issue.hasGroupNick) detailParts.push('含单群名片')
+      if (issue.unsafeFacts.length > 0) detailParts.push(`敏感/单群事实 ${issue.unsafeFacts.length} 条`)
+      if (issue.unsafeRelationshipNote) detailParts.push('敏感关系备注')
+      lines.push(`  [画像] QQ:${issue.userId}(${issue.displayName})：${detailParts.join('、')}`)
+    }
+    lines.push('清理指令：`lg memory global prune privacy`（清理高危隐私+清洗画像）或 `lg memory global prune all`（连同单群琐事一起归档清理）。')
+    return lines.join('\n')
+  }
+
+  if (operation === 'prune' || operation === 'clean') {
+    const mode = restText.trim().toLowerCase()
+    const includeScopeRisks = mode === 'all' || mode === 'strict'
+    const outcome = await memory.pruneUnsafeGlobalMemories({
+      includeScopeRisks,
+      sanitizeProfiles: true,
+    })
+    await memory.flushAll()
+    return [
+      `[全局记忆清理完成 (${includeScopeRisks ? '隐私 + 单群不当项' : '仅高危隐私项'})]`,
+      `- 已归档移出全局记忆：${outcome.archivedMemories} 条（永久固定 📌 记忆默认保留）`,
+      `- 已清洗跨群熟人画像：${outcome.sanitizedProfiles} 份（已剥离单群名片与敏感/单群事实）`,
+    ].join('\n')
+  }
+
   if ((operation === 'add' || operation === 'remember') && restText) {
+    const force = /(?:^|\s)--force(?:\s|$)/i.test(restText)
+    const cleanText = restText.replace(/(?:^|\s)--force(?:\s|$)/gi, ' ').trim()
+    if (!cleanText) return '用法：lg memory global add <内容> [--force]'
+    const memCfg = memory.getConfig(scopeId)
+    if (memCfg.globalPrivacyGuardEnabled !== false && !force) {
+      const safety = assessGlobalPromotionSafety({
+        summary: cleanText,
+        allowDirectSource: true,
+        isManual: true,
+      })
+      if (!safety.allowedForManualWithoutForce) {
+        const labels = formatPrivacyCategoryLabels(safety.categories).join('、')
+        return `已拦截写入全局记忆（触发隐私保护：${labels}）。请脱敏后再写入，或确认安全后附带 \`--force\` 强制写入。`
+      }
+    }
     const canonicalUserId = getCanonicalUserId(session, runtime)
     const createdNode = await memory.addGlobalMemory({
-      summary: restText,
+      summary: cleanText,
       sourceGroupId: scopeId,
       promotionReason: 'manual',
       importance: MANUAL_MEMORY_IMPORTANCE,
@@ -86,21 +154,35 @@ export async function handleGlobalMemoryOp(
     return isDeleted ? `已遗忘归档全局记忆 ${restText}。` : `未找到全局记忆 ID：${restText}`
   }
 
-  return '用法：lg memory global <list|add <内容>|pin <id>|forget <id>>'
+  return '用法：lg memory global <list|audit|prune [privacy|all]|add <内容> [--force]|pin <id>|forget <id>>'
 }
 
-/** Handles `lg memory promote <id>` (owner). */
+/** Handles `lg memory promote <id> [--force]` (owner). */
 export async function handleMemoryPromoteCommand({
   deps,
   scopeId,
   argText,
 }: CommandContext): Promise<string> {
-  const targetId = argText.trim()
-  if (!targetId) return '用法：lg memory promote <记忆id>'
-  const promoted = await deps.memory.promoteMemoryToGlobal(scopeId, targetId, 'manual')
-  if (!promoted) return `未在当前群工作区找到记忆 ID：${targetId}`
+  const tokens = argText.trim().split(/\s+/).filter(Boolean)
+  const force = tokens.some((token) => token === '--force' || token === '-f')
+  const targetId = tokens.find((token) => token !== '--force' && token !== '-f') ?? ''
+  if (!targetId) return '用法：lg memory promote <记忆id> [--force]'
+  const result = await deps.memory.promoteMemoryToGlobalChecked(
+    scopeId,
+    targetId,
+    'manual',
+    Date.now(),
+    { force },
+  )
+  if (!result.ok) {
+    if (result.reason === 'blocked_privacy' && result.assessment) {
+      const labels = formatPrivacyCategoryLabels(result.assessment.categories).join('、')
+      return `已拦截晋升全局记忆 ${targetId}（隐私保护：${labels}）。请先编辑脱敏，或确认无跨群泄露风险后使用 \`lg memory promote ${targetId} --force\`。`
+    }
+    return `未在当前群工作区找到可晋升的记忆 ID：${targetId}`
+  }
   await deps.memory.flushAll()
-  return `已将本群记忆 ${targetId} 上升至全局记忆工作区 [${promoted.id}]：${promoted.summary}`
+  return `已将本群记忆 ${targetId} 上升至全局记忆工作区 [${result.node.id}]：${result.node.summary}`
 }
 
 /** Handles `lg reset` to clear the current scope's short-term working buffer. */
@@ -120,11 +202,17 @@ export async function handleMemoryCommand(context: CommandContext): Promise<stri
       memory.getStats(scopeId),
       memory.getGlobalStats(),
     ])
+    const memCfg = memory.getConfig(scopeId)
+    const isolationTag =
+      !memCfg.globalPromotionEnabled && memCfg.globalRecallEnabled === false
+        ? '完全沙盒隔离'
+        : `晋升全局:${memCfg.globalPromotionEnabled ? '开' : '关'} | 召回全局:${memCfg.globalRecallEnabled !== false ? '开' : '关'} | 隐私守卫:${memCfg.globalPrivacyGuardEnabled !== false ? '开' : '关'}`
     return [
       `[当前群工作区记忆统计 (${scopeId})]`,
       `- 短期工作记忆：${groupStats.workingMessages} 条（待提炼 ${groupStats.unconsolidated} 条）`,
       `- 本群活跃记忆：${groupStats.totalActive} 条（清晰 ${groupStats.vivid} / 模糊 ${groupStats.hazy} / 沉睡 ${groupStats.dormant} / 永久固定 ${groupStats.pinned}）`,
       `- 已自然遗忘归档：${groupStats.archived} 条 | 群友档案：${groupStats.profiles} 份 | 群梗文化：${groupStats.cultureNotes} 条`,
+      `- 工作区隔离策略：${isolationTag}`,
       '[全局跨群工作区记忆统计]',
       `- 全局核心记忆：${globalStats.totalActive} 条（清晰 ${globalStats.vivid} / 模糊 ${globalStats.hazy} / 永久固定 ${globalStats.pinned}） | 跨群熟人档案：${globalStats.profiles} 份`,
     ].join('\n')

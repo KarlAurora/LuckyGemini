@@ -18,7 +18,13 @@ import type {
   TrustedLocalMediaFile,
 } from '../media/staging.js'
 import type { GroupMemoryManager } from '../memory/manager.js'
-import type { MemoryRecallResult, UserIdentity, WorkingMessage } from '../memory/types.js'
+import { assessGlobalPromotionSafety } from '../memory/privacy-guard.js'
+import type {
+  MemoryRecallResult,
+  MemorySystemConfig,
+  UserIdentity,
+  WorkingMessage,
+} from '../memory/types.js'
 import type { LanguageStyleConfig, PersonaConfig } from '../persona/types.js'
 import {
   assembleChatPrompt,
@@ -556,8 +562,9 @@ export async function runLlmAndApplyMetaActions(params: {
 
 /**
  * Persists AI-selected `[[remember_global:...]]` summaries.
- * When `allowInstantGlobalWrite` is `false` (default), stages entries safely in the local group
- * scope so untrusted single-turn prompt injection cannot immediately poison cross-group global memory.
+ * - Always screens against privacy, secrets, private-DM origin, and single-group context.
+ * - When `allowInstantGlobalWrite` is `false` (default) OR when the privacy/scope guard rejects
+ *   global promotion, stages entries safely inside the local workspace instead of leaking globally.
  */
 export async function promoteGlobalMemories(params: {
   memory: GroupMemoryManager
@@ -566,14 +573,39 @@ export async function promoteGlobalMemories(params: {
   roster: ParticipantRosterEntry[]
   isEnabled: boolean
   allowInstantGlobalWrite?: boolean
+  memoryConfig?: Readonly<MemorySystemConfig>
 }): Promise<void> {
   if (!params.isEnabled || params.summaries.length === 0) return
+  const memCfg = params.memoryConfig ?? params.memory.getConfig(params.scopeId)
+  const enforcePrivacy = memCfg.globalPrivacyGuardEnabled !== false
+
+  const rosterNameById = new Map(
+    params.roster.map((entry) => [
+      entry.userId,
+      entry.userNick || entry.userName || entry.groupNick || entry.userId,
+    ]),
+  )
+
   for (const summary of params.summaries) {
     const linkedParticipants = inferParticipantIdsForSummary(summary, params.roster)
-    if (params.allowInstantGlobalWrite) {
+    const linkedParticipantNames = linkedParticipants
+      .map((userId) => rosterNameById.get(userId))
+      .filter((name): name is string => Boolean(name && name.trim()))
+    const safety = enforcePrivacy
+      ? assessGlobalPromotionSafety({
+          summary,
+          sourceGroupId: params.scopeId,
+          allowDirectSource: Boolean(memCfg.allowDirectAutoPromotion),
+          isManual: false,
+        })
+      : undefined
+    const isSafeForGlobal = !safety || safety.allowedForAuto
+
+    if (params.allowInstantGlobalWrite && isSafeForGlobal) {
       await params.memory.addGlobalMemory({
         summary,
         participants: linkedParticipants,
+        participantNames: linkedParticipantNames,
         sourceGroupId: params.scopeId,
         promotionReason: 'ai_essential',
         importance: GLOBAL_PROMOTION_IMPORTANCE,
@@ -586,7 +618,9 @@ export async function promoteGlobalMemories(params: {
         type: 'fact',
         importance: LOCAL_STAGED_PROMOTION_IMPORTANCE,
         isPinned: false,
+        ...(isSafeForGlobal ? {} : { allowGlobalPromotion: false }),
         participants: linkedParticipants,
+        participantNames: linkedParticipantNames,
         nowMs: Date.now(),
       })
     }
@@ -725,6 +759,7 @@ async function finalizeAutonomousScanDelivery(params: {
     roster: params.participants,
     isEnabled: params.scopeCfg.memory.enabled && params.scopeCfg.memory.globalPromotionEnabled,
     allowInstantGlobalWrite: Boolean(params.scopeCfg.memory.allowInstantModelGlobalWrite),
+    memoryConfig: params.scopeCfg.memory,
   })
 
   const delivered = await deliverAutonomousActions({

@@ -67,6 +67,7 @@ export interface GroupWorkspaceConfigEntry {
   respondToPoke: 'inherit' | 'on' | 'off'
   bilibiliEnabled: 'inherit' | 'on' | 'off'
   globalPromotionEnabled: 'inherit' | 'on' | 'off'
+  globalRecallEnabled: 'inherit' | 'on' | 'off'
   personaPreset: string
   stylePreset: string
 }
@@ -178,6 +179,11 @@ export interface Config {
     memoryPromptCharBudget: number
     sweepIntervalMinutes: number
     globalPromotionEnabled: boolean
+    globalRecallEnabled: boolean
+    globalPrivacyGuardEnabled: boolean
+    allowDirectAutoPromotion: boolean
+    strictGlobalParticipantIsolation: boolean
+    aiPromotionMinImportance: number
     allowInstantModelGlobalWrite: boolean
     maxGlobalMemories: number
     maxRecalledGlobalMemories: number
@@ -269,6 +275,7 @@ const GroupWorkspaceEntrySchema: Schema<GroupWorkspaceConfigEntry> = Schema.obje
   respondToPoke: InheritTriStateSchema.description('允许在本群回应戳一戳'),
   bilibiliEnabled: InheritTriStateSchema.description('本群 B 站链接/小程序视频解析缓存开关（默认继承全局）'),
   globalPromotionEnabled: InheritTriStateSchema.description('允许本群高价值/长期强烈印象晋升到全局记忆'),
+  globalRecallEnabled: InheritTriStateSchema.description('允许本群召回全局跨群记忆与跨群熟人档案（关闭可实现本群完全沙盒隔离）'),
   personaPreset: Schema.string().default('').description('本群人设预设 ID（留空继承全局）'),
   stylePreset: Schema.string().default('').description('本群语言风格预设 ID（留空继承全局）'),
 })
@@ -457,17 +464,22 @@ export const Config: Schema<Config> = Schema.object({
     maxRecalledMemories: Schema.natural().min(1).max(20).default(DEFAULT_MEMORY_CONFIG.maxRecalledMemories).description('单次对话最多召回的记忆条数'),
     memoryPromptCharBudget: Schema.natural().min(200).max(8000).default(DEFAULT_MEMORY_CONFIG.memoryPromptCharBudget).description('单次对话记忆上下文字符预算'),
     sweepIntervalMinutes: Schema.natural().min(5).max(1440).default(DEFAULT_MEMORY_CONFIG.sweepIntervalMinutes).description('定期遗忘维护扫描间隔（分钟）'),
-    globalPromotionEnabled: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.globalPromotionEnabled).description('启用全局记忆晋升：不同群记忆严格隔离不串行，仅将长期非常强烈的印象上升到全局记忆工作区'),
+    globalPromotionEnabled: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.globalPromotionEnabled).description('启用全局记忆晋升：不同群记忆严格隔离不串行，仅将长期非常强烈且无隐私风险的印象上升到全局记忆工作区'),
+    globalRecallEnabled: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.globalRecallEnabled ?? true).description('允许在群聊/私聊中按隔离规则召回全局跨群记忆（可在单个群工作区覆写关闭实现完全沙盒隔离）'),
+    globalPrivacyGuardEnabled: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.globalPrivacyGuardEnabled ?? true).description('启用跨群隐私与边界检查：自动拦截含手机号/身份证/住址/密码密钥/健康财务隐私/保密嘱托/单群专属语境的记忆上升至全局或跨群泄露（强烈建议开启）'),
+    allowDirectAutoPromotion: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.allowDirectAutoPromotion ?? false).description('允许一对一私聊工作区自动向全局记忆晋升（默认关闭，防止私聊倾诉泄露到公开群聊）'),
+    strictGlobalParticipantIsolation: Schema.boolean().default(DEFAULT_MEMORY_CONFIG.strictGlobalParticipantIsolation ?? true).description('启用全局记忆当事人隔离：涉及特定成员的全局记忆仅在该成员在场、属于本群或被明确点名问起时召回，避免向无关群泄露他人信息'),
+    aiPromotionMinImportance: Schema.number().min(1).max(10).step(1).default(DEFAULT_MEMORY_CONFIG.aiPromotionMinImportance ?? 9).description('AI 记忆提炼直接判定上升全局的最低重要性门槛（1~10，默认 9，每次提炼最多 1 条）'),
     allowInstantModelGlobalWrite: Schema.boolean().default(false).description('允许模型在单轮对话中通过 [[remember_global:...]] 直写全局记忆（默认关闭以防公开群提示词注入跨群污染；关闭后将暂存为本群高权重记忆等待自然沉淀晋升）'),
     maxGlobalMemories: Schema.natural().min(10).max(1000).default(DEFAULT_MEMORY_CONFIG.maxGlobalMemories).description('全局记忆工作区最大活跃记忆条数'),
-    maxRecalledGlobalMemories: Schema.natural().min(0).max(10).default(DEFAULT_MEMORY_CONFIG.maxRecalledGlobalMemories).description('单次群聊最多附带召回的全局记忆条数'),
-    promotionMinImportance: Schema.number().min(1).max(10).step(1).default(DEFAULT_MEMORY_CONFIG.promotionMinImportance).description('自动晋升全局记忆的最低重要性门槛（1~10，默认 8）'),
-    promotionMinEmotionalIntensity: Schema.number().min(0.1).max(1).step(0.05).default(DEFAULT_MEMORY_CONFIG.promotionMinEmotionalIntensity).description('自动晋升全局记忆的最低情绪强烈度门槛（0.1~1.0，默认 0.65）'),
-    promotionMinRecalls: Schema.natural().min(1).max(20).default(DEFAULT_MEMORY_CONFIG.promotionMinRecalls).description('自动晋升全局记忆的最低被回忆次数（默认 3 次）'),
-    promotionMinAgeHours: Schema.natural().min(1).max(720).default(DEFAULT_MEMORY_CONFIG.promotionMinAgeHours).description('自动晋升全局记忆的最低沉淀时长（小时，默认 72 小时）'),
-    promotionMinStabilityHours: Schema.natural().min(24).max(4000).default(DEFAULT_MEMORY_CONFIG.promotionMinStabilityHours).description('自动晋升全局记忆的最低长期稳定性（小时，默认 240 小时）'),
-    promotionMinFamiliarity: Schema.number().min(20).max(100).step(5).default(DEFAULT_MEMORY_CONFIG.promotionMinFamiliarity).description('群友印象自动上升到全局熟人档案的最低熟悉度（默认 75）'),
-    promotionMinInteractions: Schema.natural().min(5).max(500).default(DEFAULT_MEMORY_CONFIG.promotionMinInteractions).description('群友印象自动上升到全局熟人档案的最低互动次数（默认 25）'),
+    maxRecalledGlobalMemories: Schema.natural().min(0).max(10).default(DEFAULT_MEMORY_CONFIG.maxRecalledGlobalMemories).description('单次群聊最多附带召回的全局记忆条数（默认 3）'),
+    promotionMinImportance: Schema.number().min(1).max(10).step(1).default(DEFAULT_MEMORY_CONFIG.promotionMinImportance).description('自动晋升全局记忆的最低重要性门槛（1~10，默认 9）'),
+    promotionMinEmotionalIntensity: Schema.number().min(0.1).max(1).step(0.05).default(DEFAULT_MEMORY_CONFIG.promotionMinEmotionalIntensity).description('自动晋升全局记忆的最低情绪强烈度门槛（0.1~1.0，默认 0.75）'),
+    promotionMinRecalls: Schema.natural().min(1).max(20).default(DEFAULT_MEMORY_CONFIG.promotionMinRecalls).description('自动晋升全局记忆的最低被回忆次数（默认 4 次）'),
+    promotionMinAgeHours: Schema.natural().min(1).max(720).default(DEFAULT_MEMORY_CONFIG.promotionMinAgeHours).description('自动晋升全局记忆的最低沉淀时长（小时，默认 96 小时，强制满足）'),
+    promotionMinStabilityHours: Schema.natural().min(24).max(4000).default(DEFAULT_MEMORY_CONFIG.promotionMinStabilityHours).description('自动晋升全局记忆的最低长期稳定性（小时，默认 300 小时）'),
+    promotionMinFamiliarity: Schema.number().min(20).max(100).step(5).default(DEFAULT_MEMORY_CONFIG.promotionMinFamiliarity).description('群友印象自动上升到全局熟人档案的最低熟悉度（默认 80）'),
+    promotionMinInteractions: Schema.natural().min(5).max(500).default(DEFAULT_MEMORY_CONFIG.promotionMinInteractions).description('群友印象自动上升到全局熟人档案的最低互动次数（默认 35）'),
   }).description('拟真动态遗忘记忆系统（全局工作区 + 隔离群工作区）'),
 
   openaiBridge: Schema.object({

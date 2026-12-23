@@ -148,7 +148,10 @@ export const EXTRACTION_JSON_SCHEMA: Record<string, unknown> = {
           emotionalValence: { type: 'number' },
           emotionalArousal: { type: 'number' },
           supersedesMemoryId: { type: 'string' },
-          promoteToGlobal: { type: 'boolean' },
+          promoteToGlobal: {
+            type: 'boolean',
+            description: '极严苛门槛：默认必须为 false！仅当重要性>=9、完全不含任何个人隐私/保密信息/单群语境/私聊秘密，且跨所有群都必须长期记住的核心关系或重大公开人生节点时才可为 true',
+          },
         },
         required: ['type', 'summary', 'importance'],
       },
@@ -212,6 +215,7 @@ function buildExtractionPrompt(params: {
   messages: WorkingMessage[]
   existingMemories: MemoryNode[]
   profiles: Record<string, MemberProfile>
+  scopeId?: string
 }): string {
   const chatLines = params.messages.map((message) => {
     const time = new Date(message.timestamp).toLocaleTimeString('zh-CN', { hour12: false })
@@ -251,8 +255,10 @@ function buildExtractionPrompt(params: {
       return `- [QQ:${profile.userId}]${nickParts.length > 0 ? ` (${nickParts.join(' / ')})` : ''}${info ? ` ${info}` : ''}`
     })
 
+  const isDirectScope = Boolean(params.scopeId?.startsWith('direct:'))
+
   return [
-    '你是一个拟真群聊记忆与人际好感整理器。请从下面这段 QQ 群聊记录中，像人类一样提炼“真正值得记住”的信息与成员关系变化。',
+    '你是一个拟真群聊记忆与人际好感整理器。请从下面这段 QQ 聊天记录中，像人类一样提炼“真正值得记住”的信息与成员关系变化。',
     '规则：',
     '1. 忽略无意义水群（如“哈哈哈”“？？”“在吗”），只提取有长期或中期价值的事件、群友偏好、事实、群梗、约定、关系变化。',
     '2. **核心身份标识规则（防止改名丢失记忆）**：',
@@ -266,7 +272,13 @@ function buildExtractionPrompt(params: {
     '   - 仅当某成员对 Bot 表现出明显友善/默契/帮忙（+1~+3，极暖心深聊 +4~+6），或表现出明显失礼/阴阳怪气/敌意（-2~-5，严重辱骂或背刺 -6~-10）时，才填写非零 `affinityDelta` 与简短 `affinityReason`。',
     '   - 如有关系阶段明显进展，可附带简短 `relationshipNote`（<=30字）。',
     '7. 如果某条新事实推翻或更新了已有记忆，在 supersedesMemoryId 中填写被覆盖的已有记忆 ID。',
-    '8. 不同群聊的记忆严格隔离，默认只存于当前群工作区（promoteToGlobal 为 false）。仅当你判断某条记忆「跨群也非常有必要长期记住」（如核心熟人的长期身份、重要人生大事、极其重要的跨群约定）时，才将 promoteToGlobal 设为 true；普通日常、单群梗、闲聊琐事严禁提升到全局。',
+    '8. **工作区严格隔离与全局记忆红线（`promoteToGlobal`）**：',
+    '   - 不同群聊和私聊的工作区记忆严格隔离，**99% 的普通记忆都必须保持 `promoteToGlobal: false`**，只保存在当前工作区！',
+    isDirectScope
+      ? '   - **当前是一对一私聊工作区**：私聊内容绝对禁止跨群泄露，所有记忆的 `promoteToGlobal` **必须填 `false`**！'
+      : '   - **隐私防泄露绝对红线**：凡涉及手机号、身份证、邮箱、微信号/银行卡、详细住址/宿舍号、真实姓名、密码/Token/API Key/内网地址、病历健康/心理状态、薪资负债、暗恋/情感八卦/背后吐槽、或对方提及“别告诉别人/保密/私下说”的内容，`promoteToGlobal` **绝对禁止为 `true`**！',
+    '   - **单群语境禁止跨群**：凡是单群梗（`inside_joke`）、单群日常闲聊（`episode`）、短期计划/约定（`commitment`）、群规/群主/管理员/群专属暗号等，`promoteToGlobal` **绝对禁止为 `true`**！',
+    '   - 仅当重要性 **≥ 9**、不含任何个人隐私、非单群专属，且属于**跨所有群都长期成立的核心身份关系或重大公开人生节点**（如核心老友关系定位、出国留学等长期公开里程碑）时，才可慎重设为 `true`（每次提炼至多 1 条）。',
     '9. 仅输出符合 JSON Schema 的纯 JSON 对象，不要附加解释文字。',
     '',
     existingProfileLines.length > 0
@@ -770,6 +782,7 @@ export async function extractMemoriesFromConversation(params: {
   mode: 'llm' | 'heuristic'
   executor?: AgyExecutor
   model?: string
+  scopeId?: string
   messages: WorkingMessage[]
   existingMemories: MemoryNode[]
   profiles: Record<string, MemberProfile>
@@ -784,6 +797,7 @@ export async function extractMemoriesFromConversation(params: {
       messages: params.messages,
       existingMemories: params.existingMemories,
       profiles: params.profiles,
+      scopeId: params.scopeId,
     })
     const result = await params.executor.run({
       prompt,

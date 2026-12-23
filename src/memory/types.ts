@@ -239,6 +239,16 @@ export interface MemorySystemConfig {
   sweepIntervalMinutes: number
   /** Allow high-value / long-term strong group memories & impressions to ascend to global memory */
   globalPromotionEnabled: boolean
+  /** Allow this workspace to read/recall promoted memories & profiles from the global memory workspace (default: true; set false for strict hard isolation) */
+  globalRecallEnabled?: boolean
+  /** Enable automatic privacy & single-group leakage screening before global promotion and cross-group recall (default: true) */
+  globalPrivacyGuardEnabled?: boolean
+  /** Allow 1-on-1 private chat (`direct:*`) workspaces to auto-promote memories/profiles to global (default: false to prevent DM leaks into public groups) */
+  allowDirectAutoPromotion?: boolean
+  /** Restrict participant-scoped global memories so they only surface when the participant is active, known in this workspace, or explicitly asked about (default: true) */
+  strictGlobalParticipantIsolation?: boolean
+  /** Minimum importance (1..10) required for LLM-extracted `promoteToGlobal` candidates to ascend (default: 9) */
+  aiPromotionMinImportance?: number
   /** Allow single-turn model `[[remember_global:...]]` tags to write directly to global memory (default: false; stages locally instead) */
   allowInstantModelGlobalWrite?: boolean
   /** Max active memories stored in the global memory workspace */
