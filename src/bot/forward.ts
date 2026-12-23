@@ -115,7 +115,7 @@ interface InlineVisitState {
   quoteNodes: h[]
   mentionedIdentities: UserIdentity[]
   hasSticker: boolean
-  options: { selfId?: string; source?: string }
+  options: { selfId?: string; source?: string; messageId?: string }
 }
 
 type InlineNodeHandler = (node: h, state: InlineVisitState) => void
@@ -136,8 +136,23 @@ function extractMediaSourceAttrs(attrs: Record<string, any> | undefined): {
   const rawUrl = String(attrs?.src ?? attrs?.url ?? attrs?.path ?? '').trim()
   const url = rawUrl ? decodeHtmlEntities(rawUrl) : undefined
   const fileId =
-    String(attrs?.file ?? attrs?.file_id ?? attrs?.fileId ?? attrs?.id ?? '').trim() || undefined
+    String(
+      attrs?.file ??
+        attrs?.file_id ??
+        attrs?.fileId ??
+        attrs?.fileUuid ??
+        attrs?.file_uuid ??
+        attrs?.id ??
+        '',
+    ).trim() || undefined
   return { url, fileId }
+}
+
+function parsePositiveDurationSec(attrs: Record<string, any> | undefined): number | undefined {
+  if (!attrs) return undefined
+  const raw = Number(attrs.duration ?? attrs.time ?? attrs.length)
+  if (!Number.isFinite(raw) || raw <= 0 || raw > 3600) return undefined
+  return Math.round(raw)
 }
 
 function fillMissingIdentity(
@@ -155,7 +170,8 @@ function dedupeMediaRefs(refs: IncomingMediaRef[]): IncomingMediaRef[] {
     const key =
       mediaRef.url ||
       mediaRef.fileId ||
-      (mediaRef.data ? `bytes:${mediaRef.data.byteLength}:${mediaRef.label ?? ''}` : '')
+      (mediaRef.data ? `bytes:${mediaRef.data.byteLength}:${mediaRef.label ?? ''}` : '') ||
+      (mediaRef.sourceMessageId ? `msg:${mediaRef.kind}:${mediaRef.sourceMessageId}` : '')
     return key || `unkeyed:${uniqueFallbackIndex++}`
   })
 }
@@ -197,8 +213,32 @@ function handleImageOrStickerNode(node: h, state: InlineVisitState): void {
   }
 }
 
+function handleAudioNode(node: h, state: InlineVisitState): void {
+  const attrs = node.attrs ?? {}
+  const { url, fileId } = extractMediaSourceAttrs(attrs)
+  const durationSec = parsePositiveDurationSec(attrs)
+  const transcript = String(attrs.transcript ?? attrs.text ?? '').trim() || undefined
+  const mime = typeof attrs.type === 'string' && attrs.type.includes('/') ? attrs.type : undefined
+  const label = durationSec ? `语音消息(${durationSec}秒)` : '语音消息'
+  const baseTag = durationSec ? `[语音 ${durationSec}秒]` : '[语音]'
+  state.textParts.push(transcript ? `${baseTag}(${transcript})` : baseTag)
+  if (url || fileId || transcript || state.options.messageId) {
+    state.media.push({
+      kind: 'audio',
+      url,
+      fileId,
+      mime,
+      label,
+      durationSec,
+      transcript,
+      source: state.options.source,
+      sourceMessageId: state.options.messageId,
+    })
+  }
+}
+
 function handleSimpleMediaNode(
-  kind: 'audio' | 'video',
+  kind: 'video',
   tag: string,
   label: string,
 ): InlineNodeHandler {
@@ -277,9 +317,9 @@ const INLINE_NODE_HANDLERS: Record<string, InlineNodeHandler> = {
         : '表情'
     state.textParts.push(`[QQ表情:${faceName}]`)
   },
-  audio: handleSimpleMediaNode('audio', '[语音]', '语音消息'),
-  voice: handleSimpleMediaNode('audio', '[语音]', '语音消息'),
-  record: handleSimpleMediaNode('audio', '[语音]', '语音消息'),
+  audio: handleAudioNode,
+  voice: handleAudioNode,
+  record: handleAudioNode,
   video: handleSimpleMediaNode('video', '[视频]', '视频消息'),
   file: (node, state) => {
     const fileName = String(node.attrs?.title ?? node.attrs?.name ?? '文件').trim()
@@ -353,7 +393,7 @@ function isForwardContainerMessage(node: h): boolean {
 
 function extractInlineElementTextAndMedia(
   elements: h[],
-  options: { selfId?: string; source?: string },
+  options: { selfId?: string; source?: string; messageId?: string },
 ): InlineExtractionResult {
   const state: InlineVisitState = {
     textParts: [],
@@ -611,7 +651,19 @@ function convertNativeNTElementsToSatori(elements: readonly NTRawMessageElement[
     } else if (element.videoElement) {
       result.push(h('video', {}))
     } else if (element.pttElement) {
-      result.push(h('audio', {}))
+      const ptt = element.pttElement
+      const attrs: Record<string, string> = {}
+      const fileId = String(ptt.fileName ?? ptt.fileUuid ?? '').trim()
+      if (fileId) attrs.file = fileId
+      if (ptt.fileUuid) attrs.fileUuid = String(ptt.fileUuid).trim()
+      const duration = Number(ptt.duration)
+      if (Number.isFinite(duration) && duration > 0 && duration <= 3600) {
+        attrs.duration = String(Math.round(duration))
+      }
+      if (typeof ptt.text === 'string' && ptt.text.trim()) {
+        attrs.transcript = ptt.text.trim()
+      }
+      result.push(h('audio', attrs))
     } else if (element.multiForwardMsgElement || element.elementType === 16) {
       result.push(...extractNTMultiForwardNodes([element]))
     }
@@ -842,6 +894,7 @@ async function resolveQuotedMessage(params: {
       ? extractInlineElementTextAndMedia(quoteElements, {
           selfId: params.selfId,
           source: formatQuoteSource(),
+          messageId: quoteId,
         })
       : undefined
 
@@ -865,6 +918,7 @@ async function resolveQuotedMessage(params: {
       extractedQuote = extractInlineElementTextAndMedia(fetchedElements, {
         selfId: params.selfId,
         source: formatQuoteSource(),
+        messageId: quoteId,
       })
     } else if (extractedQuote && quoteAuthor) {
       const refreshedSource = formatQuoteSource()
@@ -910,7 +964,10 @@ export async function extractRichMessageContent(params: {
   maxForwardDepth?: number
   maxForwardMessages?: number
 }): Promise<ExtractedMessageContent> {
-  const baseExtraction = extractInlineElementTextAndMedia(params.elements, { selfId: params.selfId })
+  const baseExtraction = extractInlineElementTextAndMedia(params.elements, {
+    selfId: params.selfId,
+    messageId: params.messageId,
+  })
   const media: IncomingMediaRef[] = [...baseExtraction.media]
   const cardLinks: ExtractedCardLink[] = [...baseExtraction.cardLinks]
   let baseText = baseExtraction.text

@@ -39,10 +39,13 @@ import { getPreferredDisplayName, resolveSessionIdentity } from './identity.js'
 import {
   createSyntheticNTForwardSession,
   encodeNTQQMessageId,
+  enrichSatoriAudioElements,
   extractNTMultiForwardNodes,
+  extractNTPttMetadata,
   hasSatoriDecodableElements,
   resolveNTQQChannelRouting,
   type NTMessageCreatedPayload,
+  type NTPttMetadata,
   type NTRawMessage,
 } from './nt-forward.js'
 import {
@@ -78,6 +81,8 @@ const LG_COMMAND_PREFIX_REGEX = /^[!/／]?\s*lg(?:[\s.]|$)/i
 const ASCII_WORD_NAME_REGEX = /^[a-z0-9_-]+$/i
 const IMAGE_REF_REGEX =
   /这张图|那张图|上图|配图|原图|看图|发图|动图|gif|截图|照片|表情包|画的|转发的|聊天记录|看看这|看看那|怎么看这|什么意思|评价一下/i
+const AUDIO_REF_REGEX =
+  /语音|音频|录音|听一下|听听|听一听|听得见|听得到|听不清|听到吗|听到的吗|听了没|听了吗|听懂|听明白|听出来|说的啥|说什么|说了啥|说了什么|唱的啥|唱了啥|声儿|声音|那条语音|这条语音|这段语音|上条语音|刚发的语音/i
 const FORWARD_REF_REGEX =
   /转发|聊天记录|记录|总结|概括|发了什|发了啥|刚才发|上面发|那条|这段|看得见|看得到|看到吗|看到的吗|读得到|读到吗|怎么看这|什么意思|评价一下/i
 const COLLAPSE_WHITESPACE_REGEX = /\s+/g
@@ -313,6 +318,7 @@ export class GroupChatHandler {
   private readonly pendingSessionByChannel = new Map<string, Set<Promise<unknown>>>()
   private readonly pendingNtForwardTasksByChannel = new Map<string, Set<Promise<unknown>>>()
   private readonly pendingNtForwardsByMsgId = new Map<string, { elements: h[]; at: number }>()
+  private readonly pendingNtPttByMsgId = new Map<string, { items: NTPttMetadata[]; at: number }>()
   private readonly ntHandledMessageIds = new Map<string, number>()
   private readonly satoriObservedMessageIds = new Map<string, number>()
   private readonly ownOutbound: OwnOutboundTracker
@@ -479,6 +485,7 @@ export class GroupChatHandler {
     this.pendingSessionByChannel.clear()
     this.pendingNtForwardTasksByChannel.clear()
     this.pendingNtForwardsByMsgId.clear()
+    this.pendingNtPttByMsgId.clear()
     this.ntHandledMessageIds.clear()
     this.satoriObservedMessageIds.clear()
   }
@@ -522,6 +529,7 @@ export class GroupChatHandler {
     this.recentIngressFingerprints.clear()
     this.channelScopeCache.clear()
     this.pendingNtForwardsByMsgId.clear()
+    this.pendingNtPttByMsgId.clear()
     this.ntHandledMessageIds.clear()
     this.satoriObservedMessageIds.clear()
   }
@@ -784,6 +792,10 @@ export class GroupChatHandler {
 
     let elementsForExtraction = session.elements
     if (!isSynthetic && sessionMsgKey) {
+      const stashedPtt = this.consumePendingNtPtt(sessionMsgKey, nowMs)
+      if (stashedPtt.length > 0) {
+        elementsForExtraction = enrichSatoriAudioElements(elementsForExtraction, stashedPtt)
+      }
       const stashedForwards = this.consumePendingNtForwards(sessionMsgKey, nowMs)
       if (
         stashedForwards.length > 0 &&
@@ -1099,10 +1111,12 @@ export class GroupChatHandler {
       setBoundedMapEntry(this.recentForwardCache, scopeId, nextForwards, MAX_CACHED_SCOPES)
     }
 
-    const effectiveMedia: IncomingMediaRef[] = [...richContent.media]
+    let effectiveMedia: IncomingMediaRef[] = [...richContent.media]
     let effectiveForwardTranscript = richContent.forwardTranscript
     const recoveryNowMs = Date.now()
-    const isReferencingRecentMedia = IMAGE_REF_REGEX.test(richContent.text)
+    const isReferencingRecentAudio = AUDIO_REF_REGEX.test(richContent.text)
+    const isReferencingRecentMedia =
+      IMAGE_REF_REGEX.test(richContent.text) || isReferencingRecentAudio
     const isReferencingRecentForward = FORWARD_REF_REGEX.test(richContent.text)
     let recoveredForwardMessageId: string | undefined
 
@@ -1125,21 +1139,41 @@ export class GroupChatHandler {
       }
     }
 
+    const cachedMedia = this.recentMediaCache.get(scopeId) ?? []
+    const quotedMedia = quoteId
+      ? cachedMedia.find((entry) => entry.messageId === quoteId)
+      : undefined
+    if (quotedMedia) {
+      effectiveMedia = this.mergeMediaRefs(effectiveMedia, quotedMedia.media)
+    }
+
     if (effectiveMedia.length === 0) {
-      const cachedMedia = this.recentMediaCache.get(scopeId) ?? []
-      const quotedMedia = quoteId
-        ? cachedMedia.find((entry) => entry.messageId === quoteId)
-        : undefined
       const recoveredForwardMedia =
         !quotedMedia && recoveredForwardMessageId
           ? cachedMedia.find((entry) => entry.messageId === recoveredForwardMessageId)
           : undefined
-      if (quotedMedia) {
-        effectiveMedia.push(...quotedMedia.media.slice(0, this.runtime.config.agy.maxMediaPerTurn))
-      } else if (recoveredForwardMedia) {
+      if (recoveredForwardMedia) {
         effectiveMedia.push(
           ...recoveredForwardMedia.media.slice(0, this.runtime.config.agy.maxMediaPerTurn),
         )
+      } else if (isReferencingRecentAudio) {
+        // When the user explicitly asks about a recent voice message, prefer the latest cached
+        // audio entry so intervening images/stickers do not shadow the voice message.
+        const recentAudioEntry = [...cachedMedia]
+          .reverse()
+          .find(
+            (entry) =>
+              recoveryNowMs - entry.timestamp <= MEDIA_RECOVERY_WINDOW_MS &&
+              entry.media.some((item) => item.kind === 'audio'),
+          )
+        const fallbackEntry =
+          recentAudioEntry ??
+          [...cachedMedia]
+            .reverse()
+            .find((entry) => recoveryNowMs - entry.timestamp <= MEDIA_RECOVERY_WINDOW_MS)
+        if (fallbackEntry) {
+          effectiveMedia.push(...fallbackEntry.media.slice(0, this.runtime.config.agy.maxMediaPerTurn))
+        }
       } else if (isReferencingRecentMedia) {
         const recentEntry = [...cachedMedia]
           .reverse()
@@ -1147,6 +1181,18 @@ export class GroupChatHandler {
         if (recentEntry) {
           effectiveMedia.push(...recentEntry.media.slice(0, this.runtime.config.agy.maxMediaPerTurn))
         }
+      }
+    } else if (isReferencingRecentAudio && !effectiveMedia.some((item) => item.kind === 'audio')) {
+      const recentAudioEntry = [...cachedMedia]
+        .reverse()
+        .find(
+          (entry) =>
+            recoveryNowMs - entry.timestamp <= MEDIA_RECOVERY_WINDOW_MS &&
+            entry.media.some((item) => item.kind === 'audio'),
+        )
+      if (recentAudioEntry) {
+        const audioOnly = recentAudioEntry.media.filter((item) => item.kind === 'audio')
+        effectiveMedia = this.mergeMediaRefs(effectiveMedia, audioOnly)
       }
     }
 
@@ -1749,7 +1795,7 @@ export class GroupChatHandler {
     return dedupeByKey(
       [...primary, ...secondary],
       (mediaRef) =>
-        `${mediaRef.kind}|${mediaRef.url ?? ''}|${mediaRef.fileId ?? ''}|${mediaRef.label ?? ''}`,
+        `${mediaRef.kind}|${mediaRef.url ?? ''}|${mediaRef.fileId ?? ''}|${mediaRef.sourceMessageId ?? ''}|${mediaRef.label ?? ''}`,
     ).slice(0, this.runtime.config.agy.maxMediaPerTurn)
   }
 
@@ -1850,6 +1896,14 @@ export class GroupChatHandler {
     return entry.elements
   }
 
+  private consumePendingNtPtt(key: string, nowMs = Date.now()): NTPttMetadata[] {
+    const entry = this.pendingNtPttByMsgId.get(key)
+    if (!entry) return []
+    this.pendingNtPttByMsgId.delete(key)
+    if (nowMs - entry.at > PENDING_NT_FORWARD_TTL_MS) return []
+    return entry.items
+  }
+
   private findBotForNTQQChannel(channelId: string, senderUin: string): Bot | undefined {
     if (!this.ctx.bots) return undefined
     let bestCandidate: Bot | undefined
@@ -1913,7 +1967,8 @@ export class GroupChatHandler {
     if (this.isDisposed || !this.runtime.config.chat.enabled) return
 
     const forwardElements = extractNTMultiForwardNodes(rawMessage.elements)
-    if (forwardElements.length === 0) return
+    const pttMetadata = extractNTPttMetadata(rawMessage.elements)
+    if (forwardElements.length === 0 && pttMetadata.length === 0) return
 
     const senderUin = String(rawMessage.senderUin ?? '').trim()
     if (!senderUin) return
@@ -1934,6 +1989,17 @@ export class GroupChatHandler {
       (String(rawMessage.msgId ?? '').trim() || undefined)
     const msgKey = messageId ? `${bot.sid}|${messageId}` : undefined
     const nowMs = Date.now()
+
+    if (pttMetadata.length > 0 && msgKey) {
+      setBoundedMapEntry(
+        this.pendingNtPttByMsgId,
+        msgKey,
+        { items: pttMetadata, at: nowMs },
+        MAX_TRACKED_NT_FORWARD_IDS,
+      )
+    }
+
+    if (forwardElements.length === 0) return
 
     // Mixed message (contains text/reply/image/ark alongside multiForwardMsgElement):
     // `plugin-nt-protocol` WILL dispatch `bot/session` + `bot/message`, just missing the forward node.

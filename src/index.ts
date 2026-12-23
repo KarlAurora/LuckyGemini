@@ -568,6 +568,10 @@ export function apply(
     mediaStager.setHttp(httpCtx.http)
     httpCtx.effect(() => () => mediaStager.setHttp(undefined))
   })
+  ctx.inject(['ffmpeg'], (ffmpegCtx) => {
+    mediaStager.setFfmpegPlugin(ffmpegCtx.ffmpeg)
+    ffmpegCtx.effect(() => () => mediaStager.setFfmpegPlugin(undefined))
+  })
   const bilibiliCache =
     options.bilibiliCache ??
     new BilibiliVideoCache({

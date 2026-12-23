@@ -12,6 +12,7 @@ import {
 } from '../media/bilibili.js'
 import type {
   IncomingMediaRef,
+  MediaKind,
   MediaStager,
   ResolvedFileResult,
   StagedMediaBundle,
@@ -30,7 +31,9 @@ import {
   assembleChatPrompt,
   type PromptCapabilities,
   type PromptMessageRef,
+  type PromptVoiceTranscript,
 } from '../prompt/assembler.js'
+import { unwrapOneBotPayload } from '../utils/collections.js'
 import { BYTES_PER_MB, MS_PER_MINUTE } from '../utils/math.js'
 import { formatErrorMessage } from '../utils/text.js'
 import type { ResolvedWorkspaceConfig } from '../workspace/config.js'
@@ -82,6 +85,8 @@ const GLOBAL_PROMOTION_IMPORTANCE = 9
 const LOCAL_STAGED_PROMOTION_IMPORTANCE = 8
 const ERROR_PREVIEW_MAX_CHARS = 140
 const DIRECT_STICKER_QUEUE_DELAY_MS = 500
+const VOICE_TO_TEXT_TIMEOUT_MS = 8_000
+const MAX_FALLBACK_VOICE_TRANSCRIPTS = 3
 const BILIBILI_OR_VIDEO_CUE_REGEX =
   /bilibili\.com|b23\.tv|bili2233\.cn|b22\.top|\bBV[0-9A-Za-z]{10}\b|\bav\d{4,}\b|b站|哔哩|视频|up主|番剧|分p|小程序|QQ小程序|分享卡片|\[卡片:|链接|刚才那个|上面那个|这个片/i
 
@@ -176,32 +181,125 @@ export function createSkippedScanOutcome(
   }
 }
 
+function normalizeResolvedFilePayload(raw: unknown): ResolvedFileResult | undefined {
+  const payload = unwrapOneBotPayload(raw)
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined
+  const record = payload as Record<string, unknown>
+  const url = typeof record.url === 'string' && record.url.trim() ? record.url.trim() : undefined
+  const file = typeof record.file === 'string' && record.file.trim() ? record.file.trim() : undefined
+  const path = typeof record.path === 'string' && record.path.trim() ? record.path.trim() : undefined
+  const base64 =
+    typeof record.base64 === 'string' && record.base64.trim() ? record.base64.trim() : undefined
+  if (!url && !file && !path && !base64) return undefined
+  return { url, file, path, base64 }
+}
+
 /**
- * Builds an internal OneBot file-ID resolver (`getImage` -> `getFile`) for `MediaStager`.
+ * Builds an internal OneBot file-ID resolver (`getRecord` for audio, `getImage` for images,
+ * falling back to `getFile`) for `MediaStager`.
  */
 export function buildMediaResolveFileId(
   bot: Session['bot'],
-): ((fileId: string) => Promise<ResolvedFileResult | undefined>) | undefined {
+): ((fileId: string, kind?: MediaKind) => Promise<ResolvedFileResult | undefined>) | undefined {
   const internal = getQQInternal(bot)
-  if (!internal || (!internal.getImage && !internal.getFile)) return undefined
+  if (!internal || (!internal.getImage && !internal.getFile && !internal.getRecord)) return undefined
 
-  return async (fileId: string) => {
-    if (internal.getImage) {
-      const imageResult = await internal.getImage({ file: fileId }).catch(() => undefined)
-      if (imageResult && (imageResult.file || imageResult.path || imageResult.url || imageResult.base64)) {
-        return imageResult
+  return async (fileId: string, kind?: MediaKind) => {
+    if (kind === 'audio' && internal.getRecord) {
+      for (const outFormat of ['mp3', 'wav'] as const) {
+        const recordResult = normalizeResolvedFilePayload(
+          await internal.getRecord({ file: fileId, out_format: outFormat }).catch(() => undefined),
+        )
+        if (recordResult) return recordResult
       }
     }
+    if (kind !== 'audio' && internal.getImage) {
+      const imageResult = normalizeResolvedFilePayload(
+        await internal.getImage({ file: fileId }).catch(() => undefined),
+      )
+      if (imageResult) return imageResult
+    }
     if (internal.getFile) {
-      const fileResult = await internal
-        .getFile({ file_id: fileId, file: fileId })
-        .catch(() => undefined)
-      if (fileResult && (fileResult.file || fileResult.path || fileResult.url || fileResult.base64)) {
-        return fileResult
-      }
+      const fileResult = normalizeResolvedFilePayload(
+        await internal.getFile({ file_id: fileId, file: fileId }).catch(() => undefined),
+      )
+      if (fileResult) return fileResult
     }
     return undefined
   }
+}
+
+async function resolveVoiceMsgToTextWithTimeout(
+  voiceMsgToText: (params?: Record<string, unknown>) => Promise<unknown>,
+  messageId: string,
+  timeoutMs = VOICE_TO_TEXT_TIMEOUT_MS,
+): Promise<string | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const raw = await Promise.race([
+      voiceMsgToText({ message_id: messageId }),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+    const payload = unwrapOneBotPayload(raw)
+    if (typeof payload === 'string') return payload.trim() || undefined
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const text = (payload as Record<string, unknown>).text
+      if (typeof text === 'string' && text.trim()) return text.trim()
+    }
+    return undefined
+  } catch {
+    return undefined
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+async function resolveFallbackVoiceTranscripts(params: {
+  bot: Session['bot']
+  audioRefs: IncomingMediaRef[]
+  onWarn?: (message: string) => void
+}): Promise<PromptVoiceTranscript[]> {
+  if (params.audioRefs.length === 0) return []
+  const internal = getQQInternal(params.bot)
+  const voiceMsgToText =
+    typeof internal?.voiceMsgToText === 'function'
+      ? internal.voiceMsgToText.bind(internal)
+      : undefined
+  const transcripts: PromptVoiceTranscript[] = []
+  const seenMessageIds = new Set<string>()
+
+  for (const audioRef of params.audioRefs) {
+    if (transcripts.length >= MAX_FALLBACK_VOICE_TRANSCRIPTS) break
+    if (audioRef.transcript?.trim()) {
+      transcripts.push({
+        source: audioRef.source,
+        label: audioRef.label,
+        text: audioRef.transcript.trim(),
+      })
+      continue
+    }
+    if (!voiceMsgToText || !audioRef.sourceMessageId) continue
+    if (seenMessageIds.has(audioRef.sourceMessageId)) continue
+    seenMessageIds.add(audioRef.sourceMessageId)
+
+    const text = await resolveVoiceMsgToTextWithTimeout(voiceMsgToText, audioRef.sourceMessageId)
+    if (text) {
+      transcripts.push({
+        source: audioRef.source,
+        label: audioRef.label,
+        text,
+      })
+    } else {
+      params.onWarn?.(
+        `Fallback voiceMsgToText returned no transcript for message ${audioRef.sourceMessageId}`,
+      )
+    }
+  }
+
+  return transcripts
 }
 
 function hasBilibiliOrVideoCue(params: {
@@ -420,7 +518,7 @@ async function stageRichTurnMedia(params: {
   nowMs: number
   shouldSelectBilibili?: boolean
   richLogLabel?: string
-}): Promise<StagedMediaBundle | undefined> {
+}): Promise<{ stagedMedia?: StagedMediaBundle; voiceTranscripts: PromptVoiceTranscript[] }> {
   const bilibiliVideos =
     params.shouldSelectBilibili === false
       ? []
@@ -446,18 +544,33 @@ async function stageRichTurnMedia(params: {
     onWarn: (message) => params.deps.ctx.logger('lucky-gemini').warn(message),
   })
 
+  // Fall back to QQ native `voiceMsgToText` (or inline transcript) ONLY for voice messages that
+  // could not be staged as playable audio (e.g. multimodal disabled or SILK without ffmpeg plugin).
+  const fallbackAudioRefs =
+    !params.deps.runtime.config.agy.enableMultimodal || !params.deps.mediaStager
+      ? params.mediaRefs.filter((mediaRef) => mediaRef.kind === 'audio')
+      : (stagedMedia?.unplayableAudioRefs ?? [])
+  const voiceTranscripts = await resolveFallbackVoiceTranscripts({
+    bot: params.bot,
+    audioRefs: fallbackAudioRefs,
+    onWarn: (message) => params.deps.ctx.logger('lucky-gemini').warn(message),
+  })
+
   if (
     params.richLogLabel &&
-    (params.mediaRefs.length > 0 || bilibiliVideos.length > 0 || params.forwardTranscript)
+    (params.mediaRefs.length > 0 ||
+      bilibiliVideos.length > 0 ||
+      voiceTranscripts.length > 0 ||
+      params.forwardTranscript)
   ) {
     params.deps.ctx
       .logger('lucky-gemini')
       .info(
-        `Rich input (${params.richLogLabel}) -> forward=${params.forwardTranscript ? 'yes' : 'no'}, mediaDetected=${params.mediaRefs.length}, biliVideos=${bilibiliVideos.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}`,
+        `Rich input (${params.richLogLabel}) -> forward=${params.forwardTranscript ? 'yes' : 'no'}, mediaDetected=${params.mediaRefs.length}, biliVideos=${bilibiliVideos.length}, stagedForAgy=${stagedMedia?.files.length ?? 0}, voiceTranscripts=${voiceTranscripts.length}`,
       )
   }
 
-  return stagedMedia
+  return { stagedMedia, voiceTranscripts }
 }
 
 /**
@@ -631,6 +744,7 @@ interface PreparedTurnContext {
   lore?: LoreScanOutput
   recalledMemories: MemoryRecallResult
   stagedMedia?: StagedMediaBundle
+  voiceTranscripts: PromptVoiceTranscript[]
   supportsNativeFace: boolean
   stickerCatalog: string
   effectiveAffect?: EffectiveAffectView
@@ -680,7 +794,7 @@ async function prepareTurnContext(params: {
     nowMs: params.nowMs,
   })
 
-  const stagedMedia = await stageRichTurnMedia({
+  const { stagedMedia, voiceTranscripts } = await stageRichTurnMedia({
     deps: params.deps,
     scopeId: params.scopeId,
     scopeBilibili: params.scopeCfg.bilibili,
@@ -717,6 +831,7 @@ async function prepareTurnContext(params: {
       lore,
       recalledMemories,
       stagedMedia,
+      voiceTranscripts,
       supportsNativeFace,
       stickerCatalog,
       effectiveAffect,
@@ -922,6 +1037,7 @@ export async function executeLurkScanTurn(
         },
         affect: turnContext.effectiveAffect,
         stagedMedia: turnContext.stagedMedia?.files,
+        voiceTranscripts: turnContext.voiceTranscripts,
         forwardTranscript,
         capabilities: buildPromptCapabilities({
           agyConfig: deps.runtime.config.agy,
@@ -1140,6 +1256,7 @@ export async function executeActiveScanTurn(
         },
         affect: turnContext.effectiveAffect,
         stagedMedia: turnContext.stagedMedia?.files,
+        voiceTranscripts: turnContext.voiceTranscripts,
         forwardTranscript,
         capabilities: buildPromptCapabilities({
           agyConfig: deps.runtime.config.agy,
@@ -1473,6 +1590,7 @@ export async function executeDirectReplyTurn(
       },
       affect: turnContext.effectiveAffect,
       stagedMedia: turnContext.stagedMedia?.files,
+      voiceTranscripts: turnContext.voiceTranscripts,
       forwardTranscript: params.forwardTranscript,
       capabilities: buildPromptCapabilities({
         agyConfig: deps.runtime.config.agy,

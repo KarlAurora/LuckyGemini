@@ -313,7 +313,7 @@ export const Config: Schema<Config> = Schema.object({
     maxConcurrency: Schema.natural().min(1).max(16).default(DEFAULT_AGY_MAX_CONCURRENCY).description('最大并发 agy-cli 进程数'),
     extraArgs: Schema.array(Schema.string()).default([]).description('传递给 agy-cli 的额外参数'),
     enableWebSearch: Schema.boolean().default(true).description('启用原生联网搜索能力（允许模型按需调用 agy-cli 内置 search_web / read_url_content）'),
-    enableMultimodal: Schema.boolean().default(true).description('启用原生多模态能力（自动暂存图片/表情包/音视频并挂载给 agy-cli 直接识图理解）'),
+    enableMultimodal: Schema.boolean().default(true).description('启用原生多模态能力（自动暂存图片/表情包/QQ 语音自动转码与音视频，挂载给 agy-cli 直接识图听语音）'),
     maxMediaPerTurn: Schema.natural().min(1).max(12).default(6).description('单次对话最多挂载给模型的多模态附件数量'),
     maxMediaSizeMb: Schema.natural().min(1).max(50).default(10).description('单个附件大小上限（MB）'),
     denyDangerousTools: Schema.boolean().default(true).description('安全锁：群聊对话时禁止模型执行主机命令与写入文件（强烈建议开启）'),

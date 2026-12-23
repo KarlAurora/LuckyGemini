@@ -4,7 +4,7 @@ import { copyFile, link, mkdir, readdir, readFile, realpath, rm, stat, writeFile
 import { isIP } from 'node:net'
 import { extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Http } from '@luckylillia/plugin-sdk'
+import type { FFmpegAPI, Http } from '@luckylillia/plugin-sdk'
 import { BYTES_PER_KB, BYTES_PER_MB, MS_PER_MINUTE } from '../utils/math.js'
 import { formatErrorMessage, readStreamBytesBounded } from '../utils/text.js'
 import {
@@ -15,6 +15,13 @@ import {
   resetAnimatedFfmpegProbeCache,
   type AnimatedImageProcessor,
 } from './animated-image.js'
+import {
+  defaultAudioProcessor,
+  formatAudioMetadataSummary,
+  inspectAudioBytes,
+  sniffAudioMagic,
+  type AudioProcessor,
+} from './audio.js'
 
 const MEDIA_CACHE_SUBDIR = 'media-cache'
 const DEFAULT_MAX_STAGED_FILES = 6
@@ -44,8 +51,24 @@ const MIME_TO_EXT: Record<string, string> = {
   'image/gif': '.gif',
   'image/webp': '.webp',
   'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
   'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/m4a': '.m4a',
+  'audio/aac': '.aac',
+  'audio/x-aac': '.aac',
   'audio/ogg': '.ogg',
+  'audio/opus': '.opus',
+  'audio/flac': '.flac',
+  'audio/x-flac': '.flac',
+  'audio/silk': '.silk',
+  'audio/x-silk': '.silk',
+  'audio/amr': '.amr',
+  'audio/amr-wb': '.amr',
+  'audio/webm': '.webm',
   'video/mp4': '.mp4',
   'application/pdf': '.pdf',
 }
@@ -70,12 +93,18 @@ export interface IncomingMediaRef {
   /** Raw bytes (e.g. from ctx.ai ChatPart) */
   data?: Uint8Array | ArrayBuffer
   mime?: string
-  /** Optional QQ file identifier for `bot.internal.getImage` / `getFile` fallback */
+  /** Optional QQ file identifier for `bot.internal.getImage` / `getRecord` / `getFile` fallback */
   fileId?: string
   /** Human label / sticker summary / original filename */
   label?: string
   /** Optional source context (e.g. sender inside merged forward) */
   source?: string
+  /** Optional audio/video duration in seconds */
+  durationSec?: number
+  /** Optional originating message ID (used for QQ native `voiceMsgToText` fallback) */
+  sourceMessageId?: string
+  /** Optional pre-populated speech-to-text transcript */
+  transcript?: string
 }
 
 /** Locally staged media file exposed to `agy-cli` inside a per-turn directory. */
@@ -99,10 +128,12 @@ export type TrustedLocalMediaFile = StagedMediaFile
 export interface StagedMediaBundle {
   dir?: string
   files: StagedMediaFile[]
+  /** Audio refs that could not be downloaded or decoded into an `agy-cli`-readable format */
+  unplayableAudioRefs?: IncomingMediaRef[]
   cleanup: () => Promise<void>
 }
 
-/** Platform file lookup result returned by `bot.internal.getImage` / `getFile`. */
+/** Platform file lookup result returned by `bot.internal.getImage` / `getRecord` / `getFile`. */
 export interface ResolvedFileResult {
   url?: string
   file?: string
@@ -113,6 +144,7 @@ export interface ResolvedFileResult {
 interface FetchedMediaBytes {
   bytes: Uint8Array
   mime?: string
+  fromFileId?: boolean
 }
 
 function matchesMagicBytes(bytes: Uint8Array, ...signature: number[]): boolean {
@@ -127,6 +159,7 @@ export function sniffMimeAndExt(
   bytes: Uint8Array,
   hintMime?: string,
   hintName?: string,
+  kind?: MediaKind,
 ): { mime: string; ext: string } {
   if (matchesMagicBytes(bytes, 0x89, 0x50, 0x4e, 0x47)) return { mime: 'image/png', ext: '.png' }
   if (matchesMagicBytes(bytes, 0xff, 0xd8, 0xff)) return { mime: 'image/jpeg', ext: '.jpg' }
@@ -143,20 +176,16 @@ export function sniffMimeAndExt(
   }
   if (matchesMagicBytes(bytes, 0x42, 0x4d)) return { mime: 'image/bmp', ext: '.bmp' }
   if (matchesMagicBytes(bytes, 0x25, 0x50, 0x44, 0x46)) return { mime: 'application/pdf', ext: '.pdf' }
-  if (matchesMagicBytes(bytes, 0x49, 0x44, 0x33) || matchesMagicBytes(bytes, 0xff, 0xfb)) {
-    return { mime: 'audio/mpeg', ext: '.mp3' }
+
+  const preferAudioForAmbiguousContainers =
+    kind === 'audio' ||
+    Boolean(hintMime?.split(';')[0].trim().toLowerCase().startsWith('audio/')) ||
+    Boolean(hintName?.split('?')[0].toLowerCase().endsWith('.m4a'))
+  const audioMagic = sniffAudioMagic(bytes, { preferAudioForAmbiguousContainers })
+  if (audioMagic) {
+    return { mime: audioMagic.mime, ext: audioMagic.ext }
   }
-  if (
-    bytes.length >= 12 &&
-    matchesMagicBytes(bytes, 0x52, 0x49, 0x46, 0x46) &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x41 &&
-    bytes[10] === 0x56 &&
-    bytes[11] === 0x45
-  ) {
-    return { mime: 'audio/wav', ext: '.wav' }
-  }
-  if (matchesMagicBytes(bytes, 0x4f, 0x67, 0x67, 0x53)) return { mime: 'audio/ogg', ext: '.ogg' }
+
   if (bytes.length >= 8 && bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70) {
     return { mime: 'video/mp4', ext: '.mp4' }
   }
@@ -442,7 +471,9 @@ export class MediaStager {
   private readonly maxAnimatedFrames: number
   private readonly longAnimationThresholdMs: number
   private readonly animatedImageProcessor: AnimatedImageProcessor
+  private readonly audioProcessor: AudioProcessor
   private ffmpegPath: string
+  private ffmpegPlugin?: FFmpegAPI
   private http?: Http
 
   constructor(
@@ -451,18 +482,22 @@ export class MediaStager {
     options: {
       allowedLocalRoots?: string[]
       ffmpegPath?: string
+      ffmpegPlugin?: FFmpegAPI
       maxAnimatedFrames?: number
       longAnimationThresholdMs?: number
       animatedImageProcessor?: AnimatedImageProcessor
+      audioProcessor?: AudioProcessor
     } = {},
   ) {
     this.http = http
     this.allowedLocalRoots = options.allowedLocalRoots
     this.ffmpegPath = options.ffmpegPath?.trim() || 'ffmpeg'
+    this.ffmpegPlugin = options.ffmpegPlugin
     this.maxAnimatedFrames = options.maxAnimatedFrames ?? DEFAULT_ANIMATED_MAX_FRAMES
     this.longAnimationThresholdMs =
       options.longAnimationThresholdMs ?? DEFAULT_LONG_ANIMATION_THRESHOLD_MS
     this.animatedImageProcessor = options.animatedImageProcessor ?? defaultAnimatedImageProcessor
+    this.audioProcessor = options.audioProcessor ?? defaultAudioProcessor
     this.cacheDirResolver =
       typeof baseDir === 'function'
         ? async () => join(await baseDir(), MEDIA_CACHE_SUBDIR)
@@ -470,7 +505,7 @@ export class MediaStager {
   }
 
   /**
-   * Updates the `ffmpeg` binary path used for animated image keyframe extraction and MP4 conversion.
+   * Updates the `ffmpeg` binary path used for animated image keyframe extraction and audio transcoding.
    */
   setFfmpegPath(ffmpegPath?: string): void {
     const normalized = ffmpegPath?.trim() || 'ffmpeg'
@@ -478,6 +513,14 @@ export class MediaStager {
       this.ffmpegPath = normalized
       resetAnimatedFfmpegProbeCache()
     }
+  }
+
+  /**
+   * Attaches or detaches the optional LLBot native `ctx.ffmpeg` (`@luckylillia-dev/plugin-ffmpeg`)
+   * service used for zero-CLI QQ SILK v3 & AMR audio transcoding.
+   */
+  setFfmpegPlugin(ffmpegPlugin?: FFmpegAPI): void {
+    this.ffmpegPlugin = ffmpegPlugin
   }
 
   /**
@@ -500,7 +543,10 @@ export class MediaStager {
       expandAnimatedImages?: boolean
       /** Maximum adaptive keyframes extracted per animated image (default 16). */
       maxAnimatedFrames?: number
-      resolveFileId?: (fileId: string) => Promise<ResolvedFileResult | undefined>
+      resolveFileId?: (
+        fileId: string,
+        kind?: MediaKind,
+      ) => Promise<ResolvedFileResult | undefined>
       onWarn?: (message: string) => void
     } = {},
   ): Promise<StagedMediaBundle> {
@@ -521,6 +567,7 @@ export class MediaStager {
 
     const files: StagedMediaFile[] = []
     const stagedSlots: Array<StagedMediaFile | undefined> = new Array(candidates.length)
+    const unplayableAudioSlots: Array<IncomingMediaRef | undefined> = new Array(candidates.length)
     let nextCandidateIndex = 0
 
     const worker = async () => {
@@ -530,6 +577,9 @@ export class MediaStager {
         try {
           const fetched = await this.fetchBytes(mediaRef, maxBytes, options.resolveFileId)
           if (!fetched || fetched.bytes.byteLength === 0 || fetched.bytes.byteLength > maxBytes) {
+            if (mediaRef.kind === 'audio') {
+              unplayableAudioSlots[index] = mediaRef
+            }
             options.onWarn?.(
               `Skipped media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): unable to download or exceeds size limit`,
             )
@@ -539,6 +589,7 @@ export class MediaStager {
             fetched.bytes,
             fetched.mime ?? mediaRef.mime,
             mediaRef.url ?? mediaRef.label,
+            mediaRef.kind,
           )
           const baseName = `${mediaRef.kind}_${index + 1}`
           const filename = `${baseName}${ext}`
@@ -552,6 +603,123 @@ export class MediaStager {
             sizeBytes: fetched.bytes.byteLength,
             label: mediaRef.label,
             source: mediaRef.source,
+          }
+
+          if (mediaRef.kind === 'audio') {
+            const audioInfo = inspectAudioBytes(
+              fetched.bytes,
+              fetched.mime ?? mediaRef.mime,
+              mediaRef.url ?? mediaRef.label,
+            )
+            if (audioInfo.agySupported) {
+              stagedFile.metadataSummary = formatAudioMetadataSummary({
+                sourceFormat: audioInfo.format,
+                durationSec: mediaRef.durationSec,
+                label: mediaRef.label,
+                wasTranscoded: false,
+              })
+            } else {
+              let resolvedPlayable = false
+              const converted = await this.audioProcessor({
+                sourcePath: localPath,
+                turnDir,
+                baseName,
+                info: audioInfo,
+                durationSec: mediaRef.durationSec,
+                label: mediaRef.label,
+                maxBytes,
+                ffmpegPlugin: this.ffmpegPlugin,
+                ffmpegPath: this.ffmpegPath,
+                onWarn: options.onWarn,
+              })
+              if (converted) {
+                await rm(localPath, { force: true }).catch(() => {})
+                stagedFile = {
+                  kind: mediaRef.kind,
+                  localPath: converted.outputPath,
+                  mime: converted.mime,
+                  sizeBytes: converted.sizeBytes,
+                  label: mediaRef.label,
+                  source: mediaRef.source,
+                  metadataSummary: converted.metadataSummary,
+                }
+                resolvedPlayable = true
+              } else if (!fetched.fromFileId && mediaRef.fileId && options.resolveFileId) {
+                // Retry via adapter `getRecord` (which can decode SILK/AMR on the LLBot side).
+                const adapterFetched = await this.resolveFromFileId(
+                  mediaRef,
+                  maxBytes,
+                  options.resolveFileId,
+                )
+                if (
+                  adapterFetched &&
+                  adapterFetched.bytes.byteLength > 0 &&
+                  adapterFetched.bytes.byteLength <= maxBytes
+                ) {
+                  const adapterAudioInfo = inspectAudioBytes(
+                    adapterFetched.bytes,
+                    adapterFetched.mime ?? mediaRef.mime,
+                    mediaRef.fileId,
+                  )
+                  if (adapterAudioInfo.agySupported) {
+                    const adapterPath = join(turnDir, `${baseName}_record${adapterAudioInfo.ext}`)
+                    await writeFile(adapterPath, adapterFetched.bytes)
+                    await rm(localPath, { force: true }).catch(() => {})
+                    stagedFile = {
+                      kind: mediaRef.kind,
+                      localPath: adapterPath,
+                      mime: adapterAudioInfo.mime,
+                      sizeBytes: adapterFetched.bytes.byteLength,
+                      label: mediaRef.label,
+                      source: mediaRef.source,
+                      metadataSummary: formatAudioMetadataSummary({
+                        sourceFormat: audioInfo.format,
+                        targetFormat: adapterAudioInfo.format === 'wav' ? 'wav' : 'mp3',
+                        durationSec: mediaRef.durationSec,
+                        label: mediaRef.label,
+                        wasTranscoded: true,
+                      }),
+                    }
+                    resolvedPlayable = true
+                  }
+                }
+              }
+
+              if (!resolvedPlayable) {
+                // Never hand unreadable `.silk` / `.amr` / `.bin` voice payloads to agy-cli.
+                await rm(localPath, { force: true }).catch(() => {})
+                unplayableAudioSlots[index] = mediaRef
+                continue
+              }
+            }
+          } else if (mediaRef.kind === 'file') {
+            const audioMagic = sniffAudioMagic(fetched.bytes)
+            if (audioMagic && !audioMagic.agySupported) {
+              const converted = await this.audioProcessor({
+                sourcePath: localPath,
+                turnDir,
+                baseName,
+                info: audioMagic,
+                durationSec: mediaRef.durationSec,
+                label: mediaRef.label,
+                maxBytes,
+                ffmpegPlugin: this.ffmpegPlugin,
+                ffmpegPath: this.ffmpegPath,
+                onWarn: options.onWarn,
+              })
+              if (converted) {
+                await rm(localPath, { force: true }).catch(() => {})
+                stagedFile = {
+                  kind: 'audio',
+                  localPath: converted.outputPath,
+                  mime: converted.mime,
+                  sizeBytes: converted.sizeBytes,
+                  label: mediaRef.label,
+                  source: mediaRef.source,
+                  metadataSummary: converted.metadataSummary,
+                }
+              }
+            }
           }
 
           if (
@@ -596,6 +764,9 @@ export class MediaStager {
 
           stagedSlots[index] = stagedFile
         } catch (error) {
+          if (mediaRef.kind === 'audio') {
+            unplayableAudioSlots[index] = mediaRef
+          }
           options.onWarn?.(
             `Failed staging media [${mediaRef.kind}] (${mediaRef.source ?? mediaRef.label ?? 'unknown'}): ${formatErrorMessage(error)}`,
           )
@@ -612,6 +783,9 @@ export class MediaStager {
     for (const stagedFile of stagedSlots) {
       if (stagedFile) files.push(stagedFile)
     }
+    const unplayableAudioRefs = unplayableAudioSlots.filter(
+      (item): item is IncomingMediaRef => item !== undefined,
+    )
 
     // Zero-copy hardlink trusted local cached files (e.g. cached Bilibili videos) into turnDir
     // so agy-cli only receives sandboxed access to this turn's selected files.
@@ -640,12 +814,17 @@ export class MediaStager {
 
     if (files.length === 0) {
       await rm(turnDir, { recursive: true, force: true }).catch(() => {})
-      return { files: [], cleanup: async () => {} }
+      return {
+        files: [],
+        ...(unplayableAudioRefs.length > 0 ? { unplayableAudioRefs } : {}),
+        cleanup: async () => {},
+      }
     }
 
     return {
       dir: turnDir,
       files,
+      ...(unplayableAudioRefs.length > 0 ? { unplayableAudioRefs } : {}),
       cleanup: async () => {
         await rm(turnDir, { recursive: true, force: true }).catch(() => {})
       },
@@ -777,14 +956,17 @@ export class MediaStager {
   private async resolveFromFileId(
     mediaRef: IncomingMediaRef,
     maxBytes: number,
-    resolveFileId: (fileId: string) => Promise<ResolvedFileResult | undefined>,
+    resolveFileId: (
+      fileId: string,
+      kind?: MediaKind,
+    ) => Promise<ResolvedFileResult | undefined>,
   ): Promise<FetchedMediaBytes | undefined> {
-    const resolved = await resolveFileId(mediaRef.fileId!).catch(() => undefined)
+    const resolved = await resolveFileId(mediaRef.fileId!, mediaRef.kind).catch(() => undefined)
     if (!resolved) return undefined
 
     if (resolved.base64) {
       const decoded = decodeBase64Payload(resolved.base64, maxBytes, mediaRef.mime)
-      if (decoded) return decoded
+      if (decoded) return { ...decoded, fromFileId: true }
     }
 
     const localCandidates = [resolved.path, resolved.file].filter(
@@ -798,13 +980,18 @@ export class MediaStager {
         mediaRef.mime,
         { canReadLocalPath: true },
       )
-      if (fetched) return fetched
+      if (fetched) return { ...fetched, fromFileId: true }
     }
 
     if (typeof resolved.url === 'string' && resolved.url.trim().length > 0) {
-      return this.tryFetchFromLocation(resolved.url, maxBytes, mediaRef.kind, mediaRef.mime, {
-        canReadLocalPath: false,
-      })
+      const fetched = await this.tryFetchFromLocation(
+        resolved.url,
+        maxBytes,
+        mediaRef.kind,
+        mediaRef.mime,
+        { canReadLocalPath: false },
+      )
+      if (fetched) return { ...fetched, fromFileId: true }
     }
     return undefined
   }
@@ -812,7 +999,10 @@ export class MediaStager {
   private async fetchBytes(
     mediaRef: IncomingMediaRef,
     maxBytes: number,
-    resolveFileId?: (fileId: string) => Promise<ResolvedFileResult | undefined>,
+    resolveFileId?: (
+      fileId: string,
+      kind?: MediaKind,
+    ) => Promise<ResolvedFileResult | undefined>,
   ): Promise<FetchedMediaBytes | undefined> {
     if (mediaRef.data) {
       const bytes = mediaRef.data instanceof Uint8Array ? mediaRef.data : new Uint8Array(mediaRef.data)

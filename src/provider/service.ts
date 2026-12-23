@@ -34,6 +34,20 @@ import type { WorkspaceConfigManager } from '../workspace/config.js'
 const DEFAULT_SERVICE_NAME = 'agy-cli'
 const DEFAULT_PROVIDER_OWNER = 'antigravity-cli'
 const IMAGE_ATTACHMENT_FALLBACK_TEXT = '图片附件'
+const AUDIO_ATTACHMENT_FALLBACK_TEXT = '音频附件'
+
+const AUDIO_FORMAT_TO_MIME: Record<string, string> = {
+  mp3: 'audio/mpeg',
+  mpeg: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  aac: 'audio/aac',
+  ogg: 'audio/ogg',
+  opus: 'audio/opus',
+  flac: 'audio/flac',
+  silk: 'audio/silk',
+  amr: 'audio/amr',
+}
 
 /**
  * Options accepted by `ctx.ai.resolvePersonaContext()` so downstream LLBot plugins
@@ -146,17 +160,81 @@ export class AgyAiProviderService extends Service implements AiProvider {
     const refs: IncomingMediaRef[] = []
     for (const message of input) {
       if (typeof message.content === 'string') continue
-      for (const part of message.content) {
-        if (part.type !== 'image') continue
-        if ('url' in part) {
-          refs.push({ kind: 'image', url: part.url, label: IMAGE_ATTACHMENT_FALLBACK_TEXT })
-        } else {
-          refs.push({
-            kind: 'image',
-            data: part.data,
-            mime: part.mime,
-            label: IMAGE_ATTACHMENT_FALLBACK_TEXT,
-          })
+      for (const rawPart of message.content) {
+        const part = rawPart as unknown as Record<string, unknown>
+        const partType = typeof part.type === 'string' ? part.type : ''
+
+        if (partType === 'image') {
+          if (typeof part.url === 'string' && part.url.trim()) {
+            refs.push({ kind: 'image', url: part.url.trim(), label: IMAGE_ATTACHMENT_FALLBACK_TEXT })
+          } else if (part.data instanceof Uint8Array || part.data instanceof ArrayBuffer) {
+            refs.push({
+              kind: 'image',
+              data: part.data,
+              mime: typeof part.mime === 'string' ? part.mime : undefined,
+              label: IMAGE_ATTACHMENT_FALLBACK_TEXT,
+            })
+          }
+          continue
+        }
+
+        if (partType === 'image_url') {
+          const imageUrl = part.image_url
+          const resolvedUrl =
+            typeof imageUrl === 'string'
+              ? imageUrl.trim()
+              : imageUrl &&
+                  typeof imageUrl === 'object' &&
+                  typeof (imageUrl as Record<string, unknown>).url === 'string'
+                ? String((imageUrl as Record<string, unknown>).url).trim()
+                : typeof part.url === 'string'
+                  ? part.url.trim()
+                  : ''
+          if (resolvedUrl) {
+            refs.push({ kind: 'image', url: resolvedUrl, label: IMAGE_ATTACHMENT_FALLBACK_TEXT })
+          }
+          continue
+        }
+
+        if (partType === 'audio') {
+          if (typeof part.url === 'string' && part.url.trim()) {
+            refs.push({
+              kind: 'audio',
+              url: part.url.trim(),
+              mime: typeof part.mime === 'string' ? part.mime : undefined,
+              label: AUDIO_ATTACHMENT_FALLBACK_TEXT,
+            })
+          } else if (part.data instanceof Uint8Array || part.data instanceof ArrayBuffer) {
+            refs.push({
+              kind: 'audio',
+              data: part.data,
+              mime: typeof part.mime === 'string' ? part.mime : undefined,
+              label: AUDIO_ATTACHMENT_FALLBACK_TEXT,
+            })
+          }
+          continue
+        }
+
+        if (partType === 'input_audio') {
+          const inputAudio =
+            part.input_audio && typeof part.input_audio === 'object'
+              ? (part.input_audio as Record<string, unknown>)
+              : undefined
+          const rawData = typeof inputAudio?.data === 'string' ? inputAudio.data.trim() : ''
+          const rawFormat =
+            typeof inputAudio?.format === 'string' ? inputAudio.format.trim().toLowerCase() : ''
+          if (rawData) {
+            const url =
+              rawData.startsWith('data:') || rawData.startsWith('base64://')
+                ? rawData
+                : `base64://${rawData}`
+            refs.push({
+              kind: 'audio',
+              url,
+              mime: AUDIO_FORMAT_TO_MIME[rawFormat],
+              label: AUDIO_ATTACHMENT_FALLBACK_TEXT,
+            })
+          }
         }
       }
     }
@@ -210,7 +288,7 @@ export class AgyAiProviderService extends Service implements AiProvider {
           return `${index + 1}. [${file.kind}]${detail} \`${file.localPath}\``
         })
         .join('\n')
-      prompt = `${prompt}\n\n[本地暂存的媒体附件，请调用 read_file 或 view_file 查看后作答]\n${attachmentHint}`
+      prompt = `${prompt}\n\n[本地暂存的媒体附件，请调用 read_file 或 view_file 查看/聆听后作答]\n${attachmentHint}`
     }
 
     const model =

@@ -97,6 +97,13 @@ export interface PromptPresenceContext {
   participants?: Array<{ userId: string; userName: string; userNick?: string; groupNick?: string }>
 }
 
+/** Fallback speech-to-text transcript attached when an incoming voice message cannot be staged as playable audio. */
+export interface PromptVoiceTranscript {
+  source?: string
+  label?: string
+  text: string
+}
+
 /** Full input context required to assemble a layered chat prompt. */
 export interface PromptAssemblyInput {
   persona: PersonaConfig
@@ -121,6 +128,8 @@ export interface PromptAssemblyInput {
   affect?: EffectiveAffectView
   /** Locally staged images / stickers / audio / video for native agy-cli `view_file` inspection */
   stagedMedia?: StagedMediaFile[]
+  /** Fallback voice-to-text transcripts when audio files cannot be decoded directly */
+  voiceTranscripts?: PromptVoiceTranscript[]
   /** Unpacked merged forward chat transcript, if any recent/trigger message included one */
   forwardTranscript?: string
   /** Enabled native tools & QQ interactive action hints */
@@ -755,7 +764,7 @@ function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string)
     if (requiredMedia.length > 0) {
       directiveLines.push(
         '',
-        '## 附带的多模态媒体文件（必须先调用 `read_file` 或 `view_file` 查看下列本地文件路径后再自然回应；视频文件包含画面与音频/台词，动图已预处理为关键帧序列图或视频以呈现完整动态演变，回复群友时绝不要泄露本地路径或 `file://` 链接）',
+        '## 附带的多模态媒体文件（必须先调用 `read_file` 或 `view_file` 查看/聆听下列本地文件路径后再自然回应；语音/音频文件请直接聆听说话内容、语气与声音细节，视频文件包含画面与音频/台词，动图已预处理为关键帧序列图或视频以呈现完整动态演变，回复群友时绝不要泄露本地路径或 `file://` 链接）',
         ...requiredMedia.map((mediaFile, index) => formatStagedMediaLine(mediaFile, index)),
       )
     }
@@ -767,6 +776,27 @@ function formatDirectiveSection(input: PromptAssemblyInput, currentTime: string)
         ...onDemandMedia.map((mediaFile, index) => formatStagedMediaLine(mediaFile, index)),
       )
     }
+  }
+
+  if (input.voiceTranscripts && input.voiceTranscripts.length > 0) {
+    directiveLines.push(
+      '',
+      '## 附带的语音转文字内容（音频直听暂不可用，已通过语音转文字识别，请结合上下文自然回应）',
+      ...input.voiceTranscripts.map((item, index) => {
+        const safeSource = sanitizePromptInlineLabel(item.source ?? '', '').slice(
+          0,
+          MAX_MEDIA_SOURCE_CHARS,
+        )
+        const sourceTag = safeSource ? ` [来自:${safeSource}]` : ''
+        const safeLabel = sanitizePromptInlineLabel(item.label ?? '', '').slice(
+          0,
+          MAX_MEDIA_SOURCE_CHARS,
+        )
+        const labelTag = safeLabel ? ` (${safeLabel})` : ''
+        const safeText = neutralizeActionTags(item.text.trim())
+        return `${index + 1}. [语音转文字]${sourceTag}${labelTag}：${safeText}`
+      }),
+    )
   }
 
   if (!presence) {

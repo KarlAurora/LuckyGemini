@@ -82,7 +82,8 @@
         "commands",
         "timer",
         "http",
-        "webuiServer"
+        "webuiServer",
+        "ffmpeg"
       ],
       "labels": {
         "ai": "AI 服务 (AGY CLI)"

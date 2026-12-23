@@ -1,7 +1,8 @@
 import { h } from '@luckylillia/plugin-sdk'
 import { decodeHtmlEntities } from './forward-card-parser.js'
 
-const CQ_TOKEN_REGEX = /\[CQ:(image|mface|face|forward|json|xml|share),([^\]]+)\]/gi
+const CQ_TOKEN_REGEX =
+  /\[CQ:(image|mface|face|forward|json|xml|share|record|audio|voice|video),([^\]]+)\]/gi
 const DIGITS_ONLY_REGEX = /^\d+$/
 
 function parseCqParams(paramString: string): Record<string, string> {
@@ -43,6 +44,35 @@ const CQ_ELEMENT_BUILDERS: Record<
       url: params.url ?? '',
       title: params.title ?? '',
       content: params.content ?? '',
+    }),
+  record: (params) =>
+    h('audio', {
+      src: params.url ?? params.src ?? params.path ?? '',
+      file: params.file ?? params.file_id ?? '',
+      ...(params.file_id ? { file_id: params.file_id } : {}),
+      ...(params.duration ? { duration: params.duration } : {}),
+      ...(params.text ? { transcript: params.text } : {}),
+    }),
+  audio: (params) =>
+    h('audio', {
+      src: params.url ?? params.src ?? params.path ?? '',
+      file: params.file ?? params.file_id ?? '',
+      ...(params.file_id ? { file_id: params.file_id } : {}),
+      ...(params.duration ? { duration: params.duration } : {}),
+      ...(params.text ? { transcript: params.text } : {}),
+    }),
+  voice: (params) =>
+    h('audio', {
+      src: params.url ?? params.src ?? params.path ?? '',
+      file: params.file ?? params.file_id ?? '',
+      ...(params.file_id ? { file_id: params.file_id } : {}),
+      ...(params.duration ? { duration: params.duration } : {}),
+      ...(params.text ? { transcript: params.text } : {}),
+    }),
+  video: (params) =>
+    h('video', {
+      src: params.url ?? params.src ?? params.path ?? '',
+      file: params.file ?? params.file_id ?? '',
     }),
 }
 
@@ -91,11 +121,20 @@ const ONEBOT_SEGMENT_BUILDERS: Record<
       src: String(data.url ?? data.path ?? ''),
       file: String(data.file ?? data.file_id ?? ''),
     }),
-  record: (data) =>
-    h('audio', {
-      src: String(data.url ?? data.path ?? ''),
+  record: (data) => {
+    const rawUrl = data.url ?? data.src ?? data.path ?? ''
+    const resolvedUrl =
+      !rawUrl && typeof data.base64 === 'string' && data.base64.trim()
+        ? `base64://${data.base64.trim()}`
+        : rawUrl
+    return h('audio', {
+      src: typeof resolvedUrl === 'string' ? decodeHtmlEntities(resolvedUrl) : '',
       file: String(data.file ?? data.file_id ?? ''),
-    }),
+      ...(data.file_id ? { file_id: String(data.file_id) } : {}),
+      ...(data.duration !== undefined ? { duration: String(data.duration) } : {}),
+      ...(typeof data.text === 'string' && data.text.trim() ? { transcript: data.text.trim() } : {}),
+    })
+  },
   file: (data) =>
     h('file', {
       src: String(data.url ?? data.path ?? ''),

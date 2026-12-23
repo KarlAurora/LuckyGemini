@@ -32,7 +32,30 @@ export interface NTMultiForwardMsgElement {
 }
 
 /**
- * Minimal subset of an NTQQ raw message element inspected when bridging dropped merged forwards.
+ * Voice/PTT element attached to `NTRawMessage.elements` by `@luckylillia-dev/plugin-nt-protocol`.
+ */
+export interface NTPttElement {
+  duration?: number | string
+  fileName?: string
+  filePath?: string
+  fileSize?: number | string
+  fileUuid?: string
+  formatType?: number
+  md5HexStr?: string
+  text?: string
+}
+
+/** Normalized voice metadata extracted from an NTQQ `pttElement` for Satori enrichment. */
+export interface NTPttMetadata {
+  fileName?: string
+  fileUuid?: string
+  durationSec?: number
+  transcript?: string
+}
+
+/**
+ * Minimal subset of an NTQQ raw message element inspected when bridging dropped merged forwards
+ * or enriching voice (`pttElement`) metadata.
  */
 export interface NTRawMessageElement {
   elementType?: number
@@ -48,7 +71,7 @@ export interface NTRawMessageElement {
     fileUuid?: string
     summary?: string
   }
-  pttElement?: Record<string, unknown>
+  pttElement?: NTPttElement
   videoElement?: Record<string, unknown>
   fileElement?: {
     fileName?: string
@@ -217,6 +240,77 @@ export function extractNTMultiForwardNodes(elements: readonly NTRawMessageElemen
   }
 
   return forwardNodes
+}
+
+/**
+ * Extracts normalized PTT voice metadata (`fileName`, `fileUuid`, `durationSec`, `transcript`)
+ * from an NTQQ `RawMessage`'s elements so Satori `<audio>` nodes (which only carry `src`/`duration`)
+ * can still fall back to `getRecord` if local SILK decoding is unavailable.
+ */
+export function extractNTPttMetadata(
+  elements: readonly NTRawMessageElement[] | undefined,
+): NTPttMetadata[] {
+  if (!Array.isArray(elements) || elements.length === 0) return []
+  const items: NTPttMetadata[] = []
+  for (const element of elements) {
+    const ptt = element?.pttElement
+    if (!ptt) continue
+    const fileName = String(ptt.fileName ?? '').trim() || undefined
+    const fileUuid = String(ptt.fileUuid ?? '').trim() || undefined
+    const rawDuration = Number(ptt.duration)
+    const durationSec =
+      Number.isFinite(rawDuration) && rawDuration > 0 && rawDuration <= 3600
+        ? Math.round(rawDuration)
+        : undefined
+    const transcript = typeof ptt.text === 'string' && ptt.text.trim() ? ptt.text.trim() : undefined
+    if (fileName || fileUuid || durationSec !== undefined || transcript) {
+      items.push({ fileName, fileUuid, durationSec, transcript })
+    }
+  }
+  return items
+}
+
+/**
+ * Enriches Satori `<audio>` / `<voice>` / `<record>` elements with missing `file`, `fileUuid`,
+ * `duration`, and `transcript` attributes captured from NTQQ `nt/message-created` `pttElement`s.
+ */
+export function enrichSatoriAudioElements(
+  elements: readonly h[],
+  pttList: readonly NTPttMetadata[],
+): h[] {
+  if (pttList.length === 0 || elements.length === 0) return [...elements]
+  let pttCursor = 0
+
+  const visit = (nodes: readonly h[]): h[] =>
+    nodes.map((node) => {
+      if (
+        (node.type === 'audio' || node.type === 'voice' || node.type === 'record') &&
+        pttCursor < pttList.length
+      ) {
+        const meta = pttList[pttCursor++]
+        const attrs = { ...(node.attrs ?? {}) }
+        if (!attrs.file && !attrs.file_id && !attrs.fileId) {
+          const fallbackFile = meta.fileName || meta.fileUuid
+          if (fallbackFile) attrs.file = fallbackFile
+        }
+        if (!attrs.fileUuid && meta.fileUuid) {
+          attrs.fileUuid = meta.fileUuid
+        }
+        if (attrs.duration === undefined && meta.durationSec !== undefined) {
+          attrs.duration = meta.durationSec
+        }
+        if (!attrs.transcript && meta.transcript) {
+          attrs.transcript = meta.transcript
+        }
+        return h(node.type, attrs, node.children)
+      }
+      if (node.children?.length && node.type !== 'quote') {
+        return h(node.type, node.attrs, visit(node.children))
+      }
+      return node
+    })
+
+  return visit(elements)
 }
 
 /**

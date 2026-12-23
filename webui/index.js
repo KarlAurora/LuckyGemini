@@ -3901,8 +3901,8 @@ function OverviewTab({ draft, patchDraft, schema, errors, status, reloadStatus }
         }),
         h8(ToggleCard, {
           icon: "image",
-          title: "原生多模态识图",
-          desc: "自动暂存 QQ 图片/表情包/音视频并挂载给 agy-cli 直接理解",
+          title: "原生多模态识图与听语音",
+          desc: "自动暂存 QQ 图片/表情包/语音(SILK/AMR 自动转码)/音视频并挂载给 agy-cli 直接理解",
           isChecked: Boolean(agy.enableMultimodal),
           onToggle: (isEnabled) => patchDraft((currentDraft) => ({
             ...currentDraft,
